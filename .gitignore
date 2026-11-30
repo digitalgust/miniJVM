@@ -32,5 +32,9 @@ cmake-build-release
 /desktop/awtk
 /desktop/awtk_gui
 /binary/tmp
+/binary/apps
+/binary/appdata
+/binary/appinfo.properties
+/binary/applist.properties
 extlib/xgui/src/main/resource/res/base.properties
 cmd.bat
