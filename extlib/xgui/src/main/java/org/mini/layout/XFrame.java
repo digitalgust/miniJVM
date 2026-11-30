@@ -25,6 +25,9 @@ public class XFrame
     protected String onTickScript;
     boolean closable = true;
     boolean titleShow = true;
+    boolean titleTextShow = true;
+    boolean titleTextShowSpecified;
+    protected XTitleBar titleBar;
 
 
     public XFrame(XContainer parent) {
@@ -38,6 +41,9 @@ public class XFrame
             closable = "0".equals(attValue) ? false : true;
         } else if (attName.equals("titleshow")) {
             titleShow = "0".equals(attValue) ? false : true;
+        } else if (attName.equals("titletextshow")) {
+            titleTextShow = "0".equals(attValue) ? false : true;
+            titleTextShowSpecified = true;
         } else if (attName.equals("title")) {
             title = attValue;
         } else if (attName.equals("titlebgpic")) {
@@ -57,6 +63,31 @@ public class XFrame
         return XML_NAME;
     }
 
+    @Override
+    protected void addParsedChild(XObject child) {
+        if (child instanceof XTitleBar) {
+            if (titleBar != null) {
+                throw new IllegalArgumentException("frame supports only one <titlebar>");
+            }
+            titleBar = (XTitleBar) child;
+        } else {
+            super.addParsedChild(child);
+        }
+    }
+
+    @Override
+    public XObject find(String componentName) {
+        XObject found = super.find(componentName);
+        if (found != null) return found;
+        return titleBar == null ? null : titleBar.find(componentName);
+    }
+
+    @Override
+    protected void resetBoundle() {
+        super.resetBoundle();
+        if (titleBar != null) titleBar.resetBoundle();
+    }
+
     protected int getTrialViewH() {
         int tmpViewH = super.getTrialViewH();
         if (tmpViewH != XDef.NODEF) {
@@ -72,6 +103,16 @@ public class XFrame
                 y = raw_yPercent * parent.getTrialViewH() / 100;
             } else {
                 y = 0;
+            }
+        }
+        if (titleBar != null && frame != null) {
+            boolean reserveNativeClose = closable && (titleBar.isHidden() || !titleBar.hasVisibleCloseButton());
+            int titleW = Math.max(0, (int) frame.getTitlePanel().getW() - (reserveNativeClose ? 30 : 0));
+            int titleH = Math.max(0, (int) GFrame.TITLE_HEIGHT);
+            titleBar.buildForFrame(titleW, titleH);
+            GObject titleBarGui = titleBar.getGui();
+            if (titleBarGui != null) {
+                frame.addTitleComponent(titleBarGui);
             }
         }
     }
@@ -119,10 +160,16 @@ public class XFrame
             frame.getView().setBgImg(getAssist().loadImage(viewBgPic));
             frame.getView().setBgImgAlpha(viewBgPicAlpha);
             frame.setTitleShow(titleShow);
+            boolean customTitleBar = titleBar != null && !titleBar.isHidden();
+            frame.setTitleTextShow(titleTextShowSpecified ? titleTextShow : !customTitleBar);
+            frame.setNativeCloseButtonVisible(!customTitleBar || !titleBar.hasVisibleCloseButton());
             frame.setOnTickScript(onTickScript);
         } else {
             frame.setLocation(x, y);
             frame.setSize(width, height);
+            boolean customTitleBar = titleBar != null && !titleBar.isHidden();
+            frame.setTitleTextShow(titleTextShowSpecified ? titleTextShow : !customTitleBar);
+            frame.setNativeCloseButtonVisible(!customTitleBar || !titleBar.hasVisibleCloseButton());
         }
         super.createAndSetGui();
     }

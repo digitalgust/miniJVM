@@ -24,6 +24,7 @@ import org.mini.util.SysLog;
 
 import java.io.File;
 import java.io.FileFilter;
+import java.io.IOException;
 
 import static org.mini.gl.GL.GL_TRUE;
 import static org.mini.glfw.Glfw.*;
@@ -488,12 +489,21 @@ public class GlfwCallBackImpl extends GCallBack {
 
     @Override
     public String getAppSaveRoot() {
-        return new File("./").getAbsolutePath();
+        return getDesktopAppRoot();
     }
 
     @Override
     public String getAppResRoot() {
-        return new File("./").getAbsolutePath();
+        return getDesktopAppRoot();
+    }
+
+    private String getDesktopAppRoot() {
+        try {
+            // Desktop launchers run from a platform directory under binary.
+            return new File("..").getCanonicalPath();
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot resolve desktop application root", e);
+        }
     }
 
     @Override

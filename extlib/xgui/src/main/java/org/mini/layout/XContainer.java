@@ -85,6 +85,11 @@ public abstract class XContainer
         return children.isEmpty();
     }
 
+    /** Hook for containers that own special, non-content child nodes. */
+    protected void addParsedChild(XObject child) {
+        children.add(child);
+    }
+
     protected void preAlignVertical() {
 
 
@@ -517,6 +522,14 @@ public abstract class XContainer
                 XFrame frame = new XFrame(parent);
                 frame.parse(parser, assist);
                 return (frame);
+            case XTitleBar.XML_NAME:
+                XTitleBar titleBar = new XTitleBar(parent);
+                titleBar.parse(parser, assist);
+                return titleBar;
+            case XCloseButton.XML_NAME:
+                XCloseButton closeButton = new XCloseButton(parent);
+                closeButton.parse(parser, assist);
+                return closeButton;
             case XForm.XML_NAME:  //viewslot
                 XForm form = new XForm(parent);
                 form.parse(parser, assist);
@@ -591,7 +604,7 @@ public abstract class XContainer
             if (parser.getEventType() == XmlPullParser.START_TAG) {
                 XObject xobj = XContainer.parseSon(parser, this, assist);
                 if (xobj != null) {
-                    children.add(xobj);
+                    addParsedChild(xobj);
                 }
                 parser.require(XmlPullParser.END_TAG, null, tagName);
             }
