@@ -77,6 +77,15 @@
             b=str2int(bright)
             setscrollbar("SBAR_SCREEN_OPEN",b)
             setBrightness(b)
+
+            #设置HTTP代理
+            proxyHost=getEnv("HTTP_PROXY_HOST")
+            proxyPort=getEnv("HTTP_PROXY_PORT")
+            setText("INPUT_HTTP_PROXY_HOST",proxyHost)
+            setText("INPUT_HTTP_PROXY_PORT",proxyPort)
+            proxyEnabled=equals(getEnv("HTTP_PROXY_ENABLED"),"1")
+            setSwitch("SW_HTTP_PROXY",proxyEnabled)
+            updateHttpProxy()
         ret
 
         sub getClientId()
@@ -446,6 +455,27 @@
             setEnv("SCREEN_BRIGHTNESS",v)
         ret
 
+        sub updateHttpProxy()
+            useProxy=getSwitch("SW_HTTP_PROXY")
+            proxyHost=getText("INPUT_HTTP_PROXY_HOST")
+            proxyPort=getText("INPUT_HTTP_PROXY_PORT")
+            setEnable("LAB_HTTP_PROXY_HOST",useProxy)
+            setEnable("INPUT_HTTP_PROXY_HOST",useProxy)
+            setEnable("LAB_HTTP_PROXY_PORT",useProxy)
+            setEnable("INPUT_HTTP_PROXY_PORT",useProxy)
+            setEnable("BT_HTTP_PROXY_APPLY",useProxy)
+            applied=invokeStatic("org.mini.apploader.AppManager","configureHttpProxy(ZLjava/lang/String;Ljava/lang/String;)Z",useProxy,proxyHost,proxyPort)
+            if(!useProxy)
+                setText("LAB_HTTP_PROXY_STATUS","{STR_PROXY_DISABLED}")
+            else
+                if(applied)
+                    setText("LAB_HTTP_PROXY_STATUS","{STR_PROXY_APPLIED}")
+                else
+                    setText("LAB_HTTP_PROXY_STATUS","{STR_PROXY_INVALID}")
+                eif
+            eif
+        ret
+
         ]]>
         </script>
         <tr h="{STATEBAR_HEIGHT}" w="100%">
@@ -539,6 +569,16 @@
                             <switch name="SW_SYSTEM_BRIGHT" w="15%" selected="1" onclick="setSystemBright()"></switch>
                             <label align="left,vcenter" w="50%" h="30">{STR_BRIGHTNESS}</label>
                             <scrollbar name="SBAR_SCREEN_OPEN" w="50%" h="30" value="0.6" mode="h" onchange="setBrightness()" onclick="setBrightness()"></scrollbar>
+                            <br/>
+                            <label w="100%" h="30" fontsize="18" align="left,vcenter">{STR_HTTP_PROXY}</label>
+                            <label w="85%" h="30" align="left,vcenter">{STR_USE_HTTP_PROXY}</label>
+                            <switch name="SW_HTTP_PROXY" w="15%" onclick="updateHttpProxy()"></switch>
+                            <label name="LAB_HTTP_PROXY_HOST" w="100%" h="25" align="left,vcenter">{STR_PROXY_HOST}</label>
+                            <input name="INPUT_HTTP_PROXY_HOST" w="100%" h="30" hint="127.0.0.1"></input>
+                            <label name="LAB_HTTP_PROXY_PORT" w="100%" h="25" align="left,vcenter">{STR_PROXY_PORT}</label>
+                            <input name="INPUT_HTTP_PROXY_PORT" w="100%" h="30" hint="7897"></input>
+                            <button name="BT_HTTP_PROXY_APPLY" w="100%" h="35" onclick="updateHttpProxy()">{STR_PROXY_APPLY}</button>
+                            <label name="LAB_HTTP_PROXY_STATUS" w="100%" h="30" align="left,vcenter">{STR_PROXY_DISABLED}</label>
                             <br/>
                             <label w="100%" h="20"></label>
 

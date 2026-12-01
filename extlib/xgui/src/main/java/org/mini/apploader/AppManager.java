@@ -130,6 +130,85 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         return instance;
     }
 
+    /**
+     * Applies the HTTP proxy used by Protocol and stores the setting for the next launch.
+     * Existing connections keep the proxy settings they read when they were created.
+     */
+    public static boolean configureHttpProxy(boolean enabled, String host, String port) {
+        String proxyHost = host == null ? "" : host.trim();
+        String proxyPort = port == null ? "" : port.trim();
+        int proxyPortNumber = -1;
+
+        if (enabled) {
+            if (!isValidProxyHost(proxyHost)) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+            try {
+                proxyPortNumber = Integer.parseInt(proxyPort);
+            } catch (NumberFormatException e) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+            if (proxyPortNumber < 1 || proxyPortNumber > 65535) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+        }
+
+        try {
+            clearHttpProxyProperties();
+            if (enabled) {
+                System.setProperty("com.sun.midp.io.http.proxy", proxyHost + ":" + proxyPortNumber);
+            }
+        } catch (RuntimeException e) {
+            clearHttpProxyProperties();
+            return false;
+        }
+
+        saveHttpProxySettings(enabled, proxyHost,
+                enabled ? String.valueOf(proxyPortNumber) : proxyPort);
+        return true;
+    }
+
+    private static boolean isValidProxyHost(String host) {
+        if (host == null || host.length() == 0) return false;
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            if (ch <= 0x20 || ch == ':' || ch == '/' || ch == '\\') return false;
+        }
+        return true;
+    }
+
+    private static void clearHttpProxyProperties() {
+        System.setProperty("com.sun.midp.io.http.proxy", "");
+        System.setProperty("com.sun.midp.io.http.proxy.auth", "");
+        clearProtocolProxyProperties("http");
+        clearProtocolProxyProperties("https");
+    }
+
+    private static void clearProtocolProxyProperties(String protocol) {
+        System.setProperty(protocol + ".proxyHost", "");
+        System.setProperty(protocol + ".proxyPort", "");
+        System.setProperty(protocol + ".proxyUser", "");
+        System.setProperty(protocol + ".proxyPassword", "");
+    }
+
+    private static void saveHttpProxySettings(boolean enabled, String host, String port) {
+        savePropertyIfChanged("http_proxy_enabled", enabled ? "1" : "0");
+        savePropertyIfChanged("http_proxy_host", host);
+        savePropertyIfChanged("http_proxy_port", port);
+    }
+
+    private static void savePropertyIfChanged(String key, String value) {
+        if (!value.equals(AppLoader.getProperty(key))) {
+            AppLoader.setProperty(key, value);
+        }
+    }
+
     public final void active() {
         if (GCallBack.getInstance().getApplication() == this) return;
 
@@ -177,6 +256,15 @@ public final class AppManager extends GApplication implements XuiAppHolder {
 
     @Override
     public final void onInit() {
+        String proxyHost = AppLoader.getProperty("http_proxy_host");
+        String proxyPort = AppLoader.getProperty("http_proxy_port");
+        boolean proxyEnabled = "1".equals(AppLoader.getProperty("http_proxy_enabled"));
+        if (!proxyEnabled) {
+            if (proxyHost.length() == 0) proxyHost = "127.0.0.1";
+            if (proxyPort.length() == 0) proxyPort = "7897";
+        }
+        configureHttpProxy(proxyEnabled, proxyHost, proxyPort);
+
         regStrings();
         onResume();
 
