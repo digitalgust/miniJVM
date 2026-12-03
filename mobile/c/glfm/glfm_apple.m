@@ -107,6 +107,11 @@ NSLog(@"OpenGL error 0x%04x at glfm_platform_ios.m:%i", error, __LINE__); } whil
 
 @end
 
+API_AVAILABLE(ios(13.0), tvos(13.0))
+@interface GLFMSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+
 static NSDictionary *glfmThirdPartyAuthResult;
 static BOOL glfmThirdPartyAuthCompleted;
 static NSString *glfmThirdPartyAuthProvider;
@@ -2241,15 +2246,19 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *)launchOptions {
     _active = YES;
-    self.window = GLFM_AUTORELEASE([[UIWindow alloc] init]);
-    if (self.window.bounds.size.width <= 0.0 || self.window.bounds.size.height <= 0.0) {
-        // Set UIWindow frame for iOS 8.
-        // On iOS 9, the UIWindow frame may be different than the UIScreen bounds for iPad's
-        // Split View or Slide Over.
-        self.window.frame = [[UIScreen mainScreen] bounds];
+    if (![[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) {
+        self.window = GLFM_AUTORELEASE([[UIWindow alloc] init]);
+        if (self.window.bounds.size.width <= 0.0 || self.window.bounds.size.height <= 0.0) {
+            // Set UIWindow frame for iOS 8.
+            // On iOS 9, the UIWindow frame may be different than the UIScreen bounds for iPad's
+            // Split View or Slide Over.
+            self.window.frame = [[UIScreen mainScreen] bounds];
+        }
+        self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
+        [self.window makeKeyAndVisible];
+    } else {
+        _active = NO;
     }
-    self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
-    [self.window makeKeyAndVisible];
 
 
     if (@available(iOS 10.0, *)) {
@@ -2529,6 +2538,62 @@ fetchCompletionHandler:
 
 - (void)applicationWillTerminate:(UIApplication *)application {
     self.active = NO;
+}
+
+- (void)dealloc {
+#if !__has_feature(objc_arc)
+    self.window = nil;
+    [super dealloc];
+#endif
+}
+
+@end
+
+@implementation GLFMSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+       options:(UISceneConnectionOptions *)connectionOptions {
+    if (![scene isKindOfClass:[UIWindowScene class]]) {
+        return;
+    }
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    self.window = GLFM_AUTORELEASE([[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene]);
+    delegate.window = self.window;
+    self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
+    [self.window makeKeyAndVisible];
+    [self scene:scene openURLContexts:connectionOptions.URLContexts];
+    for (NSUserActivity *activity in connectionOptions.userActivities) {
+        [self scene:scene continueUserActivity:activity];
+    }
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    for (UIOpenURLContext *context in URLContexts) {
+        [delegate application:UIApplication.sharedApplication openURL:context.URL options:@{}];
+    }
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    [delegate application:UIApplication.sharedApplication continueUserActivity:userActivity restorationHandler:^(NSArray *objects) {}];
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    ((GLFMAppDelegate *)UIApplication.sharedApplication.delegate).active = YES;
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    ((GLFMAppDelegate *)UIApplication.sharedApplication.delegate).active = NO;
+}
+
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    delegate.active = NO;
+    if (delegate.window == self.window) {
+        delegate.window = nil;
+    }
+    self.window = nil;
 }
 
 - (void)dealloc {

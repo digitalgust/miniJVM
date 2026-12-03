@@ -237,15 +237,21 @@ public class GDesktop extends GPanel implements GCallbackUI {
     }
 
     public void KeyboardPopEvent(boolean visible, float x, float y, float w, float h) {
-        getForm().KeyboardPopEvent(visible, x, y, w, h);
+        if (getForm() != null) {
+            getForm().KeyboardPopEvent(visible, x, y, w, h);
+        }
     }
 
     public void onPhotoPicked(int uid, String url, byte[] data) {
-        getForm().onPhotoPicked(uid, url, data);
+        if (getForm() != null) {
+            getForm().onPhotoPicked(uid, url, data);
+        }
     }
 
     public void onAppFocus(boolean focused) {
-        getForm().onAppFocus(focused);
+        if (getForm() != null) {
+            getForm().onAppFocus(focused);
+        }
     }
 
     public void onDeviceNotify(String key, String val) {
@@ -278,6 +284,8 @@ public class GDesktop extends GPanel implements GCallbackUI {
         } catch (Exception e) {
             e.printStackTrace();
         }
-        getForm().onDeviceNotify(key, val);
+        if (getForm() != null) {
+            getForm().onDeviceNotify(key, val);
+        }
     }
 }
