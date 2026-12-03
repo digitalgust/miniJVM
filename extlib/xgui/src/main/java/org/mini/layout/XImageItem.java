@@ -17,6 +17,7 @@ public class XImageItem extends XObject {
     protected GImageItem imgItem = null;
     protected boolean border;
     protected float alpha = 1.f;
+    protected float lineSpacing;
 
     public XImageItem(XContainer xc) {
         super(xc);
@@ -36,6 +37,8 @@ public class XImageItem extends XObject {
             onClick = attValue;
         } else if (attName.equals("alpha")) {
             alpha = (float) Integer.parseInt(attValue) / 255;
+        } else if (attName.equals("linespace")) {
+            lineSpacing = Float.parseFloat(attValue);
         }
     }
 
@@ -56,11 +59,11 @@ public class XImageItem extends XObject {
     }
 
     protected int getDefaultWidth(int parentViewW) {
-        return img_w;
+        return Math.min(img_w, Math.max(1, parentViewW));
     }
 
     protected int getDefaultHeight(int parentViewH) {
-        return img_h;
+        return img_w > 0 ? Math.max(1, (int) Math.ceil((double) img_h * width / img_w)) : img_h;
     }
 
     protected <T extends GObject> T createGuiImpl() {
@@ -80,9 +83,11 @@ public class XImageItem extends XObject {
             imgItem.setSize(width, height);
             imgItem.setAlpha(alpha);
             imgItem.setDrawBorder(border);
+            imgItem.setLineSpacing(lineSpacing);
         } else {
             imgItem.setLocation(x, y);
             imgItem.setSize(width, height);
+            imgItem.setLineSpacing(lineSpacing);
         }
     }
 

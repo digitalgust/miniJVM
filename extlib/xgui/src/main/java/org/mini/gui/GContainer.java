@@ -245,11 +245,10 @@ abstract public class GContainer extends GObject {
     }
 
     void clearImpl() {
-        {
-            int size = elements.size();
-            for (int i = 0; i < size; i++) {
-                removeImpl(0);
-            }
+        // Removal can also detach a popup owned by the removed subtree.
+        int count = elements.size();
+        for (int i = 0; i < count && !elements.isEmpty(); i++) {
+            removeImpl(0);
         }
     }
 
@@ -488,7 +487,22 @@ abstract public class GContainer extends GObject {
 
     @Override
     public boolean paint(long vg) {
-        super.paint(vg);
+        paintSelf(vg);
+        paintChildren(vg);
+        return true;
+    }
+
+    /**
+     * Paint this container's own background without painting its children.
+     * Subclasses that need to draw decorations behind children can call this
+     * together with {@link #paintChildren(long)}.
+     */
+    protected boolean paintSelf(long vg) {
+        return super.paint(vg);
+    }
+
+    /** Paint the children using the same clipping and debug behavior as paint(). */
+    protected void paintChildren(long vg) {
         try {
             {
                 //更新所有UI组件
@@ -512,7 +526,6 @@ abstract public class GContainer extends GObject {
 //            }
 //            e.printStackTrace();
         }
-        return true;
     }
 
     private void drawObj(long ctx, GObject nko) {

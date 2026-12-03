@@ -31,6 +31,9 @@ public abstract class XContainer
     public int align = Nanovg.NVG_ALIGN_LEFT | Nanovg.NVG_ALIGN_TOP;
     public int actionType = ACTION_TYPE_BOTH;
     private int depth = -1;
+    private XFlow flow;
+    private int layoutParentViewW = XDef.NODEF;
+    private int layoutParentViewH = XDef.NODEF;
 
     protected XEventHandler eventHandler;
 
@@ -82,8 +85,49 @@ public abstract class XContainer
         return children.isEmpty();
     }
 
+    /** Hook for containers that own special, non-content child nodes. */
+    protected void addParsedChild(XObject child) {
+        children.add(child);
+    }
+
     protected void preAlignVertical() {
 
+
+        flow = null;
+        for (XObject child : children) {
+            if (child instanceof XLabel && ((XLabel) child).flows()) {
+                flow = new XFlow(this);
+                break;
+            }
+        }
+        if (flow != null) {
+            for (XObject child : children) {
+                if (child instanceof XLabel && ((XLabel) child).flows()) flow.text((XLabel) child);
+                else {
+                    child.preAlignVertical();
+                    if (!child.isFreeObj()) flow.object(child);
+                }
+            }
+            flow.finish();
+            if (height == XDef.NODEF) {
+                height = flow.height + getDiff_ViewH2Height();
+                viewH = flow.height;
+            }
+            // Create only after final bounds have been calculated.
+            createAndSetGui();
+            for (XObject child : children) {
+                child.createAndSetGui();
+                GObject go = child.getGui();
+                if (go != null) {
+                    ((GContainer) getGui()).add(go);
+                    if (go instanceof GFrame) {
+                        if (child.isHidden()) ((GContainer) getGui()).remove(go);
+                        ((GContainer) getGui()).addSubFrame((GFrame) go);
+                    }
+                }
+            }
+            return;
+        }
 
         //follow layout
         int dx = 0, dy = 0, curRowH = 0, curRowW = 0;
@@ -147,6 +191,10 @@ public abstract class XContainer
     }
 
     void align() {
+        if (flow != null) {
+            flow.align();
+            return;
+        }
         //for realign gui component
         List<List<XObject>> rows = new ArrayList();
         List<XObject> row = new ArrayList();
@@ -231,6 +279,8 @@ public abstract class XContainer
     }
 
     void setParentSize(int parentW, int parentH) {
+        layoutParentViewW = parentW;
+        layoutParentViewH = parentH;
         resetBoundle();
         if (width == XDef.NODEF) {
             if (raw_widthPercent == XDef.NODEF) {
@@ -262,7 +312,7 @@ public abstract class XContainer
         }
 
         viewW = width - getDiff_viewW2Width();
-        viewH = height - getDiff_viewW2Width();
+        viewH = height - getDiff_ViewH2Height();
     }
 
 
@@ -278,13 +328,14 @@ public abstract class XContainer
             this.eventHandler = eventHandler;
         }
 
-        assist.setEventHandler(eventHandler);
+        assist.setEventHandler(this.eventHandler);
         setParentSize(parentW, parentH);
 
         preAlignHorizontal();
         preAlignVertical();
 
         align();
+        cacheChildParentSizes();
     }
 
 
@@ -312,6 +363,36 @@ public abstract class XContainer
         x = tx;
         y = ty;
         if (getGui() != null) getGui().setLocation(x, y);
+        cacheChildParentSizes();
+    }
+
+    /**
+     * Re-layout this container against the parent viewport used by its last
+     * layout pass. Its current width/height are resolved sizes and must not be
+     * reused as the parent size for percentage-based bounds.
+     */
+    void reflow() {
+        int parentW = layoutParentViewW;
+        int parentH = layoutParentViewH;
+        if (parent != null) {
+            if (parentW == XDef.NODEF) parentW = parent.getTrialViewW();
+            if (parentH == XDef.NODEF) parentH = parent.getTrialViewH();
+        }
+        if (parentW != XDef.NODEF && parentH != XDef.NODEF) {
+            reSize(parentW, parentH);
+        }
+    }
+
+    private void cacheChildParentSizes() {
+        for (int i = 0; i < children.size(); i++) {
+            XObject child = children.get(i);
+            if (child instanceof XContainer) {
+                XContainer childContainer = (XContainer) child;
+                childContainer.layoutParentViewW = viewW;
+                childContainer.layoutParentViewH = viewH;
+                childContainer.cacheChildParentSizes();
+            }
+        }
     }
 
 
@@ -441,6 +522,14 @@ public abstract class XContainer
                 XFrame frame = new XFrame(parent);
                 frame.parse(parser, assist);
                 return (frame);
+            case XTitleBar.XML_NAME:
+                XTitleBar titleBar = new XTitleBar(parent);
+                titleBar.parse(parser, assist);
+                return titleBar;
+            case XCloseButton.XML_NAME:
+                XCloseButton closeButton = new XCloseButton(parent);
+                closeButton.parse(parser, assist);
+                return closeButton;
             case XForm.XML_NAME:  //viewslot
                 XForm form = new XForm(parent);
                 form.parse(parser, assist);
@@ -515,7 +604,7 @@ public abstract class XContainer
             if (parser.getEventType() == XmlPullParser.START_TAG) {
                 XObject xobj = XContainer.parseSon(parser, this, assist);
                 if (xobj != null) {
-                    children.add(xobj);
+                    addParsedChild(xobj);
                 }
                 parser.require(XmlPullParser.END_TAG, null, tagName);
             }

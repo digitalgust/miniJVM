@@ -130,6 +130,85 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         return instance;
     }
 
+    /**
+     * Applies the HTTP proxy used by Protocol and stores the setting for the next launch.
+     * Existing connections keep the proxy settings they read when they were created.
+     */
+    public static boolean configureHttpProxy(boolean enabled, String host, String port) {
+        String proxyHost = host == null ? "" : host.trim();
+        String proxyPort = port == null ? "" : port.trim();
+        int proxyPortNumber = -1;
+
+        if (enabled) {
+            if (!isValidProxyHost(proxyHost)) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+            try {
+                proxyPortNumber = Integer.parseInt(proxyPort);
+            } catch (NumberFormatException e) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+            if (proxyPortNumber < 1 || proxyPortNumber > 65535) {
+                clearHttpProxyProperties();
+                saveHttpProxySettings(true, proxyHost, proxyPort);
+                return false;
+            }
+        }
+
+        try {
+            clearHttpProxyProperties();
+            if (enabled) {
+                System.setProperty("com.sun.midp.io.http.proxy", proxyHost + ":" + proxyPortNumber);
+            }
+        } catch (RuntimeException e) {
+            clearHttpProxyProperties();
+            return false;
+        }
+
+        saveHttpProxySettings(enabled, proxyHost,
+                enabled ? String.valueOf(proxyPortNumber) : proxyPort);
+        return true;
+    }
+
+    private static boolean isValidProxyHost(String host) {
+        if (host == null || host.length() == 0) return false;
+        for (int i = 0; i < host.length(); i++) {
+            char ch = host.charAt(i);
+            if (ch <= 0x20 || ch == ':' || ch == '/' || ch == '\\') return false;
+        }
+        return true;
+    }
+
+    private static void clearHttpProxyProperties() {
+        System.setProperty("com.sun.midp.io.http.proxy", "");
+        System.setProperty("com.sun.midp.io.http.proxy.auth", "");
+        clearProtocolProxyProperties("http");
+        clearProtocolProxyProperties("https");
+    }
+
+    private static void clearProtocolProxyProperties(String protocol) {
+        System.setProperty(protocol + ".proxyHost", "");
+        System.setProperty(protocol + ".proxyPort", "");
+        System.setProperty(protocol + ".proxyUser", "");
+        System.setProperty(protocol + ".proxyPassword", "");
+    }
+
+    private static void saveHttpProxySettings(boolean enabled, String host, String port) {
+        savePropertyIfChanged("http_proxy_enabled", enabled ? "1" : "0");
+        savePropertyIfChanged("http_proxy_host", host);
+        savePropertyIfChanged("http_proxy_port", port);
+    }
+
+    private static void savePropertyIfChanged(String key, String value) {
+        if (!value.equals(AppLoader.getProperty(key))) {
+            AppLoader.setProperty(key, value);
+        }
+    }
+
     public final void active() {
         if (GCallBack.getInstance().getApplication() == this) return;
 
@@ -177,6 +256,15 @@ public final class AppManager extends GApplication implements XuiAppHolder {
 
     @Override
     public final void onInit() {
+        String proxyHost = AppLoader.getProperty("http_proxy_host");
+        String proxyPort = AppLoader.getProperty("http_proxy_port");
+        boolean proxyEnabled = "1".equals(AppLoader.getProperty("http_proxy_enabled"));
+        if (!proxyEnabled) {
+            if (proxyHost.length() == 0) proxyHost = "127.0.0.1";
+            if (proxyPort.length() == 0) proxyPort = "7897";
+        }
+        configureHttpProxy(proxyEnabled, proxyHost, proxyPort);
+
         regStrings();
         onResume();
 
@@ -553,6 +641,76 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         return runningApps.values().toArray(new GApplication[0]);
     }
 
+    /** Returns a snapshot of installed JAR file names, including the .jar suffix. */
+    public List<String> getInstalledApps() {
+        List<String> installed = new ArrayList<>();
+        for (String jarName : AppLoader.getAppList()) {
+            if (AppLoader.isJarExists(jarName)) {
+                installed.add(jarName);
+            }
+        }
+        return installed;
+    }
+
+    /** Checks the installed application list and the corresponding JAR file. */
+    public boolean isAppInstalled(String jarName) {
+        return jarName != null && AppLoader.getAppList().contains(jarName)
+                && AppLoader.isJarExists(jarName);
+    }
+
+    /** Returns the version in the installed JAR, or an empty string if absent. */
+    public String getAppVersion(String jarName) {
+        return isAppInstalled(jarName) ? AppLoader.getApplicationVersion(jarName) : "";
+    }
+
+    /** Returns a running or paused application, or null if it is not running. */
+    public GApplication getRunningApp(String jarName) {
+        GApplication app = jarName == null ? null : runningApps.get(jarName);
+        return app != null && app.getState() != AppState.STATE_CLOSED ? app : null;
+    }
+
+    /** A paused application is still considered running. */
+    public boolean isAppRunning(String jarName) {
+        return getRunningApp(jarName) != null;
+    }
+
+    /**
+     * Requests that an installed application be started or resumed on the desktop.
+     * Call on the UI thread. The return value indicates that the request was accepted,
+     * not that the asynchronous launch has completed.
+     */
+    public boolean openApp(String jarName) {
+        if (appList == null || !isAppInstalled(jarName)
+                || getGListItemByAttachment(jarName) == null) {
+            return false;
+        }
+        GApplication current = GCallBack.getInstance().getApplication();
+        if (current != null && current != this && current.getState() == AppState.STATE_RUNNING) {
+            if (current == getRunningApp(jarName)) return true;
+            current.pauseApp();
+        }
+        curSelectedJarName = jarName;
+        runApp();
+        return true;
+    }
+
+    /**
+     * Closes a running or paused application using its normal lifecycle.
+     * Call on the UI thread. Returns false when the application is not running.
+     */
+    public boolean closeApp(String jarName) {
+        GApplication app = getRunningApp(jarName);
+        if (app == null) return false;
+        app.closeApp();
+        if (appList != null) {
+            setListItemColor(getGListItemByAttachment(jarName), null);
+        }
+        if (contentView != null && jarName.equals(curSelectedJarName)) {
+            updateContentViewInfo(jarName);
+        }
+        return true;
+    }
+
 
     void startWebServer() {
 
@@ -593,8 +751,9 @@ public final class AppManager extends GApplication implements XuiAppHolder {
     }
 
     void runApp() {
-        if (curSelectedJarName != null) {
-            GListItem gli = getGListItemByAttachment(curSelectedJarName);
+        final String jarName = curSelectedJarName;
+        if (jarName != null) {
+            GListItem gli = getGListItemByAttachment(jarName);
             setListItemColor(gli, RUNNING_ITEM_COLOR);
 
             GDesktop.addCmd(new Runnable() {
@@ -604,7 +763,7 @@ public final class AppManager extends GApplication implements XuiAppHolder {
                 public void run() {
                     GForm.flush();
 
-                    String fullscreen = AppLoader.getApplicationFullscreen(curSelectedJarName);
+                    String fullscreen = AppLoader.getApplicationFullscreen(jarName);
                     int fullflag;
                     if ("1".equalsIgnoreCase(fullscreen)) {
                         fullflag = Glfm.GLFMUserInterfaceChromeFullscreen;
@@ -612,7 +771,7 @@ public final class AppManager extends GApplication implements XuiAppHolder {
                         fullflag = Glfm.GLFMUserInterfaceChromeNavigationAndStatusBar;
                     }
                     Glfm.glfmSetDisplayChrome(GCallBack.getInstance().getDisplay(), fullflag);
-                    String orientation = AppLoader.getApplicationOrientation(curSelectedJarName);
+                    String orientation = AppLoader.getApplicationOrientation(jarName);
                     int targetOrientation;
                     if ("h".equalsIgnoreCase(orientation)) {
                         //System.out.println("[INFO] orientation h");
@@ -659,7 +818,6 @@ public final class AppManager extends GApplication implements XuiAppHolder {
                         }
                     }
 
-                    String jarName = curSelectedJarName;
                     if (jarName != null) {
                         GApplication app = runningApps.get(jarName);
                         if (app != null && app.getState() != AppState.STATE_CLOSED) {
@@ -669,7 +827,9 @@ public final class AppManager extends GApplication implements XuiAppHolder {
                             app = AppLoader.runApp(jarName);
                             if (app != AppManager.this) {
                                 runningApps.put(jarName, app);
-                                updateContentViewInfo(jarName);
+                                if (jarName.equals(curSelectedJarName)) {
+                                    updateContentViewInfo(jarName);
+                                }
                                 setListItemColor(gli, RUNNING_ITEM_COLOR);
                             } else {
                                 GForm.addMessage(getString(AppManager.STR_OPEN_APP_FAIL) + ": " + jarName);

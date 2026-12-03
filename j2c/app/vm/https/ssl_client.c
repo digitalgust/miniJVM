@@ -8,7 +8,7 @@
 //#define GET_REQUEST "GET / HTTP/1.0\r\n\r\n"
 
 #define DEBUG_LEVEL 4
-static once_flag ca_once = ONCE_FLAG_INIT;
+static tct_once_flag ca_once = TCT_ONCE_FLAG_INIT;
 static int ca_ready;
 static char *ca_crt_rsa;
 static size_t ca_crt_rsa_len;
@@ -3651,7 +3651,7 @@ int sslc_init(SSLC_Entry *entry) {
         return -1;
     }
 
-    call_once(&ca_once, init_ca_bundle);
+    tct_call_once(&ca_once, init_ca_bundle);
     if (!ca_ready) return -1;
     SSL_LOG_PRINTF(" ok\n");
     return 0;

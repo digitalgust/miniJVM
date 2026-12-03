@@ -34,6 +34,8 @@ public class GFrame extends GContainer {
     protected byte[] close_arr = ICON_CIRCLED_CROSS_BYTE;
     protected float[] close_boundle = new float[4];
     protected float[] titleColor = null;
+    protected boolean titleTextShow = true;
+    protected boolean nativeCloseButtonVisible = true;
 
     protected GViewPort view = new GViewPort(form);
 
@@ -167,6 +169,27 @@ public class GFrame extends GContainer {
         return closable;
     }
 
+    /** Controls only the built-in title text; the title bar remains visible. */
+    public void setTitleTextShow(boolean show) {
+        titleTextShow = show;
+    }
+
+    /** Controls whether the built-in close icon is drawn and hit-tested. */
+    public void setNativeCloseButtonVisible(boolean visible) {
+        nativeCloseButtonVisible = visible;
+        if (!visible) clearCloseBoundle();
+    }
+
+    /** Add an XML-defined component to the title bar instead of the frame view. */
+    public void addTitleComponent(GObject component) {
+        titlePanel.add(component);
+    }
+
+    /** Remove an XML-defined component from the title bar. */
+    public void removeTitleComponent(GObject component) {
+        titlePanel.remove(component);
+    }
+
     /**
      * @param closable the closable to set
      */
@@ -279,9 +302,11 @@ public class GFrame extends GContainer {
         switch (button) {
             case Glfw.GLFW_MOUSE_BUTTON_1: {//left
                 if (pressed) {
-                    if (closable && isInBoundle(close_boundle, x, y)) {
+                    if (closable && nativeCloseButtonVisible && titlePanel.isInArea(x, y)
+                            && isInBoundle(close_boundle, x, y)) {
                         close();
-                    } else if (titlePanel.isInArea(x, y) && button == Glfw.GLFW_MOUSE_BUTTON_1) {
+                    } else if (titlePanel.isInArea(x, y) && button == Glfw.GLFW_MOUSE_BUTTON_1
+                            && !hasTitleButtonAt(titlePanel, x, y)) {
                         dragFrame = true;
                     }
 
@@ -323,6 +348,22 @@ public class GFrame extends GContainer {
         }
     }
 
+    private boolean hasTitleButtonAt(GContainer container, float x, float y) {
+        for (int i = container.elements.size() - 1; i >= 0; i--) {
+            GObject child = container.elements.get(i);
+            if (!child.isVisible() || !child.isInArea(x, y)) {
+                continue;
+            }
+            if (child instanceof GButton) {
+                return true;
+            }
+            if (child instanceof GContainer && hasTitleButtonAt((GContainer) child, x, y)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public boolean scrollEvent(float scrollX, float scrollY, float x, float y) {
         return view.scrollEvent(scrollX, scrollY, x, y);
@@ -333,9 +374,10 @@ public class GFrame extends GContainer {
 
         switch (phase) {
             case Glfm.GLFMTouchPhaseBegan:
-                if (closable && isInBoundle(close_boundle, x, y)) {
+                if (closable && nativeCloseButtonVisible && titlePanel.isInArea(x, y)
+                        && isInBoundle(close_boundle, x, y)) {
                     close();
-                } else if (titlePanel.isInArea(x, y)) {
+                } else if (titlePanel.isInArea(x, y) && !hasTitleButtonAt(titlePanel, x, y)) {
                     dragFrame = true;
                 }
                 mouseX = x;
@@ -409,8 +451,16 @@ public class GFrame extends GContainer {
         } else {
             titleHeight = 0;
             padH = 0;
+            clearCloseBoundle();
         }
         setSize(getW(), getH());
+    }
+
+    private void clearCloseBoundle() {
+        close_boundle[LEFT] = 0;
+        close_boundle[TOP] = 0;
+        close_boundle[WIDTH] = 0;
+        close_boundle[HEIGHT] = 0;
     }
 
     class TitlePanel extends GPanel {
@@ -433,9 +483,10 @@ public class GFrame extends GContainer {
                 }
             }
             
-            if (getH() < 1f) return false;
-
-            super.paint(vg);
+            if (getH() < 1f) {
+                clearCloseBoundle();
+                return false;
+            }
 
             boolean isFocus = false;
             if (GFrame.this.parent != null) {
@@ -447,6 +498,12 @@ public class GFrame extends GContainer {
             float y = getY();
             float w = getW();
             float h = getH();
+
+            // Keep the title bar's own background and decoration behind its
+            // XML-defined controls. GPanel.paint() normally paints children
+            // immediately after its background, so split those two steps here.
+            paintPanelBackground(vg);
+            paintSelf(vg);
             headerPaint = nvgLinearGradient(vg, x, y, x, y + 15, nvgRGBA(255, 255, 255, 8), nvgRGBA(0, 0, 0, 16));
             nvgBeginPath(vg);
             nvgRoundedRect(vg,
@@ -464,11 +521,13 @@ public class GFrame extends GContainer {
             nvgStrokeColor(vg, nvgRGBA(0, 0, 0, 32));
             nvgStroke(vg);
 
+            paintChildren(vg);
+
             nvgFontSize(vg, GToolkit.getStyle().getTitleFontSize());
             nvgFontFace(vg, GToolkit.getFontWord());
             nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
 
-            if (title_arr != null) {
+            if (titleTextShow && title_arr != null) {
                 nvgSave(vg);
                 nvgIntersectScissor(vg, x + 30, y, w - 60, h);
                 nvgFontBlur(vg, 2);
@@ -489,7 +548,7 @@ public class GFrame extends GContainer {
                 nvgTextJni(vg, x + w / 2, y + 16, title_arr, 0, title_arr.length);
                 nvgRestore(vg);
             }
-            if (closable) {
+            if (closable && nativeCloseButtonVisible) {
                 nvgFontSize(vg, GToolkit.getStyle().getIconFontSize());
                 nvgFontFace(vg, GToolkit.getFontIcon());
                 nvgFillColor(vg, nvgRGBA(192, 32, 32, 196));

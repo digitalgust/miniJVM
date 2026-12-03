@@ -458,32 +458,53 @@ public class GToolkit {
      * @return
      */
     public static float[] getTextBoundle(long vg, String s, float width, float fontSize, boolean multiline) {
-        return getTextBoundle(vg, s, width, fontSize, GToolkit.getFontWord(), multiline);
+        return getTextBoundle(vg, s, width, fontSize, GToolkit.getFontWord(), multiline, 0f);
+    }
+
+    public static float[] getTextBoundle(long vg, String s, float width, float fontSize, boolean multiline, float lineSpacing) {
+        return getTextBoundle(vg, s, width, fontSize, GToolkit.getFontWord(), multiline, lineSpacing);
     }
 
     public static float[] getTextBoundle(long vg, String s, float width, float fontSize, byte[] font, boolean multiline) {
+        return getTextBoundle(vg, s, width, fontSize, font, multiline, 0f);
+    }
 
+    public static float[] getTextBoundle(long vg, String s, float width, float fontSize, byte[] font, boolean multiline, float lineSpacing) {
         byte[] b = toCstyleBytes(s);
-        return getTextBoundle(vg, b, width, fontSize, font, multiline);
+        return getTextBoundle(vg, b, width, fontSize, font, multiline, lineSpacing);
     }
 
     public static float[] getTextBoundle(long vg, byte[] b, float width, float fontSize, byte[] font, boolean multiline) {
+        return getTextBoundle(vg, b, width, fontSize, font, multiline, 0f);
+    }
+
+    public static float[] getTextBoundle(long vg, byte[] b, float width, float fontSize, byte[] font, boolean multiline, float lineSpacing) {
         float[] bond = bounds.get();
-        nvgFontSize(vg, fontSize);
-        nvgFontFace(vg, font);
-        nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
-        if (multiline) {
-            nvgTextBoxBoundsJni(vg, 0, 0, width + GLabel.TEXT_BOUND_DEC, b, 0, b.length, bond);
-        } else {
-            nvgTextBoundsJni(vg, 0, 0, b, 0, b.length, bond);
+        nvgSave(vg);
+        try {
+            nvgFontSize(vg, fontSize);
+            nvgFontFace(vg, font);
+            nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+            nvgTextLineHeight(vg, 1f);
+            float[] line = new float[1];
+            nvgTextMetrics(vg, null, null, line);
+            if (multiline && line[0] > 0f) {
+                nvgTextLineHeight(vg, (line[0] + lineSpacing) / line[0]);
+            }
+            if (multiline) {
+                nvgTextBoxBoundsJni(vg, 0, 0, Math.max(1, width), b, 0, b.length - 1, bond);
+            } else {
+                float advance = nvgTextBoundsJni(vg, 0, 0, b, 0, b.length - 1, bond);
+                bond[GObject.WIDTH] = Math.max(bond[GObject.WIDTH], advance);
+            }
+            bond[GObject.WIDTH] -= bond[GObject.LEFT];
+            bond[GObject.HEIGHT] -= bond[GObject.TOP];
+            bond[GObject.LEFT] = bond[GObject.TOP] = 0;
+            bond[GObject.HEIGHT] = Math.max(bond[GObject.HEIGHT], line[0]);
+            return bond;
+        } finally {
+            nvgRestore(vg);
         }
-        bond[GObject.WIDTH] -= bond[GObject.LEFT];
-        bond[GObject.HEIGHT] -= bond[GObject.TOP];
-        bond[GObject.LEFT] = bond[GObject.TOP] = 0;
-        if (multiline) {
-            bond[GObject.WIDTH] += GLabel.TEXT_BOUND_DEC;
-        }
-        return bond;
     }
 
     public static void drawTextLine(long vg, float tx, float ty, String s, float fontSize, float[] color, int align) {
@@ -501,11 +522,11 @@ public class GToolkit {
         if (shadowColor != null) {
             nvgFontBlur(vg, shadowBlur);
             nvgFillColor(vg, color);
-            Nanovg.nvgTextJni(vg, tx, ty + 1.5f, b, 0, b.length);
+            Nanovg.nvgTextJni(vg, tx, ty, b, 0, b.length);
             nvgFontBlur(vg, 0);
         }
         nvgFillColor(vg, color);
-        Nanovg.nvgTextJni(vg, tx, ty + 1.5f, b, 0, b.length);
+        Nanovg.nvgTextJni(vg, tx, ty, b, 0, b.length);
     }
 
     public static void drawTextLineInBoundle(long vg, float tx, float ty, float pw, float ph, String s, float fontSize, float[] color) {
@@ -548,11 +569,11 @@ public class GToolkit {
             if (shadowColor != null) {
                 nvgFontBlur(vg, shadowBlur);
                 nvgFillColor(vg, shadowColor);
-                nvgTextBoxJni(vg, x + 1, y + 2, w, text_arr, 0, text_arr.length);
+                nvgTextBoxJni(vg, x + 1, y + 1, w, text_arr, 0, text_arr.length);
                 nvgFontBlur(vg, 0);
             }
             nvgFillColor(vg, color);
-            nvgTextBoxJni(vg, x, y + 1, w, text_arr, 0, text_arr.length);
+            nvgTextBoxJni(vg, x, y, w, text_arr, 0, text_arr.length);
         }
     }
 
@@ -927,17 +948,39 @@ public class GToolkit {
         delBtn.setName(NAME_FILECHOOSER_DEL);
         gp.add(delBtn);
         delBtn.setActionListener(gobj -> {
+            GList fileList = GToolkit.getComponent(gobj.getFrame(), NAME_FILECHOOSER_FILELIST);
+            GListItem selectedItem = fileList == null ? null : fileList.getSelectedItem();
+            int selectedIndex = fileList == null ? -1 : fileList.getSelectedIndex();
+
+            // Prefer the item that is visibly selected. The path field also
+            // represents the current directory, so using it while a stale
+            // selection is shown can delete the entire directory by mistake.
+            File deleteTarget = selectedItem == null ? null : selectedItem.getAttachment();
+            if (deleteTarget == null) {
+                String pathText = pathLabel.getText();
+                if (pathText == null || pathText.length() == 0) {
+                    return;
+                }
+                deleteTarget = new File(pathText);
+            }
+            if (!deleteTarget.exists() || deleteTarget.getParentFile() == null) {
+                return;
+            }
+
+            final File target = deleteTarget;
+            final int deletedIndex = selectedIndex;
 
             GFrame confirm = getConfirmFrame(form,
                     GLanguage.getString(null, "Message"),
-                    GLanguage.getString(null, "Do you sure delete :") + pathLabel.getText(),
+                    GLanguage.getString(null, "Do you sure delete :") + target.getAbsolutePath(),
                     GLanguage.getString(null, "Delete"),
                     gobj1 -> {
-                        File f = new File(pathLabel.getText());
-                        AppLoader.deleteTree(f);
-                        pathLabel.setText(f == null ? "" : f.getParent());
+                        AppLoader.deleteTree(target);
+                        File parent = target.getParentFile();
+                        pathLabel.setText(parent == null ? "" : parent.getAbsolutePath());
                         gobj1.getFrame().close();
                         chooserRefresh(upBtn);
+                        chooserSelectAfterDelete(fileList, deletedIndex, pathLabel);
                     },
                     GLanguage.getString(null, "Cancel"),
                     null);
@@ -999,6 +1042,31 @@ public class GToolkit {
         });
 
         return frame;
+    }
+
+    private static void chooserSelectAfterDelete(GList list, int deletedIndex, GTextField pathLabel) {
+        if (list == null || deletedIndex < 0) {
+            return;
+        }
+
+        if (list.getElementSize() == 0) {
+            GButton okButton = GToolkit.getComponent(list.getFrame(), NAME_FILECHOOSER_OK);
+            if (okButton != null) {
+                okButton.setAttachment(null);
+            }
+            return;
+        }
+
+        int nextIndex = Math.min(deletedIndex, list.getElementSize() - 1);
+        list.setSelectedIndex(nextIndex);
+        GListItem nextItem = list.getSelectedItem();
+        if (nextItem != null) {
+            File nextFile = nextItem.getAttachment();
+            if (nextFile != null) {
+                pathLabel.setText(nextFile.getAbsolutePath());
+                setChooserResult(nextItem);
+            }
+        }
     }
 
     private static void chooserRefresh(GObject gobj) {
@@ -1898,6 +1966,7 @@ public class GToolkit {
      * 当imagecache中的key没有强引用时,其value(图象)会被自动回收
      */
     static Map<String, GImage> imageCache = Collections.synchronizedMap(new WeakHashMap<>());
+    static Map<String, GImage> fileImageCache = Collections.synchronizedMap(new WeakHashMap<>());
 
     /**
      * 从缓存中取得图象,如果缓存中没有,则加载
@@ -1911,18 +1980,22 @@ public class GToolkit {
         if (filepath == null || "".equals(filepath.trim())) {
             return null;
         }
-        GImage img = imageCache.get(filepath);
-        try {
+        synchronized (imageCache) {
+            GImage img = imageCache.get(filepath);
             if (img == null) {
-                img = GImage.createImageFromJar(filepath);
+                try {
+                    img = GImage.createImageFromJar(filepath);
+                } catch (Exception e) {
+                    SysLog.error("Failed to load image from jar: " + filepath);
+                    return null;
+                }
                 if (img != null) {
                     imageCache.put(filepath, img);
                 }
                 SysLog.getLogger().fine("load image cache " + filepath + " " + img);
             }
-        } catch (Exception e) {
+            return img;
         }
-        return img;
     }
 
     static public GImage getCachedImageFromFile(String filepath) {
@@ -1933,25 +2006,25 @@ public class GToolkit {
         if (filepath == null || "".equals(filepath.trim())) {
             return null;
         }
-        filepath = new String(filepath);//for holder,must new
-        GImage img = imageCache.get(filepath);
-        if (img == null) {
-            SysLog.info("load image cache " + filepath);
-            img = GImage.createImage(filepath);
-            if (img != null) {
-                if (holder != null) holder.setAttachment(filepath);
-                imageCache.put(filepath, img);
-            }
-        } else {
-            //System.out.println("hit image from cache " + filepath);
-            if (holder != null) {
-                for (Map.Entry e : imageCache.entrySet()) {
-                    if (filepath.equals(e.getKey())) { //虽然两个字符串字面相同,但不是同一对象
-                        holder.setAttachment(e.getKey());
+        synchronized (fileImageCache) {
+            GImage img = fileImageCache.get(filepath);
+            if (img == null) {
+                SysLog.info("load image cache " + filepath);
+                img = GImage.createImage(filepath);
+                if (img != null) {
+                    String key = new String(filepath);
+                    fileImageCache.put(key, img);
+                    if (holder != null) holder.setAttachment(key);
+                }
+            } else if (holder != null) {
+                for (String key : fileImageCache.keySet()) {
+                    if (filepath.equals(key)) {
+                        holder.setAttachment(key);
+                        break;
                     }
                 }
             }
+            return img;
         }
-        return img;
     }
 }

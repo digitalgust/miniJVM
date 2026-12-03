@@ -40,15 +40,14 @@
                                     </fileset>
                                 </copy>
 
-                                <mkdir dir="${basedir}/../../../miniJVM/binary/win_x64/apps/"/>
-                                <copy todir="${basedir}/../../../binary/win_x64/apps/" overwrite="true" >
+                                <mkdir dir="${basedir}/../../../binary/apps/"/>
+                                <copy todir="${basedir}/../../../binary/apps/" overwrite="true" >
                                     <fileset dir="${project.build.directory}" erroronmissingdir="false">
                                         <include name="${project.artifactId}.jar"/>
                                     </fileset>
                                 </copy>
 
-                                <mkdir dir="${basedir}/../../../miniJVM/binary/mac_x64/apps/"/>
-                                <copy todir="${basedir}/../../../binary/mac_x64/apps/" overwrite="true" >
+                                <copy todir="${basedir}/../../../binary/resfiles/" overwrite="true" >
                                     <fileset dir="${project.build.directory}" erroronmissingdir="false">
                                         <include name="${project.artifactId}.jar"/>
                                     </fileset>

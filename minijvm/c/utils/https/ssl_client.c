@@ -9,7 +9,7 @@
 //#define GET_REQUEST "GET / HTTP/1.0\r\n\r\n"
 
 #define DEBUG_LEVEL 4
-static once_flag ca_once = ONCE_FLAG_INIT;
+static tct_once_flag ca_once = TCT_ONCE_FLAG_INIT;
 static int ca_ready;
 static char *ca_crt_rsa;
 static size_t ca_crt_rsa_len;
@@ -3626,7 +3626,7 @@ static void init_ca_bundle(void) {
 int sslc_init(SSLC_Entry *entry) {
     int ret;
 
-    call_once(&ca_once, init_ca_bundle);
+    tct_call_once(&ca_once, init_ca_bundle);
     if (!ca_ready) return -1;
 
     /* The personalization string is not entropy; always initialize and terminate it. */

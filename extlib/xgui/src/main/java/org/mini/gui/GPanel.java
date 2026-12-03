@@ -25,6 +25,13 @@ public class GPanel extends GContainer {
 
     @Override
     public boolean paint(long vg) {
+        paintPanelBackground(vg);
+        boolean ret = super.paint(vg);
+        return ret;
+    }
+
+    /** Paint the panel color; images are painted by GObject.paint(). */
+    protected void paintPanelBackground(long vg) {
         if (getBgImg() == null && bgColor != null) {
             if (cornerRadius > 0f) {
                 GToolkit.drawRoundedRect(vg, getX(), getY(), getW(), getH(), cornerRadius, bgColor);
@@ -32,7 +39,5 @@ public class GPanel extends GContainer {
                 GToolkit.drawRect(vg, getX(), getY(), getW(), getH(), bgColor);
             }
         }
-        boolean ret = super.paint(vg);
-        return ret;
     }
 }
