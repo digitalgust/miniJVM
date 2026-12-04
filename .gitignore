@@ -34,6 +34,8 @@ cmake-build-release
 /binary/tmp
 /binary/apps
 /binary/appdata
+/binary/share
+/binary/resfiles
 /binary/appinfo.properties
 /binary/applist.properties
 extlib/xgui/src/main/resource/res/base.properties

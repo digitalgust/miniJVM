@@ -881,7 +881,17 @@ int org_mini_glfm_Glfm_glfmRemoteMethodCall(Runtime *runtime, JClass *clazz) {
     Instance *inJsonStr = env->localvar_getRefer(runtime->localvar, pos);
     pos += 1;
     Utf8String *outJsonStr = utf8_create();
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    // iOS may synchronously wait for the main queue (e.g. installedApps).
+    // Let GC treat this native wait as stopped, or it can wait for this
+    // thread while the main thread is itself parked for the same GC.
+    env->jthread_block_enter(runtime);
+#endif
     remoteMethodCall(jarray_body(inJsonStr), outJsonStr);
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    // Rejoin the VM before allocating a Java result or touching its stack.
+    env->jthread_block_exit(runtime);
+#endif
     env->push_ref(runtime->stack, createJavaString(runtime, utf8_cstr(outJsonStr)));
     utf8_destroy(outJsonStr);
     return 0;
@@ -940,7 +950,14 @@ int org_mini_glfm_Glfm_glfmIsScreenSaverEnabled(Runtime *runtime, JClass *clazz)
     s32 pos = 0;
     GLFMDisplay *window = (__refer) (intptr_t) env->localvar_getLong_2slot(runtime->localvar, pos);
     pos += 2;
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    // This iOS getter can also synchronously wait for the main queue.
+    env->jthread_block_enter(runtime);
+#endif
     s32 result = glfmIsScreenSaverEnabled(window);
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    env->jthread_block_exit(runtime);
+#endif
     env->push_int(runtime->stack, result);
     return 0;
 }
@@ -961,7 +978,14 @@ int org_mini_glfm_Glfm_glfmGetScreenBrightness(Runtime *runtime, JClass *clazz) 
     s32 pos = 0;
     GLFMDisplay *window = (__refer) (intptr_t) env->localvar_getLong_2slot(runtime->localvar, pos);
     pos += 2;
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    // This iOS getter can also synchronously wait for the main queue.
+    env->jthread_block_enter(runtime);
+#endif
     float result = glfmGetScreenBrightness(window);
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_TVOS)
+    env->jthread_block_exit(runtime);
+#endif
     env->push_float(runtime->stack, result);
     return 0;
 }

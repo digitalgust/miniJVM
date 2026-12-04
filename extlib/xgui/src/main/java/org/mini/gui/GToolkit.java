@@ -59,7 +59,13 @@ public class GToolkit {
     public static final String NAME_FILECHOOSER_PATH = "GTOOLKIT_FILECHOOSER_PATH";
     public static final String NAME_FILECHOOSER_DEL = "GTOOLKIT_FILECHOOSER_DEL";
     public static final String NAME_FILECHOOSER_NEW = "GTOOLKIT_FILECHOOSER_NEW";
+    public static final String NAME_FILECHOOSER_CUT = "GTOOLKIT_FILECHOOSER_CUT";
+    public static final String NAME_FILECHOOSER_COPY = "GTOOLKIT_FILECHOOSER_COPY";
+    public static final String NAME_FILECHOOSER_PASTE = "GTOOLKIT_FILECHOOSER_PASTE";
     public static final String NAME_FILECHOOSER_FILELIST = "GTOOLKIT_FILECHOOSER_FILELIST";
+
+    private static File[] chooserClipboard = new File[0];
+    private static boolean chooserClipboardCut;
 
     // List Frame constants
     public static final String NAME_LISTFRAME = "GTOOLKIT_LISTFRAME";
@@ -368,13 +374,13 @@ public class GToolkit {
         nvgFillColor(vg, RED_POINT_BACKGROUND);
         nvgFill(vg);
 
-        nvgFontSize(vg, r * 2 - 8);
+        nvgFontSize(vg, Math.max(1f, r * 2 - 8));
         nvgFillColor(vg, RED_POINT_FRONT);
         nvgFontFace(vg, GToolkit.getFontWord());
         byte[] text_arr = toCstyleBytes(text);
         nvgTextAlign(vg, Nanovg.NVG_ALIGN_CENTER | Nanovg.NVG_ALIGN_MIDDLE);
         if (text_arr != null) {
-            Nanovg.nvgTextJni(vg, x, y + 1.5f, text_arr, 0, text_arr.length);
+            Nanovg.nvgTextJni(vg, x, y, text_arr, 0, text_arr.length);
         }
 
     }
@@ -905,10 +911,11 @@ public class GToolkit {
         float btnH;
         float pad = 3f;
 
-        btnH = 30f;
-        float btnWidth = 70f;
-        GButton okBtn = new GButton(form, GLanguage.getString(null, "Ok"), x + w - 75f, y, btnWidth, btnH);
-        //okBtn.setPreIcon("✓");
+        btnH = 35f;
+        float btnWidth = Math.min(40f, Math.max(1f, (w - 6f * pad) / 7f));
+        float rowStep = btnWidth + pad;
+        GButton okBtn = new GButton(form, "", x + w - btnWidth, y, btnWidth, btnH);
+        okBtn.setPreIcon(GObject.ICON_CHECK);
         okBtn.setName(NAME_FILECHOOSER_OK);
         gp.add(okBtn);
         okBtn.setActionListener(gobj -> {
@@ -916,8 +923,8 @@ public class GToolkit {
             gobj.getFrame().close();
         });
 
-        GButton cancelBtn = new GButton(form, GLanguage.getString(null, "Cancel"), x + w - 150f, y, btnWidth, btnH);
-        //cancelBtn.setPreIcon("\uE712");
+        GButton cancelBtn = new GButton(form, "", x + w - 2 * btnWidth - pad, y, btnWidth, btnH);
+        cancelBtn.setPreIcon("");
         cancelBtn.setName(NAME_FILECHOOSER_CANCEL);
         gp.add(cancelBtn);
         cancelBtn.setActionListener(gobj -> {
@@ -935,36 +942,29 @@ public class GToolkit {
         gp.add(upBtn);
 
         float labX = x + btnW + pad;
-        float labW = w - 3 * (btnW + pad);
+        float labW = w - btnW - pad;
         GTextField pathLabel = new GTextField(form, file.getAbsolutePath(), "", labX, y, labW, btnH);
         pathLabel.setName(NAME_FILECHOOSER_PATH);
         pathLabel.setEditable(false);
         pathLabel.setResetEnable(false);
         gp.add(pathLabel);
 
-        float delX = labX + labW + pad;
-        GButton delBtn = new GButton(form, "", delX, y, btnW, btnH);
+        GButton delBtn = new GButton(form, "", x, 10f, btnWidth, btnH);
         delBtn.setPreIcon("\uE729");
         delBtn.setName(NAME_FILECHOOSER_DEL);
+        delBtn.setEnable(false);
         gp.add(delBtn);
         delBtn.setActionListener(gobj -> {
             GList fileList = GToolkit.getComponent(gobj.getFrame(), NAME_FILECHOOSER_FILELIST);
-            GListItem selectedItem = fileList == null ? null : fileList.getSelectedItem();
-            int selectedIndex = fileList == null ? -1 : fileList.getSelectedIndex();
-
-            // Prefer the item that is visibly selected. The path field also
-            // represents the current directory, so using it while a stale
-            // selection is shown can delete the entire directory by mistake.
-            File deleteTarget = selectedItem == null ? null : selectedItem.getAttachment();
-            if (deleteTarget == null) {
-                String pathText = pathLabel.getText();
-                if (pathText == null || pathText.length() == 0) {
-                    return;
+            File deleteTarget = chooserSelectedEntry(fileList, upBtn, pathLabel);
+            if (deleteTarget == null) return;
+            int selectedIndex = -1;
+            for (int i = 0; i < fileList.getElementSize(); i++) {
+                File entry = fileList.getItem(i).getAttachment();
+                if (deleteTarget.equals(entry)) {
+                    selectedIndex = i;
+                    break;
                 }
-                deleteTarget = new File(pathText);
-            }
-            if (!deleteTarget.exists() || deleteTarget.getParentFile() == null) {
-                return;
             }
 
             final File target = deleteTarget;
@@ -981,16 +981,17 @@ public class GToolkit {
                         gobj1.getFrame().close();
                         chooserRefresh(upBtn);
                         chooserSelectAfterDelete(fileList, deletedIndex, pathLabel);
+                        chooserUpdateDeleteButton(fileList, upBtn, pathLabel, delBtn);
                     },
                     GLanguage.getString(null, "Cancel"),
                     null);
             GButton btn = GToolkit.getComponent(confirm, NAME_CONFIRM_LEFT);
             btn.setPreIcon("\u26A0");
-            btn.setPreiconColor(GColorSelector.YELLOW);
+            btn.setPreiconColor(GColorSelector.RED);
             GToolkit.showFrame(confirm);
         });
 
-        GButton newBtn = new GButton(form, "", delX + btnW + pad, y, btnW, btnH);
+        GButton newBtn = new GButton(form, "", x + rowStep, 10f, btnWidth, btnH);
         newBtn.setPreIcon("⊕");
         newBtn.setName(NAME_FILECHOOSER_NEW);
         gp.add(newBtn);
@@ -1017,6 +1018,24 @@ public class GToolkit {
             GToolkit.showFrame(confirm);
         });
 
+        GButton cutBtn = new GButton(form, "", x + 2 * rowStep, 10f, btnWidth, btnH);
+        cutBtn.setName(NAME_FILECHOOSER_CUT);
+        cutBtn.setPreIcon("\u2702");
+        gp.add(cutBtn);
+        cutBtn.setActionListener(gobj -> chooserCopySelection(gobj, pathLabel, true));
+
+        GButton copyBtn = new GButton(form, "", x + 3 * rowStep, 10f, btnWidth, btnH);
+        copyBtn.setName(NAME_FILECHOOSER_COPY);
+        copyBtn.setPreIcon("\uD83D\uDCd4");
+        gp.add(copyBtn);
+        copyBtn.setActionListener(gobj -> chooserCopySelection(gobj, pathLabel, false));
+
+        GButton pasteBtn = new GButton(form, "", x + 4 * rowStep, 10f, btnWidth, btnH);
+        pasteBtn.setName(NAME_FILECHOOSER_PASTE);
+        pasteBtn.setPreIcon("\uD83D\uDCCB");
+        gp.add(pasteBtn);
+        pasteBtn.setActionListener(gobj -> chooserPaste(form, upBtn, pathLabel, okBtn));
+
         y += btnH + pad;
         btnH = gp.getH() - 20f - (btnH + pad) * 2f;
         GList list = new GList(form, x, y, w, btnH);
@@ -1025,6 +1044,7 @@ public class GToolkit {
         list.setName(NAME_FILECHOOSER_FILELIST);
         list.setAttachment(filter);
         list.setScrollBar(true);
+        list.setStateChangeListener(gobj -> chooserUpdateDeleteButton(list, upBtn, pathLabel, delBtn));
         chooserAddFilesToList(file, filter, list);
         gp.add(list);
 
@@ -1039,9 +1059,192 @@ public class GToolkit {
                 chooserRefresh(upBtn);
             }
             list.setSelectedIndex(-1);
+            chooserUpdateDeleteButton(list, upBtn, pathLabel, delBtn);
         });
 
         return frame;
+    }
+
+    private static File chooserSelectedEntry(GList list, GButton upBtn, GTextField pathLabel) {
+        if (list == null || upBtn == null || pathLabel == null) return null;
+        File directory = upBtn.getAttachment();
+        if (directory == null) return null;
+        try {
+            File current = directory.getCanonicalFile();
+            String path = pathLabel.getText();
+            if (path == null || path.length() == 0) return null;
+            File selectedPath = new File(path).getCanonicalFile();
+            int[] indices = list.getSelectedIndices();
+            for (int i = 0; i < indices.length; i++) {
+                GListItem item = list.getItem(indices[i]);
+                File target = item == null ? null : item.getAttachment();
+                if (target == null || !target.exists()) continue;
+                File child = target.getCanonicalFile();
+                if (child.equals(selectedPath) && current.equals(child.getParentFile())) return target;
+            }
+        } catch (IOException | SecurityException e) {
+            return null;
+        }
+        return null;
+    }
+
+    private static void chooserUpdateDeleteButton(GList list, GButton upBtn, GTextField pathLabel, GButton delBtn) {
+        if (delBtn != null) delBtn.setEnable(chooserSelectedEntry(list, upBtn, pathLabel) != null);
+    }
+
+    private static void chooserCopySelection(GObject button, GTextField pathLabel, boolean cut) {
+        GList list = getComponent(button.getFrame(), NAME_FILECHOOSER_FILELIST);
+        ArrayList<File> files = new ArrayList<>();
+        if (list != null) {
+            int[] indices = list.getSelectedIndices();
+            for (int i = 0; i < indices.length; i++) {
+                GListItem item = list.getItem(indices[i]);
+                File selectedFile = item.getAttachment();
+                if (selectedFile != null && selectedFile.exists() && selectedFile.getParentFile() != null) {
+                    files.add(selectedFile);
+                }
+            }
+        }
+        // Entering a directory clears the list selection; the path field then
+        // represents the directory the user just opened.
+        if (files.isEmpty()) {
+            String path = pathLabel.getText();
+            if (path != null && path.length() > 0) {
+                File selectedFile = new File(path);
+                if (selectedFile.exists() && selectedFile.getParentFile() != null) files.add(selectedFile);
+            }
+        }
+        if (!files.isEmpty()) {
+            chooserClipboard = files.toArray(new File[files.size()]);
+            chooserClipboardCut = cut;
+            chooserShowMessage(button.getForm(), GLanguage.getString(null,
+                    cut ? "Files ready to move" : "Files copied"));
+        } else {
+            chooserShowMessage(button.getForm(), GLanguage.getString(null, "Please select a file or folder"));
+        }
+    }
+
+    private static void chooserShowMessage(GForm form, String message) {
+//        GFrame messageFrame = getMsgFrame(form, GLanguage.getString(null, "Message"), message);
+//        messageFrame.setFocusListener(null);
+//        showFrame(messageFrame);
+        GForm.addMessage(message);
+    }
+
+    private static void chooserPaste(GForm form, GButton upBtn, GTextField pathLabel, GButton okBtn) {
+        File directory = upBtn.getAttachment();
+        if (chooserClipboard.length == 0) {
+            chooserShowMessage(form, GLanguage.getString(null, "File clipboard is empty"));
+            return;
+        }
+        if (directory == null || !directory.isDirectory()) {
+            chooserShowMessage(form, GLanguage.getString(null, "Please select a folder"));
+            return;
+        }
+
+        ArrayList<File> remaining = new ArrayList<>();
+        StringBuilder failures = new StringBuilder();
+        int pasted = 0;
+        for (int i = 0; i < chooserClipboard.length; i++) {
+            File source = chooserClipboard[i];
+            try {
+                File canonicalSource = source.getCanonicalFile();
+                File canonicalDir = directory.getCanonicalFile();
+                if (!canonicalSource.exists()) throw new IOException(GLanguage.getString(null, "Source does not exist"));
+                File sourceParent = source.getParentFile();
+                if (sourceParent == null || !canonicalSource.equals(new File(sourceParent.getCanonicalFile(), source.getName()))) {
+                    throw new IOException(GLanguage.getString(null, "Cannot copy symbolic link"));
+                }
+                String sourcePath = canonicalSource.getPath();
+                String dirPath = canonicalDir.getPath();
+                if (canonicalSource.isDirectory() && (dirPath.equals(sourcePath)
+                        || dirPath.startsWith(sourcePath + File.separator))) {
+                    throw new IOException(GLanguage.getString(null, "Cannot paste a folder into itself"));
+                }
+                if (chooserClipboardCut && canonicalDir.equals(canonicalSource.getParentFile())) {
+                    continue;
+                }
+                File destination = chooserAvailableName(canonicalDir, canonicalSource.getName());
+                if (!chooserClipboardCut || !canonicalSource.renameTo(destination)) {
+                    chooserCopyTree(canonicalSource, destination);
+                    if (chooserClipboardCut && !chooserDeleteTree(canonicalSource)) {
+                        throw new IOException(GLanguage.getString(null, "Copied, but could not remove the source"));
+                    }
+                }
+                pasted++;
+            } catch (Exception e) {
+                remaining.add(source);
+                if (failures.length() > 0) failures.append('\n');
+                failures.append(source.getName()).append(": ").append(e.getMessage());
+            }
+        }
+        if (chooserClipboardCut) chooserClipboard = remaining.toArray(new File[remaining.size()]);
+        chooserRefresh(upBtn);
+        pathLabel.setText(directory.getAbsolutePath());
+        okBtn.setAttachment(null);
+        if (failures.length() > 0) {
+            String heading = GLanguage.getString(null, pasted > 0 ? "Some files could not be pasted" : "Paste failed");
+            chooserShowMessage(form, heading + "\n" + failures);
+        } else {
+            chooserShowMessage(form, GLanguage.getString(null, pasted > 0 ? "Paste completed" : "Nothing to paste here"));
+        }
+    }
+
+    private static File chooserAvailableName(File directory, String name) {
+        File destination = new File(directory, name);
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        String extension = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; destination.exists(); i++) {
+            destination = new File(directory, stem + " (" + i + ")" + extension);
+        }
+        return destination;
+    }
+
+    private static void chooserCopyTree(File source, File destination) throws IOException {
+        if (source.isDirectory()) {
+            if (!destination.mkdir()) throw new IOException(GLanguage.getString(null, "Cannot create folder") + ": " + destination);
+            try {
+                File[] children = source.listFiles();
+                if (children == null) throw new IOException(GLanguage.getString(null, "Cannot read folder") + ": " + source);
+                for (int i = 0; i < children.length; i++) {
+                    File child = children[i];
+                    // Avoid following links outside the tree or back into it.
+                    File resolved = child.getCanonicalFile();
+                    if (!source.getCanonicalFile().equals(resolved.getParentFile())
+                            || !child.getName().equals(resolved.getName())) {
+                        throw new IOException(GLanguage.getString(null, "Cannot copy symbolic link") + ": " + child);
+                    }
+                    chooserCopyTree(child, new File(destination, child.getName()));
+                }
+            } catch (Exception e) {
+                chooserDeleteTree(destination);
+                if (e instanceof IOException) throw (IOException) e;
+                throw new IOException(GLanguage.getString(null, "Cannot copy folder") + ": " + source, e);
+            }
+        } else {
+            if (!destination.createNewFile()) throw new IOException(GLanguage.getString(null, "Destination already exists") + ": " + destination);
+            try (InputStream in = new FileInputStream(source); OutputStream out = new FileOutputStream(destination)) {
+                byte[] buffer = new byte[8192];
+                int length;
+                while ((length = in.read(buffer)) != -1) out.write(buffer, 0, length);
+            } catch (Exception e) {
+                destination.delete();
+                if (e instanceof IOException) throw (IOException) e;
+                throw new IOException(GLanguage.getString(null, "Cannot copy file") + ": " + source, e);
+            }
+        }
+    }
+
+    private static boolean chooserDeleteTree(File file) {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children == null) return false;
+            for (int i = 0; i < children.length; i++) {
+                if (!chooserDeleteTree(children[i])) return false;
+            }
+        }
+        return file.delete();
     }
 
     private static void chooserSelectAfterDelete(GList list, int deletedIndex, GTextField pathLabel) {
@@ -1086,29 +1289,82 @@ public class GToolkit {
         }
         up.setAttachment(f);
         chooserAddFilesToList(f, list.getAttachment(), list);
+        GFrame frame = gobj.getFrame();
+        chooserUpdateDeleteButton(list, up, GToolkit.getComponent(frame, NAME_FILECHOOSER_PATH),
+                GToolkit.getComponent(frame, NAME_FILECHOOSER_DEL));
         AppLoader.setFileChooserPath("");
     }
 
     private static GActionListener fileChooserItemListener = gobj -> {
         File f = gobj.getAttachment();
-        GList list = GToolkit.getComponent(gobj.getFrame(), NAME_FILECHOOSER_FILELIST);
+        GFrame frame = gobj.getFrame();
+        GList list = GToolkit.getComponent(frame, NAME_FILECHOOSER_FILELIST);
+        GButton upBtn = GToolkit.getComponent(frame, NAME_FILECHOOSER_UP);
+        GTextField lab = GToolkit.getComponent(frame, NAME_FILECHOOSER_PATH);
+        String previousPath = lab == null ? null : lab.getText();
+        boolean enterDirectory = f.isDirectory() && previousPath != null
+                && f.getAbsolutePath().equals(previousPath);
 
-        if (f.isDirectory()) {
+        if (enterDirectory) {
+            setChooserResult(gobj);
             if (list != null) {
                 chooserAddFilesToList(f, list.getAttachment(), list);
+                if (list.getSelectMode() == GList.MODE_MULTI_SELECT) {
+                    GButton okBtn = GToolkit.getComponent(frame, NAME_FILECHOOSER_OK);
+                    if (okBtn != null) okBtn.setAttachment(null);
+                }
             }
-            GButton upBtn = GToolkit.getComponent(gobj.getFrame(), NAME_FILECHOOSER_UP);
             if (upBtn != null) {
                 AppLoader.setFileChooserPath(f.getAbsolutePath());
                 upBtn.setAttachment(f);
             }
+            if (lab != null) lab.setText(f.getAbsolutePath());
+        } else if (list != null && list.isSelected(((GListItem) gobj).getIndex())) {
+            if (lab != null) lab.setText(f.getAbsolutePath());
+            setChooserResult(gobj);
+        } else if (list != null) {
+            // Multi-select can deselect the clicked item.
+            GListItem selected = list.getSelectedItem();
+            File selectedFile = selected == null ? null : selected.getAttachment();
+            File directory = upBtn == null ? null : upBtn.getAttachment();
+            if (lab != null) lab.setText(selectedFile != null ? selectedFile.getAbsolutePath()
+                    : directory == null ? "" : directory.getAbsolutePath());
+            if (selected != null) setChooserResult(selected);
+            else {
+                GButton okBtn = GToolkit.getComponent(frame, NAME_FILECHOOSER_OK);
+                if (okBtn != null) okBtn.setAttachment(null);
+            }
         }
-        GTextField lab = GToolkit.getComponent(gobj.getFrame(), NAME_FILECHOOSER_PATH);
-        if (lab != null) {
-            lab.setText(f.getAbsolutePath());
-        }
+        chooserUpdateDeleteButton(list, upBtn, lab, GToolkit.getComponent(frame, NAME_FILECHOOSER_DEL));
+    };
 
+    private static GActionListener fileChooserLongTouchListener = gobj -> {
+        File f = gobj.getAttachment();
+        if (f == null || !f.isDirectory()) return;
+        // Mobile dispatches the touch release after the long-press callback.
+        // Prevent that release from immediately opening the selected folder.
+        ((GListItem) gobj).oldX = -1000000000f;
+        GFrame frame = gobj.getFrame();
+        GList list = GToolkit.getComponent(frame, NAME_FILECHOOSER_FILELIST);
+        GButton up = GToolkit.getComponent(frame, NAME_FILECHOOSER_UP);
+        GTextField path = GToolkit.getComponent(frame, NAME_FILECHOOSER_PATH);
+        if (list != null && !list.isSelected(((GListItem) gobj).getIndex())) {
+            GListItem selected = list.getSelectedItem();
+            File selectedFile = selected == null ? null : selected.getAttachment();
+            File directory = up == null ? null : up.getAttachment();
+            if (path != null) path.setText(selectedFile != null ? selectedFile.getAbsolutePath()
+                    : directory == null ? "" : directory.getAbsolutePath());
+            if (selected != null) setChooserResult(selected);
+            else {
+                GButton okBtn = GToolkit.getComponent(frame, NAME_FILECHOOSER_OK);
+                if (okBtn != null) okBtn.setAttachment(null);
+            }
+            chooserUpdateDeleteButton(list, up, path, GToolkit.getComponent(frame, NAME_FILECHOOSER_DEL));
+            return;
+        }
+        if (path != null) path.setText(f.getAbsolutePath());
         setChooserResult(gobj);
+        chooserUpdateDeleteButton(list, up, path, GToolkit.getComponent(frame, NAME_FILECHOOSER_DEL));
     };
 
     private static void setChooserResult(GObject listItem) {
@@ -1126,6 +1382,7 @@ public class GToolkit {
                 for (int i = 0; i < files.length; i++) {
                     files[i] = list.getItem(selectIndecis[i]).getAttachment();
                 }
+                okbtn.setAttachment(files);
             }
         }
     }
@@ -1165,6 +1422,7 @@ public class GToolkit {
             }
             item.setAttachment(file);
             item.setActionListener(fileChooserItemListener);
+            item.setLongTouchedListener(fileChooserLongTouchListener);
         }
 
     }

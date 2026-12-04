@@ -24,6 +24,8 @@
 	<string>9</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<false/>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>weixin</string>
@@ -53,6 +55,27 @@
 			<array>
 				<string>org.mini.minipack.alipay</string>
 			</array>
+		</dict>
+	</array>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key><string>Java Archive</string>
+			<key>CFBundleTypeRole</key><string>Viewer</string>
+			<key>LSHandlerRank</key><string>Alternate</string>
+			<key>LSItemContentTypes</key><array><string>com.sun.java-archive</string></array>
+		</dict>
+	</array>
+	<key>UTImportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key><string>com.sun.java-archive</string>
+			<key>UTTypeDescription</key><string>Java Archive</string>
+			<key>UTTypeConformsTo</key><array><string>public.zip-archive</string><string>public.content</string></array>
+			<key>UTTypeTagSpecification</key><dict>
+				<key>public.filename-extension</key><array><string>jar</string></array>
+				<key>public.mime-type</key><string>application/java-archive</string>
+			</dict>
 		</dict>
 	</array>
 	<key>NSCameraUsageDescription</key>

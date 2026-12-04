@@ -494,8 +494,9 @@
                                         <tr w="100%">
                                             <td w="float"></td>
                                             <td w="100">
+                                                <button name="BT_SHARE" w="50" h="30" preicon="📥"></button>
                                                 <button name="BT_STYLE" w="50" h="30" preicon="⚙"></button>
-                                                <button name="BT_PLUGINDOWN" onclick="showPlugDownload()" w="50" h="30" preicon="📥"></button>
+                                                <!-- <button name="BT_PLUGINDOWN" onclick="showPlugDownload()" w="50" h="30" preicon="📤"></button> -->
                                             </td>
                                         </tr>
                                     </table>
@@ -671,6 +672,28 @@
             invokeStatic("org.mini.vm.RefNative","dumpHeap(Ljava/lang/String;I)I","dump.hprof",0)
         ret
 
+        sub browseFiles()
+            showFileChooser("{STR_FILE_BROWSER}","DEV_FRAME.onFileSelected")
+        ret
+
+        sub onFileSelected(path)
+            if(equals(path,""))
+                showMsg("{STR_SELECT_FILE_TO_SHARE}")
+            else
+                def("DEV_SHARE_PATH",path)
+                showConfirm("{STR_CONFIRM_SHARE_FILE} "+path,"DEV_FRAME.onShareFileConfirm")
+            eif
+        ret
+
+        sub onShareFileConfirm(op)
+            if(op = 1)
+                accepted=invokeStatic("org.mini.glfm.Glfm","glfmShareFile(Ljava/lang/String;Ljava/lang/String;)Z",DEV_SHARE_PATH,"")
+                if(!accepted)
+                    showMsg("{STR_SHARE_FILE_FAILED}")
+                eif
+            eif
+        ret
+
         sub openWebForUpload()
             #执行java语句  AppManager.getInstance().getWebServer()==null
             ins=invokeStatic("org.mini.apploader.AppManager","getInstance()Lorg.mini.apploader.AppManager;")
@@ -702,6 +725,7 @@
         <button name="BT_STARTWEB" onclick="openWebForUpload()" w="100%" h="30" preicon="📤">{STR_START}</button>
         <label w="100%" h="20"></label>
         <button name="BT_DUMP" onclick="dump()" w="100%" h="30" preicon="📤">{STR_DUMP}</button>
+        <button name="BT_FILE_BROWSER" onclick="browseFiles()" w="100%" h="30" preicon="📁">{STR_FILE_SHARE}</button>
         <label w="100%" h="20"></label>
         <br/>
         <input name="INPUT_LOG" w="100%" h="200" edit="0" multiline="1">{STR_MESSAGE}</input>

@@ -9,6 +9,8 @@ package org.mini.glfw;
  */
 
 import org.mini.apploader.AppLoader;
+import org.mini.apploader.AppManager;
+import org.mini.apploader.SharedFileImporter;
 import org.mini.apploader.Sync;
 import org.mini.glfm.Glfm;
 import org.mini.glwrap.GLUtil;
@@ -166,6 +168,7 @@ public class GlfwCallBackImpl extends GCallBack {
                 try {
                     setOpenglThread(gapp.getClass().getClassLoader());
                     desktop.checkAppRun(gapp);
+                    if (gapp instanceof AppManager) ((AppManager) gapp).pollSharedFiles();
                 } catch (Exception e) {
                     gapp.closeApp();
                     desktop.addMessage("Init error: " + e.getMessage());
@@ -443,16 +446,30 @@ public class GlfwCallBackImpl extends GCallBack {
 
     @Override
     public void drop(long window, int count, String[] paths) {
+        if (desktop == null || paths == null) return;
+        // Preserve existing drop events for applications that already handle them.
         try {
-            if (desktop == null) {
-                return;
-            }
             desktop.dropEvent(count, paths);
-            GDesktop.flush();
         } catch (Exception ex) {
             ex.printStackTrace();
-
         }
+        int length = Math.min(count, paths.length);
+        final String[] dropped = new String[Math.max(0, length)];
+        System.arraycopy(paths, 0, dropped, 0, dropped.length);
+        new Thread(() -> {
+            File directory = new File(AppLoader.getShareDirPath());
+            for (String path : dropped) {
+                if (path == null || !path.toLowerCase().endsWith(".jar")) continue;
+                try {
+                    SharedFileImporter.importJar(new File(path), directory);
+                } catch (Exception ex) {
+                    SysLog.error("Could not import dropped JAR: " + path, ex);
+                    GForm.addMessage("Could not import: " + new File(path).getName());
+                }
+            }
+            GDesktop.flush();
+        }, "shared-file-import").start();
+        GDesktop.flush();
     }
 
     public void error(int error, String description) {

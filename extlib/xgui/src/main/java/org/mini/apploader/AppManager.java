@@ -222,6 +222,7 @@ public final class AppManager extends GApplication implements XuiAppHolder {
             mgrForm.setSize(GCallBack.getInstance().getDeviceWidth(), GCallBack.getInstance().getDeviceHeight());
             mainPanelShowLeft();
             reloadAppList();
+            refreshShareBadge();
         }
     }
 
@@ -279,6 +280,7 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         GCallBack.getInstance().getDesktop().add(floatButton);
 
         reloadAppList();
+        refreshShareBadge();
 
         if (AppLoader.isBootRun()) {//如果appinfo.properties中 bootrun=false,则不运行bootjar
             curSelectedJarName = AppLoader.getBootApp() + AppLoader.APP_FILE_EXT;
@@ -357,6 +359,12 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         //System.out.println("devW :" + devW + ", devH  :" + devH);
 
 
+        mgrForm.setActiveListener(focused -> {
+            if (focused) {
+                GDesktop.addCmd(() -> refreshShareBadge());
+                GForm.flush();
+            }
+        });
         mgrForm.setNotifyListener(new GNotifyListener() {
             @Override
             public void onNotify(String key, String val) {
@@ -427,6 +435,122 @@ public final class AppManager extends GApplication implements XuiAppHolder {
             }
 
         };
+    }
+
+    private long lastShareScan;
+
+    /** Called by the render loop while the manager is visible. */
+    public void pollSharedFiles() {
+        long now = System.currentTimeMillis();
+        if (now - lastShareScan >= 2000) {
+            lastShareScan = now;
+            refreshShareBadge();
+        }
+    }
+
+    private static final String SHARE_SEEN_PREFIX = "share.seen.";
+
+    private File shareDirectory() {
+        return new File(AppLoader.getShareDirPath());
+    }
+
+    private File[] sharedFiles() {
+        File dir = shareDirectory();
+        if (!dir.exists()) dir.mkdirs();
+        File[] all = dir.listFiles(file -> file.isFile() && !file.getName().startsWith(".")
+                && !file.getName().endsWith(".part"));
+        return all == null ? new File[0] : all;
+    }
+
+    private String shareStamp(File file) {
+        return file.length() + ":" + file.lastModified();
+    }
+
+    private void refreshShareBadge() {
+        if (mgrForm == null) return;
+        File[] files = sharedFiles();
+        int unread = 0;
+        Set<String> present = new HashSet<>();
+        for (File file : files) {
+            String key = SHARE_SEEN_PREFIX + file.getName();
+            present.add(key);
+            if (!shareStamp(file).equals(getProperty(key))) unread++;
+        }
+        boolean changed = false;
+        Properties props = getConfigProp();
+        for (Object key : new ArrayList<Object>(props.keySet())) {
+            String name = String.valueOf(key);
+            if (name.startsWith(SHARE_SEEN_PREFIX) && !present.contains(name)) {
+                props.remove(name);
+                changed = true;
+            }
+        }
+        if (changed) AppLoader.savePropFile(getSaveRoot() + "/" + APP_CONFIG_FILE, props);
+        GButton button = GToolkit.getComponent(mgrForm, "BT_SHARE");
+        if (button != null) button.setBadgeCount(unread);
+        GForm.flush();
+    }
+
+    private boolean isSharedApp(File file) {
+        if (!file.getName().toLowerCase().endsWith(".jar")) return false;
+        String entry = AppLoader.getAppConfigWithJarPath(file.getAbsolutePath(), "app");
+        if (entry == null || entry.trim().length() == 0) return false;
+        return org.mini.zip.Zip.getEntry(file.getAbsolutePath(), entry.trim().replace('.', '/') + ".class") != null;
+    }
+
+    private void showShareFiles() {
+        final File[] files = sharedFiles();
+        Properties props = getConfigProp();
+        for (File file : files) props.setProperty(SHARE_SEEN_PREFIX + file.getName(), shareStamp(file));
+        AppLoader.savePropFile(getSaveRoot() + "/" + APP_CONFIG_FILE, props);
+        refreshShareBadge();
+        float width = GCallBack.getInstance().getDeviceWidth() * .92f;
+        float height = GCallBack.getInstance().getDeviceHeight() * .65f;
+        final GFrame frame = new GFrame(mgrForm, getString("Shared files"), 0, 0, width, height);
+        if (files.length == 0) frame.add(new GLabel(mgrForm, getString("No shared files"), 10, 10, width - 20, 30));
+        for (int i = 0; i < files.length; i++) {
+            final File file = files[i];
+            final boolean installable = isSharedApp(file);
+            final String installName = file.getName().toLowerCase().endsWith(".jar")
+                    ? file.getName().substring(0, file.getName().length() - 4) + ".jar" : file.getName();
+            float y = i * 62f;
+            GLabel label = new GLabel(mgrForm, file.getName() + "\n" + getString(installable ? "Installable app" : "Unrecognized file"), 8, y, width - 145, 58);
+            label.setShowMode(GLabel.MODE_MULTI_SHOW);
+            frame.add(label);
+            GButton install = new GButton(mgrForm, getString("Install"), width - 135, y + 10, 60, 35);
+            install.setEnable(installable);
+            install.setActionListener(button -> {
+                if (!file.isFile() || !isSharedApp(file)) {
+                    GForm.addMessage(getString("File unavailable"));
+                    return;
+                }
+                Runnable work = () -> {
+                    boolean ok = AppLoader.addApp(installName, file.getAbsolutePath());
+                    GForm.addMessage(getString(ok ? STR_SUCCESS : STR_FAIL) + " " + file.getName());
+                    if (ok) reloadAppList();
+                };
+                if (AppLoader.isJarExists(installName)) {
+                    GFrame confirm = GToolkit.getConfirmFrame(mgrForm, getString(STR_MESSAGE),
+                            getString("Replace existing app?") + " " + file.getName(), getString("Install"),
+                            obj -> { obj.getFrame().close(); work.run(); }, getString("Cancel"), null);
+                    GToolkit.showFrame(confirm);
+                } else work.run();
+            });
+            frame.add(install);
+            GButton delete = new GButton(mgrForm, getString(STR_DELETE), width - 70, y + 10, 60, 35);
+            delete.setActionListener(button -> {
+                GFrame confirm = GToolkit.getConfirmFrame(mgrForm, getString(STR_MESSAGE),
+                        getString(STR_CONFIRM_DELETE) + " " + file.getName(), getString(STR_DELETE), obj -> {
+                            obj.getFrame().close();
+                            if (!file.delete()) GForm.addMessage(getString(STR_FAIL) + " " + file.getName());
+                            frame.close();
+                            showShareFiles();
+                        }, getString("Cancel"), null);
+                GToolkit.showFrame(confirm);
+            });
+            frame.add(delete);
+        }
+        GToolkit.showFrame(frame);
     }
 
     void setStyleButton(int i) {
@@ -963,6 +1087,9 @@ public final class AppManager extends GApplication implements XuiAppHolder {
                 case "LI_DARK":
                     setStyle(1);
                     setStyleButton(1);
+                    break;
+                case "BT_SHARE":
+                    showShareFiles();
                     break;
                 case "BT_STYLE": {
                     int i = swapStyle();

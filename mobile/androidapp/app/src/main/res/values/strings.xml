@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">MiniPack</string>
+    <string name="shared_file_import_failed">Cannot import shared file</string>
+    <string name="shared_file_no_jar">No JAR file found in the share</string>
+    <string name="share_file_title">Share file</string>
+    <string name="share_file_failed">Unable to open file sharing</string>
 </resources>

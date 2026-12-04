@@ -1,5 +1,17 @@
 {
   "lang": {
+    "STR_FILE_BROWSER": ["File browser", "文件浏览器", "檔案瀏覽器", "파일 탐색기", "Explorateur de fichiers", "Explorador de archivos", "Esplora file", "ファイルブラウザー", "Dateibrowser", "Обозреватель файлов"],
+    "STR_FILE_SHARE": ["File sharing", "文件分享", "檔案分享", "파일 공유", "Partage de fichiers", "Compartir archivos", "Condivisione file", "ファイル共有", "Dateifreigabe", "Обмен файлами"],
+    "STR_SELECT_FILE_TO_SHARE": ["Please select a file to share.", "请选择要分享的文件。", "請選擇要分享的檔案。", "공유할 파일을 선택하세요.", "Sélectionnez un fichier à partager.", "Seleccione un archivo para compartir.", "Seleziona un file da condividere.", "共有するファイルを選択してください。", "Bitte eine Datei zum Teilen auswählen.", "Выберите файл для отправки."],
+    "STR_CONFIRM_SHARE_FILE": ["Share this file?", "是否分享此文件？", "是否分享此檔案？", "이 파일을 공유하시겠습니까?", "Partager ce fichier ?", "¿Compartir este archivo?", "Condividere questo file?", "このファイルを共有しますか？", "Diese Datei teilen?", "Поделиться этим файлом?"],
+    "STR_SHARE_FILE_FAILED": ["Could not open file sharing.", "无法打开文件分享。", "無法開啟檔案分享。", "파일 공유를 열 수 없습니다.", "Impossible d'ouvrir le partage de fichiers.", "No se pudo abrir la opción de compartir archivos.", "Impossibile aprire la condivisione file.", "ファイル共有を開けませんでした。", "Dateifreigabe konnte nicht geöffnet werden.", "Не удалось открыть окно отправки файла."],
+    "Shared files": ["Shared files", "共享文件", "共享檔案"],
+    "No shared files": ["No shared files", "没有共享文件", "沒有共享檔案"],
+    "Installable app": ["Installable app", "可安装应用", "可安裝應用"],
+    "Unrecognized file": ["Unrecognized file", "无法识别的文件", "無法識別的檔案"],
+    "Install": ["Install", "安装", "安裝"],
+    "File unavailable": ["File unavailable", "文件不可用", "檔案不可用"],
+    "Replace existing app?": ["Replace existing app?", "覆盖已安装的应用？", "覆蓋已安裝的應用？"],
     "STR_EXIT": [
       "Exit",
       "退出",

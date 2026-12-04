@@ -231,6 +231,11 @@ public final class AppLoader {
         return GCallBack.getInstance().getAppSaveRoot() + TMP_DIR;
     }
 
+    /** Directory for files explicitly shared with miniJVM applications. */
+    public static String getShareDirPath() {
+        return GCallBack.getInstance().getAppSaveRoot() + "/share";
+    }
+
     static String getAppJarPath(String jarName) {
         String s = GCallBack.getInstance().getAppSaveRoot() + APP_DIR + jarName;
         File f = new File(s);

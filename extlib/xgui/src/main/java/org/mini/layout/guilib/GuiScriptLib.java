@@ -25,6 +25,7 @@ import org.mini.nanovg.Nanovg;
 import org.mini.util.SysLog;
 
 import java.io.InputStream;
+import java.io.File;
 import java.net.URL;
 import java.net.URLConnection;
 import java.util.ArrayList;
@@ -108,6 +109,7 @@ public class GuiScriptLib extends Lib {
             methodNames.put("showBar".toLowerCase(), this::showBar);//
             methodNames.put("showMsg".toLowerCase(), this::showMsg);//参数：内容，失去焦点关闭，回调函数，回调参数
             methodNames.put("showConfirm".toLowerCase(), this::showConfirm);//
+            methodNames.put("showFileChooser".toLowerCase(), this::showFileChooser);//
             methodNames.put("showInput".toLowerCase(), this::showInput);//
             methodNames.put("insertText".toLowerCase(), this::insertText);//
             methodNames.put("deleteText".toLowerCase(), this::deleteText);//
@@ -1085,6 +1087,40 @@ public class GuiScriptLib extends Lib {
         }
         GToolkit.showFrame(f);
         formHolder.getForm().flush();
+        return null;
+    }
+
+    /** showFileChooser(title, "CONTAINER.callback"); callback receives a file path or an empty string. */
+    public DataType showFileChooser(ArrayList<DataType> para) {
+        String title = Interpreter.popBackStr(para);
+        String callback = Interpreter.popBackStr(para);
+        int dot = callback == null ? -1 : callback.indexOf('.');
+        if (dot <= 0 || dot == callback.length() - 1) {
+            SysLog.warn("showFileChooser callback must be CONTAINER.function");
+            return null;
+        }
+        String containerName = callback.substring(0, dot);
+        String functionName = callback.substring(dot + 1);
+        GForm form = formHolder.getForm();
+        GFrame chooser = GToolkit.getFileChooser(form, title, null, null,
+                form.getW() * 0.8f, form.getH() * 0.8f, selected -> {
+                    File file = selected.getAttachment();
+                    String path = file != null && file.isFile() ? file.getAbsolutePath() : "";
+                    // The chooser closes after its action returns. Deliver the
+                    // callback afterwards so a script can open another dialog.
+                    GForm.addCmd(new GCmd(() -> {
+                        GContainer container = GToolkit.getComponent(form, containerName);
+                        if (container == null || container.isDestroyed()) return;
+                        Interpreter inp = container.getInterpreter();
+                        if (inp == null) return;
+                        // Pass the path as a script value, not as script source.
+                        inp.putGlobalVar("fileChooserCallbackPath", Interpreter.getCachedStr(path));
+                        inp.callSub(functionName + "(fileChooserCallbackPath)");
+                    }));
+                    GForm.flush();
+                }, null);
+        GToolkit.showFrame(chooser);
+        GForm.flush();
         return null;
     }
 

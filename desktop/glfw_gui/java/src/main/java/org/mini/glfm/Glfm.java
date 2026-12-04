@@ -374,6 +374,19 @@ public class Glfm {
     }
 
 
+    /** Opens the platform share UI (or the export folder on desktop).
+     * The return value only indicates whether the request was accepted. */
+    public static boolean glfmShareFile(String filePath, String mimeType) {
+        try {
+            Class<?> handler = Class.forName("org.mini.apploader.FileShare");
+            return Boolean.TRUE.equals(handler.getMethod("shareFile", String.class, String.class)
+                    .invoke(null, filePath, mimeType));
+        } catch (Exception e) {
+            e.printStackTrace();
+            return false;
+        }
+    }
+
     public static String glfmRemoteMethodCall(String inJsonStr) {
         return null;
     }
