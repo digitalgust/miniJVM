@@ -410,7 +410,8 @@ public class Thread implements Runnable {
      * @return this thread's name.
      */
     public final String getName() {
-        return String.valueOf(name);
+        // VM-created internal threads can run finalizers without a Java Thread constructor.
+        return name == null ? "unnamed" : String.valueOf(name);
     }
 
     /**

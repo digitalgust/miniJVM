@@ -38,8 +38,58 @@ public abstract class HttpURLConnection extends URLConnection {
     protected List<String> headerKeys = new ArrayList<>();
     protected List<String> headerValues = new ArrayList<>();
     protected String cacheFilePath; // Store cache file path instead of data
+    private boolean retainedCacheFile;
 
     String method = HTTP_GET;
+
+    private static final class CachedHttpFile extends CachedFile {
+        final int status;
+        final String responseMessage;
+        final Map<String, List<String>> headers;
+        final List<String> keys, values;
+
+        CachedHttpFile(String path, long expires, HttpURLConnection source) {
+            super(path, expires);
+            status = source.status;
+            responseMessage = source.responseMessage;
+            headers = new HashMap<>();
+            for (Map.Entry<String, List<String>> entry : source.rcvHeader.entrySet()) {
+                headers.put(entry.getKey(), new ArrayList<>(entry.getValue()));
+            }
+            keys = new ArrayList<>(source.headerKeys);
+            values = new ArrayList<>(source.headerValues);
+        }
+    }
+
+    /** Delete an uncached response only on explicit close, never from FileInputStream.finalize(). */
+    private static final class TemporaryResponseStream extends InputStream {
+        private final FileInputStream input;
+        private final String path;
+        private boolean closed;
+
+        TemporaryResponseStream(String path) throws IOException {
+            this.path = path;
+            input = new FileInputStream(path);
+        }
+
+        @Override public int read() throws IOException { return input.read(); }
+        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+            return input.read(bytes, offset, length);
+        }
+        @Override public long skip(long count) throws IOException { return input.skip(count); }
+        @Override public int available() throws IOException { return input.available(); }
+
+        @Override
+        public synchronized void close() throws IOException {
+            if (closed) return;
+            closed = true;
+            try {
+                input.close();
+            } finally {
+                try { new File(path).delete(); } catch (SecurityException ignored) { }
+            }
+        }
+    }
 
     protected HttpURLConnection(URL url) {
         super(url);
@@ -50,22 +100,25 @@ public abstract class HttpURLConnection extends URLConnection {
         if (cacheFilePath != null) return;
 
         String urlStr = url.toString();
-        int index = urlStr.indexOf("?");
-        if (index > 0) {
-            urlStr = urlStr.substring(0, index);
-        }
-        CachedFile cachedFile = caches.get(urlStr);
-        if (cachedFile != null && !cachedFile.isExpired()) {
-            if (useCaches) {  //cache hit - load from file
+        // POST bodies and request headers can contain account-specific data.
+        // They must never share a URL-only cache entry.
+        boolean cacheableRequest = useCaches && HTTP_GET.equals(method) && outHeader.isEmpty();
+        if (cacheableRequest) {
+            CachedFile cachedFile = caches.get(urlStr);
+            if (cachedFile instanceof CachedHttpFile && !cachedFile.isExpired()) {
                 File cacheFile = new File((String) cachedFile.resource);
                 if (cacheFile.exists()) {
                     cacheFilePath = cacheFile.getAbsolutePath();
+                    retainedCacheFile = true;
+                    CachedHttpFile httpCache = (CachedHttpFile) cachedFile;
+                    status = httpCache.status;
+                    responseMessage = httpCache.responseMessage;
+                    rcvHeader.putAll(httpCache.headers);
+                    headerKeys.addAll(httpCache.keys);
+                    headerValues.addAll(httpCache.values);
                     return;
                 }
-            }
-        } else {
-            // Remove expired cache entry and delete the file
-            if (cachedFile != null && cachedFile.isExpired()) {
+            } else if (cachedFile != null && cachedFile.isExpired()) {
                 if (cachedFile.resource instanceof String) {
                     try {
                         File file = new File((String) cachedFile.resource);
@@ -77,7 +130,7 @@ public abstract class HttpURLConnection extends URLConnection {
                     }
                 }
             }
-            caches.remove(urlStr);
+            if (cachedFile != null) caches.remove(urlStr);
         }
         //request
         if (connection == null) {
@@ -141,13 +194,23 @@ public abstract class HttpURLConnection extends URLConnection {
                     exp = System.currentTimeMillis() + CACHE_EXPIRE_TIME; // 24 hours default
                 }
                 long cur = System.currentTimeMillis();
-                if (cur < exp) {
-                    // Cache the file if conditions are met
-                    CachedFile res = new CachedFile(cacheFilePath, exp);
+                if (cacheableRequest && status == 200 && !responseForbidsCaching() && cur < exp) {
+                    CachedFile res = new CachedHttpFile(cacheFilePath, exp, this);
                     caches.put(urlStr, res);
+                    retainedCacheFile = true;
                 }
             }
         }
+    }
+
+    private boolean responseForbidsCaching() {
+        String control = getHeaderField("cache-control");
+        if (control != null) {
+            control = control.toLowerCase();
+            if (control.contains("no-store") || control.contains("no-cache") || control.contains("private")) return true;
+        }
+        String pragma = getHeaderField("pragma");
+        return pragma != null && pragma.toLowerCase().contains("no-cache");
     }
 
 
@@ -155,7 +218,8 @@ public abstract class HttpURLConnection extends URLConnection {
     public InputStream getInputStream() throws IOException {
         connect();
         if (cacheFilePath != null) {
-            return new FileInputStream(cacheFilePath);
+            if (retainedCacheFile) return new FileInputStream(cacheFilePath);
+            return new TemporaryResponseStream(cacheFilePath);
         } else {
             return connection.openDataInputStream();
         }
