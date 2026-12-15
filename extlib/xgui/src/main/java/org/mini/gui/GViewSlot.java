@@ -91,6 +91,7 @@ public class GViewSlot extends GViewPort {
      * WARNING:  multithread will fail
      */
     public void reSizeChildren() {
+        int currentSlot = active;
         for (int i = 0; i < props.size(); i++) {
             GObject go = getElements().get(i);
             go.setSize(getW(), getH());
@@ -101,6 +102,16 @@ public class GViewSlot extends GViewPort {
             }
         }
         super.reAlign();
+        // reAlign preserves the old pixel offset. If the slot size changed,
+        // that offset may land between pages; restore the active page using
+        // its index and the new slot dimensions.
+        if (props.isEmpty()) {
+            active = 0;
+        } else {
+            if (currentSlot < 0) currentSlot = 0;
+            if (currentSlot >= props.size()) currentSlot = props.size() - 1;
+            showSlot(currentSlot);
+        }
     }
 
     public void remove(int index) {
