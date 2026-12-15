@@ -83,9 +83,11 @@ s32 java_lang_Class_forName(Runtime *runtime, JClass *clazz) {
         jstring_2_utf8(jstr, ustr, runtime);
         utf8_replace_c(ustr, ".", "/");
         /* Loading/linking a class does not initialize it unless requested. */
-        cl = initialize
-             ? classes_load_get_with_clinit(classloader, ustr, runtime)
-             : classes_load_get_with_resolve(classloader, ustr, runtime);
+        cl = classes_load_get_with_resolve(classloader, ustr, runtime);
+        if (cl && initialize && (ret = class_clinit(cl, runtime)) != RUNTIME_STATUS_NORMAL) {
+            utf8_destroy(ustr);
+            return ret;
+        }
         if (!cl) {
             Instance *exception = exception_create_str(JVM_EXCEPTION_CLASSNOTFOUND, runtime, utf8_cstr(ustr));
             push_ref(stack, (__refer) exception);
@@ -117,6 +119,8 @@ s32 java_lang_Class_newInstance(Runtime *runtime, JClass *clazz) {
         if (cl->cff.access_flags & (ACC_ABSTRACT | ACC_INTERFACE)) {
             //if class is abstract or  interface, can't new
         } else {
+            ret = class_clinit(cl, runtime);
+            if (ret) return ret;
             ins = instance_create(runtime, cl);
             if (ins && instance_hold_to_thread(ins, runtime) == 0) {
                 instance_init(ins, runtime);
@@ -695,7 +699,7 @@ s32 java_lang_Runtime_totalMemory(Runtime *runtime, JClass *clazz) {
 }
 
 s32 java_lang_Runtime_gc(Runtime *runtime, JClass *clazz) {
-    runtime->jvm->collector->lastgc = 0; //active gc now
+    gc_request_explicit(runtime->jvm);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);

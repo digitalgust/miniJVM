@@ -13,6 +13,7 @@ RuntimeStack *stack_create(s32 entry_size) {
     stack->store = (StackEntry *) jvm_calloc(sizeof(StackEntry) * entry_size);
     stack->sp = stack->store;
     stack->max_size = entry_size;
+    stack->store_end = stack->store + entry_size;
     return stack;
 }
 

@@ -3,6 +3,7 @@
 //
 
 #include <sys/stat.h>
+#include <limits.h>
 #include <string.h>   // NULL and possibly memcpy, memset
 #include <locale.h>
 #include "jvm.h"
@@ -1252,7 +1253,13 @@ s32 org_mini_fs_InnerFile_chmod(Runtime *runtime, JClass *clazz) {
 s32 org_mini_fs_InnerFile_rename0(Runtime *runtime, JClass *clazz) {
     Instance *a = localvar_getRefer(runtime->localvar, 0);
     Instance *b = localvar_getRefer(runtime->localvar, 1);
-    push_int(runtime->stack, a && b ? mini_fs_rename(jarray_body(a), jarray_body(b)) : -1);
+    s32 ret = -1;
+    if (a && b) {
+        zip_file_lock();
+        ret = mini_fs_rename(jarray_body(a), jarray_body(b));
+        zip_file_unlock();
+    }
+    push_int(runtime->stack, ret);
     return 0;
 }
 
@@ -1310,7 +1317,13 @@ s32 org_mini_fs_InnerFile_getOS(Runtime *runtime, JClass *clazz) {
 
 s32 org_mini_fs_InnerFile_delete0(Runtime *runtime, JClass *clazz) {
     Instance *path = localvar_getRefer(runtime->localvar, 0);
-    push_int(runtime->stack, path ? mini_fs_remove(jarray_body(path)) : -1);
+    s32 ret = -1;
+    if (path) {
+        zip_file_lock();
+        ret = mini_fs_remove(jarray_body(path));
+        zip_file_unlock();
+    }
+    push_int(runtime->stack, ret);
     return 0;
 }
 
@@ -1354,7 +1367,7 @@ s32 org_mini_zip_ZipFile_getEntry0(Runtime *runtime, JClass *clazz) {
     s32 ret = -1;
     if (zip_path_arr && name_arr) {
         s64 filesize = zip_get_file_unzip_size(jarray_body(zip_path_arr), jarray_body(name_arr));
-        if (filesize >= 0) {
+        if (filesize >= 0 && filesize <= INT_MAX) {
             Instance *arr = jarray_create_by_type_index(runtime, (s32) filesize, DATATYPE_BYTE);
             if (!arr) return exception_throw_out_of_memory(runtime);
             ret = zip_loadfile_to_mem(jarray_body(zip_path_arr), jarray_body(name_arr), jarray_body(arr), filesize);
@@ -1379,9 +1392,9 @@ s32 org_mini_zip_ZipFile_putEntry0(Runtime *runtime, JClass *clazz) {
     Instance *content_arr = localvar_getRefer(runtime->localvar, 2);
     s32 ret = -1;
     if (zip_path_arr && name_arr) {
-        zip_savefile_mem(jarray_body(zip_path_arr), jarray_body(name_arr), content_arr ? jarray_body(content_arr) : NULL,
-                         content_arr ? jarray_length(content_arr) : 0);
-        ret = 0;
+        ret = zip_savefile_mem(jarray_body(zip_path_arr), jarray_body(name_arr),
+                               content_arr ? jarray_body(content_arr) : NULL,
+                               content_arr ? jarray_length(content_arr) : 0);
     }
     push_int(runtime->stack, ret);
 #if _JVM_DEBUG_LOG_LEVEL > 5

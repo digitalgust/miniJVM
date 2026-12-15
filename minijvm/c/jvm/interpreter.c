@@ -2,6 +2,7 @@
 #include "jvm_util.h"
 #include "jit.h"
 #include "garbage.h"
+#include <limits.h>
 
 
 /* ==================================opcode implementation =============================*/
@@ -43,7 +44,7 @@ s32 exception_handle(RuntimeStack *stack, Runtime *runtime) {
                 break;
             }
             ConstantClassRef *ccr = class_get_constant_classref(runtime->clazz, (e + i)->catch_type);
-            JClass *catchClass = classes_load_get_with_clinit(runtime->clazz->jloader, ccr->name, runtime);
+            JClass *catchClass = classes_load_get_with_resolve(runtime->clazz->jloader, ccr->name, runtime);
             if (instance_of(ins, catchClass)) {
                 et = e + i;
                 index = i;
@@ -136,7 +137,7 @@ static s32 filterClassName(Utf8String *clsName) {
     /* OSR probe: the heat test stays inline so cold loops pay only the\n\
      * counter increment; the call happens past the threshold only */\
     if (offset < 0 && JIT_ENABLE\
-        && ca->jit.interpreted_count++ > JIT_COMPILE_EXEC_COUNT\
+        && ca->jit.interpreted_count++ > JIT_COMPILE_THRESHOLD(ca)\
         && osr_hot_backedge(r, ca, (s32)(offset), sp, &ret)) goto label_osr_exit;\
 }
 
@@ -457,9 +458,6 @@ static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *ru
         _null_throw_exception(stack, runtime);
         return RUNTIME_STATUS_EXCEPTION;
     }
-    if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-        class_clinit(fi->_this_class, runtime);
-    }
     if (fi->isrefer) {
         push_ref(stack, *((__refer *) (getInstanceFieldPtr(fins, fi))));
     } else {
@@ -507,9 +505,6 @@ static inline s32 _optimize_inline_setter(JClass *clazz, s32 cfrIdx, Runtime *ru
         }
     }
 
-    if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-        class_clinit(fi->_this_class, runtime);
-    }
     if (fi->isrefer) {
         __refer v = pop_ref(stack);
         Instance *fins = pop_ref(stack);
@@ -629,6 +624,20 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
     //start
     ret = RUNTIME_STATUS_NORMAL;
+    /* Class initialization also resolves the declaring class's method
+     * references, including those needed by instance methods.
+     * An initialization failure consumes the call arguments and leaves one
+     * exception at the caller's invocation site, without entering the method. */
+    clazz = method->_this_class;
+    if (!class_is_initialized(clazz)) {
+        ret = class_clinit(clazz, pruntime);
+        if (ret == RUNTIME_STATUS_EXCEPTION) {
+            Instance *error = pop_ref(pruntime->stack);
+            pruntime->stack->sp -= method->para_slots;
+            push_ref(pruntime->stack, error);
+        }
+        if (ret) return ret;
+    }
     r = runtime_create_inl(pruntime);
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     r->slow_profile_start_at = start_time;
@@ -640,14 +649,30 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
     }
 #endif
 
-    clazz = method->_this_class;
     r->clazz = clazz;
     r->method = method;
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     profile_slow_call_enter(r, method, start_time);
 #endif
-    while (clazz->status < CLASS_STATUS_CLINITING) {
-        class_clinit(clazz, r);
+
+    /* A method can cross the JIT threshold while its class is still in
+     * <clinit>. Such entries are deliberately withheld so JIT-to-JIT calls
+     * cannot bypass the class-initialization protocol. Publish once a later
+     * invocation observes the completed state. This is a cold path: the
+     * acquire load avoids locking after the entry is already visible. */
+    CodeAttribute *jit_ca = method->converted_code;
+    if (JIT_ENABLE && jit_ca && !method->is_native
+        && !method->is_sync && !(method->access_flags & ACC_SYNCHRONIZED)
+        && class_is_initialized(clazz)
+        && jit_ca->jit.state == JIT_GEN_SUCCESS
+        && !ATOMIC_LOAD_ACQUIRE_PTR(&jit_ca->jit.direct_entry)) {
+        spin_lock(&jit_ca->compile_lock);
+        if (jit_ca->jit.state == JIT_GEN_SUCCESS
+            && class_is_initialized(clazz)
+            && !ATOMIC_LOAD_ACQUIRE_PTR(&jit_ca->jit.direct_entry)) {
+            jit_publish_direct_entry(method);
+        }
+        spin_unlock(&jit_ca->compile_lock);
     }
 #if _JVM_DEBUG_LOG_LEVEL > 3
     invoke_deepth(pruntime);
@@ -699,7 +724,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                 }
             } else {
                 if (JIT_ENABLE && ca->jit.state == JIT_GEN_UNKNOW) {
-                    if (ca->jit.interpreted_count++ > JIT_COMPILE_EXEC_COUNT) {
+                    if (ca->jit.interpreted_count++ > JIT_COMPILE_THRESHOLD(ca)) {
                         spin_lock(&ca->compile_lock);
                         if (ca->jit.state == JIT_GEN_UNKNOW) {
                             //re test
@@ -749,7 +774,9 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 #ifdef __JVM_DEBUG__
                     s64 inst_pc = r->pc - ca->code;
 #endif
-                    switch (*r->pc) {
+                    u8 opcode = *r->pc;
+                dispatch_opcode:
+                    switch (opcode) {
                         case op_nop: {
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -772,56 +799,56 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_iconst_m1: {
-                            (sp++)->ivalue = -1;
+                            stack_store_i(sp++, -1);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_0: {
-                            (sp++)->ivalue = 0;
+                            stack_store_i(sp++, 0);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_1: {
-                            (sp++)->ivalue = 1;
+                            stack_store_i(sp++, 1);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_2: {
-                            (sp++)->ivalue = 2;
+                            stack_store_i(sp++, 2);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_3: {
-                            (sp++)->ivalue = 3;
+                            stack_store_i(sp++, 3);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_4: {
-                            (sp++)->ivalue = 4;
+                            stack_store_i(sp++, 4);
                             r->pc++;
                             break;
                         }
 
 
                         case op_iconst_5: {
-                            (sp++)->ivalue = 5;
+                            stack_store_i(sp++, 5);
                             r->pc++;
                             break;
                         }
 
 
                         case op_lconst_0: {
-                            (sp++)->lvalue = 0;
+                            stack_store_l(sp++, 0);
                             sp++;
                             r->pc++;
                             break;
@@ -829,7 +856,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_lconst_1: {
-                            (sp++)->lvalue = 1;
+                            stack_store_l(sp++, 1);
                             sp++;
                             r->pc++;
                             break;
@@ -837,28 +864,28 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_fconst_0: {
-                            (sp++)->fvalue = 0;
+                            stack_store_f(sp++, 0);
                             r->pc++;
                             break;
                         }
 
 
                         case op_fconst_1: {
-                            (sp++)->fvalue = 1;
+                            stack_store_f(sp++, 1);
                             r->pc++;
                             break;
                         }
 
 
                         case op_fconst_2: {
-                            (sp++)->fvalue = 2;
+                            stack_store_f(sp++, 2);
                             r->pc++;
                             break;
                         }
 
 
                         case op_dconst_0: {
-                            (sp++)->dvalue = 0;
+                            stack_store_d(sp++, 0);
                             sp++;
                             r->pc++;
                             break;
@@ -866,7 +893,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_dconst_1: {
-                            (sp++)->dvalue = 1;
+                            stack_store_d(sp++, 1);
                             sp++;
                             r->pc++;
                             break;
@@ -874,7 +901,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_bipush: {
-                            (sp++)->ivalue = (s8) r->pc[1];
+                            stack_store_i(sp++, (s8) r->pc[1]);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
                             jvm_printf("bipush a byte %d onto the stack \n", (sp - 1)->ivalue);
@@ -890,7 +917,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             invoke_deepth(r);
                             jvm_printf("sipush value %d\n", *((s16 *) (r->pc + 1)));
 #endif
-                            (sp++)->ivalue = *((s16 *) (r->pc + 1));
+                            stack_store_i(sp++, *((s16 *) (r->pc + 1)));
                             r->pc += 3;
 
                             break;
@@ -910,7 +937,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 case CONSTANT_INTEGER:
                                 case CONSTANT_FLOAT: {
                                     r->ival1 = class_get_constant_integer(clazz, r->idx);
-                                    (sp++)->ivalue = r->ival1;
+                                    stack_store_i(sp++, r->ival1);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                     invoke_deepth(r);
                                     jvm_printf("ldc: [%x] \n", r->ival1);
@@ -947,7 +974,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_ldc2_w: {
                             r->lval1 = class_get_constant_long(clazz, *((u16 *) (r->pc + 1))); //long or double
-                            (sp++)->lvalue = r->lval1;
+                            stack_store_l(sp++, r->lval1);
                             sp++;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -961,7 +988,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_iload:
                         case op_fload: {
-                            (sp++)->ivalue = localvar[(u8) r->pc[1]].ivalue;
+                            stack_store_i(sp++, localvar[(u8) r->pc[1]].ivalue);
                             r->pc += 2;
                             break;
                         }
@@ -975,7 +1002,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_lload:
                         case op_dload: {
-                            (sp++)->lvalue = localvar[(u8) r->pc[1]].lvalue;
+                            stack_store_l(sp++, localvar[(u8) r->pc[1]].lvalue);
                             sp++;
                             r->pc += 2;
                             break;
@@ -983,35 +1010,35 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_fload_0:
                         case op_iload_0: {
-                            (sp++)->ivalue = localvar[0].ivalue;
+                            stack_store_i(sp++, localvar[0].ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fload_1:
                         case op_iload_1: {
-                            (sp++)->ivalue = localvar[1].ivalue;
+                            stack_store_i(sp++, localvar[1].ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fload_2:
                         case op_iload_2: {
-                            (sp++)->ivalue = localvar[2].ivalue;
+                            stack_store_i(sp++, localvar[2].ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fload_3:
                         case op_iload_3: {
-                            (sp++)->ivalue = localvar[3].ivalue;
+                            stack_store_i(sp++, localvar[3].ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_dload_0:
                         case op_lload_0: {
-                            (sp++)->lvalue = localvar[0].lvalue;
+                            stack_store_l(sp++, localvar[0].lvalue);
                             (sp++);
                             r->pc++;
                             break;
@@ -1019,7 +1046,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_dload_1:
                         case op_lload_1: {
-                            (sp++)->lvalue = localvar[1].lvalue;
+                            stack_store_l(sp++, localvar[1].lvalue);
                             (sp++);
                             r->pc++;
                             break;
@@ -1027,7 +1054,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_dload_2:
                         case op_lload_2: {
-                            (sp++)->lvalue = localvar[2].lvalue;
+                            stack_store_l(sp++, localvar[2].lvalue);
                             (sp++);
                             r->pc++;
                             break;
@@ -1035,7 +1062,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_dload_3:
                         case op_lload_3: {
-                            (sp++)->lvalue = localvar[3].lvalue;
+                            stack_store_l(sp++, localvar[3].lvalue);
                             (sp++);
                             r->pc++;
                             break;
@@ -1079,7 +1106,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_outofbounds_throw;
                             } else {
                                 r->ival1 = *((s32 *) (jarray_body(r->ins)) + r->idx);
-                                (sp++)->ivalue = r->ival1;
+                                stack_store_i(sp++, r->ival1);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -1101,7 +1128,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_outofbounds_throw;
                             } else {
                                 r->lval1 = *(((s64 *) jarray_body(r->ins)) + r->idx);
-                                (sp++)->lvalue = r->lval1;
+                                stack_store_l(sp++, r->lval1);
                                 (sp++);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -1145,7 +1172,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_outofbounds_throw;
                             } else {
                                 r->ival1 = *(((s8 *) jarray_body(r->ins)) + r->idx);
-                                (sp++)->ivalue = r->ival1;
+                                stack_store_i(sp++, r->ival1);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -1167,7 +1194,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_outofbounds_throw;
                             } else {
                                 r->ival1 = *(((u16 *) jarray_body(r->ins)) + r->idx);
-                                (sp++)->ivalue = r->ival1;
+                                stack_store_i(sp++, r->ival1);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -1189,7 +1216,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_outofbounds_throw;
                             } else {
                                 r->ival1 = *(((s16 *) jarray_body(r->ins)) + r->idx);
-                                (sp++)->ivalue = r->ival1;
+                                stack_store_i(sp++, r->ival1);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -1204,7 +1231,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_istore:
                         case op_fstore: {
-                            localvar[(u8) r->pc[1]].ivalue = (--sp)->ivalue;
+                            stack_store_i(&localvar[(u8) r->pc[1]], (--sp)->ivalue);
                             r->pc += 2;
                             break;
                         }
@@ -1220,7 +1247,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dstore: {
                             --sp;
                             --sp;
-                            localvar[(u8) r->pc[1]].lvalue = (sp)->lvalue;
+                            stack_store_l(&localvar[(u8) r->pc[1]], (sp)->lvalue);
                             r->pc += 2;
 
                             break;
@@ -1228,28 +1255,28 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_fstore_0:
                         case op_istore_0: {
-                            localvar[0].ivalue = (--sp)->ivalue;
+                            stack_store_i(&localvar[0], (--sp)->ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fstore_1:
                         case op_istore_1: {
-                            localvar[1].ivalue = (--sp)->ivalue;
+                            stack_store_i(&localvar[1], (--sp)->ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fstore_2:
                         case op_istore_2: {
-                            localvar[2].ivalue = (--sp)->ivalue;
+                            stack_store_i(&localvar[2], (--sp)->ivalue);
                             r->pc++;
                             break;
                         }
 
                         case op_fstore_3:
                         case op_istore_3: {
-                            localvar[3].ivalue = (--sp)->ivalue;
+                            stack_store_i(&localvar[3], (--sp)->ivalue);
                             r->pc++;
                             break;
                         }
@@ -1257,7 +1284,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dstore_0:
                         case op_lstore_0: {
                             --sp;
-                            localvar[0].lvalue = (--sp)->lvalue;
+                            stack_store_l(&localvar[0], (--sp)->lvalue);
                             r->pc++;
                             break;
                         }
@@ -1265,7 +1292,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dstore_1:
                         case op_lstore_1: {
                             --sp;
-                            localvar[1].lvalue = (--sp)->lvalue;
+                            stack_store_l(&localvar[1], (--sp)->lvalue);
                             r->pc++;
                             break;
                         }
@@ -1273,7 +1300,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dstore_2:
                         case op_lstore_2: {
                             --sp;
-                            localvar[2].lvalue = (--sp)->lvalue;
+                            stack_store_l(&localvar[2], (--sp)->lvalue);
                             r->pc++;
                             break;
                         }
@@ -1281,7 +1308,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dstore_3:
                         case op_lstore_3: {
                             --sp;
-                            localvar[3].lvalue = (--sp)->lvalue;
+                            stack_store_l(&localvar[3], (--sp)->lvalue);
                             r->pc++;
                             break;
                         }
@@ -1776,7 +1803,11 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_arrithmetic_throw;
                             } else {
                                 --sp;
-                                (sp - 1)->ivalue /= (sp - 0)->ivalue;
+                                if ((sp - 1)->ivalue == INT_MIN && (sp - 0)->ivalue == -1) {
+                                    (sp - 1)->ivalue = INT_MIN;
+                                } else {
+                                    (sp - 1)->ivalue /= (sp - 0)->ivalue;
+                                }
                                 r->pc++;
                             }
 
@@ -1794,7 +1825,11 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 --sp;
                                 --sp;
-                                (sp - 2)->lvalue /= (sp - 0)->lvalue;
+                                if ((sp - 2)->lvalue == LLONG_MIN && (sp - 0)->lvalue == -1) {
+                                    (sp - 2)->lvalue = LLONG_MIN;
+                                } else {
+                                    (sp - 2)->lvalue /= (sp - 0)->lvalue;
+                                }
                                 r->pc++;
                             }
 
@@ -1837,7 +1872,11 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_arrithmetic_throw;
                             } else {
                                 --sp;
-                                (sp - 1)->ivalue %= (sp - 0)->ivalue;
+                                if ((sp - 1)->ivalue == INT_MIN && (sp - 0)->ivalue == -1) {
+                                    (sp - 1)->ivalue = 0;
+                                } else {
+                                    (sp - 1)->ivalue %= (sp - 0)->ivalue;
+                                }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
                                 jvm_printf("irem:  %d\n", (sp - 1)->ivalue);
@@ -1854,7 +1893,11 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 --sp;
                                 --sp;
-                                (sp - 2)->lvalue %= (sp - 0)->lvalue;
+                                if ((sp - 2)->lvalue == LLONG_MIN && (sp - 0)->lvalue == -1) {
+                                    (sp - 2)->lvalue = 0;
+                                } else {
+                                    (sp - 2)->lvalue %= (sp - 0)->lvalue;
+                                }
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -2127,7 +2170,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             jvm_printf("i2l:  %d\n", (sp - 1)->ivalue);
 #endif
                             ++sp;
-                            (sp - 2)->lvalue = (s64) (sp - 2)->ivalue;
+                            stack_store_l(sp - 2, (s64) (sp - 2)->ivalue);
                             r->pc++;
 
                             break;
@@ -2152,7 +2195,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             jvm_printf("i2d:  %d\n", (sp - 1)->ivalue);
 #endif
                             ++sp;
-                            (sp - 2)->dvalue = (f64) (sp - 2)->ivalue;
+                            stack_store_d(sp - 2, (f64) (sp - 2)->ivalue);
                             r->pc++;
 
                             break;
@@ -2215,7 +2258,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             jvm_printf("f2l: %f\n", (sp - 1)->fvalue);
 #endif
                             ++sp;
-                            (sp - 2)->lvalue = jvm_float_to_long((sp - 2)->fvalue);
+                            stack_store_l(sp - 2, jvm_float_to_long((sp - 2)->fvalue));
                             r->pc++;
 
                             break;
@@ -2228,7 +2271,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             jvm_printf("f2d: %f\n", (sp - 1)->fvalue);
 #endif
                             ++sp;
-                            (sp - 2)->dvalue = (f64) (sp - 2)->fvalue;
+                            stack_store_d(sp - 2, (f64) (sp - 2)->fvalue);
                             r->pc++;
 
                             break;
@@ -2319,7 +2362,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             invoke_deepth(r);
                             jvm_printf("lcmp: %llx cmp %llx = %d\n", r->lval2, r->lval1, result);
 #endif
-                            (sp++)->ivalue = result;
+                            stack_store_i(sp++, result);
 
                             r->pc++;
 
@@ -2331,7 +2374,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->fval1 = (--sp)->fvalue;
                             r->fval2 = (--sp)->fvalue;
                             if ((sp + 0)->uivalue == 0x7fc00000 || (sp + 1)->uivalue == 0x7fc00000) {
-                                (sp++)->ivalue = -1;
+                                stack_store_i(sp++, -1);
                             } else {
                                 s32 result = r->fval2 == r->fval1 ? 0 : (r->fval2 > r->fval1 ? 1 : -1);
 
@@ -2339,7 +2382,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 invoke_deepth(r);
                                 jvm_printf("fcmpl: %f < %f = %d\n", r->fval2, r->fval1, result);
 #endif
-                                (sp++)->ivalue = result;
+                                stack_store_i(sp++, result);
                             }
                             r->pc++;
 
@@ -2351,7 +2394,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->fval1 = (--sp)->fvalue;
                             r->fval2 = (--sp)->fvalue;
                             if ((sp + 0)->uivalue == 0x7fc00000 || (sp + 1)->uivalue == 0x7fc00000) {
-                                (sp++)->ivalue = 1;
+                                stack_store_i(sp++, 1);
                             } else {
                                 s32 result = r->fval2 == r->fval1 ? 0 : (r->fval2 > r->fval1 ? 1 : -1);
 
@@ -2359,7 +2402,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 invoke_deepth(r);
                                 jvm_printf("fcmpg: %f > %f = %d\n", r->fval2, r->fval1, result);
 #endif
-                                (sp++)->ivalue = result;
+                                stack_store_i(sp++, result);
                             }
                             r->pc++;
 
@@ -2373,7 +2416,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             --sp;
                             r->dval2 = (--sp)->dvalue;
                             if ((sp + 0)->ulvalue == 0x7ff8000000000000L || (sp + 2)->ulvalue == 0x7ff8000000000000L) {
-                                (sp++)->ivalue = -1;
+                                stack_store_i(sp++, -1);
                             } else {
                                 s32 result = r->dval2 == r->dval1 ? 0 : (r->dval2 > r->dval1 ? 1 : -1);
 
@@ -2381,7 +2424,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 invoke_deepth(r);
                                 jvm_printf("dcmpl: %lf < %lf = %d\n", r->lval2, r->dval1, result);
 #endif
-                                (sp++)->ivalue = result;
+                                stack_store_i(sp++, result);
                             }
                             r->pc++;
 
@@ -2395,7 +2438,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             --sp;
                             r->dval2 = (--sp)->dvalue;
                             if ((sp + 0)->ulvalue == 0x7ff8000000000000L || (sp + 2)->ulvalue == 0x7ff8000000000000L) {
-                                (sp++)->ivalue = 1;
+                                stack_store_i(sp++, 1);
                             } else {
                                 s32 result = r->dval2 == r->dval1 ? 0 : (r->dval2 > r->dval1 ? 1 : -1);
 
@@ -2403,7 +2446,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 invoke_deepth(r);
                                 jvm_printf("dcmpg: %lf > %lf = %d\n", r->lval2, r->dval1, result);
 #endif
-                                (sp++)->ivalue = result;
+                                stack_store_i(sp++, result);
                             }
                             r->pc++;
 
@@ -2851,33 +2894,34 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     goto label_nosuchfield_throw;
                                 }
                             }
-                            if (r->fi->_this_class->status < CLASS_STATUS_CLINITED) {
+                            if (!class_is_initialized(r->fi->_this_class)) {
                                 stack->sp = sp;
-                                class_clinit(r->fi->_this_class, r);
+                                ret = class_clinit(r->fi->_this_class, r);
+                                if (ret) goto label_exception_handle;
                                 sp = stack->sp;
                             }
                             if (r->fi->isrefer) {
-                                *r->pc = op_getstatic_ref;
+                                opcode = op_getstatic_ref;
                             } else {
                                 // check variable type to determine s64/s32/f64/f32
                                 switch (r->fi->datatype_bytes) {
                                     case 4: {
-                                        *r->pc = op_getstatic_int;
+                                        opcode = op_getstatic_int;
                                         break;
                                     }
                                     case 1: {
-                                        *r->pc = op_getstatic_byte;
+                                        opcode = op_getstatic_byte;
                                         break;
                                     }
                                     case 8: {
-                                        *r->pc = op_getstatic_long;
+                                        opcode = op_getstatic_long;
                                         break;
                                     }
                                     case 2: {
                                         if (r->fi->datatype_idx == DATATYPE_JCHAR) {
-                                            *r->pc = op_getstatic_jchar;
+                                            opcode = op_getstatic_jchar;
                                         } else {
-                                            *r->pc = op_getstatic_short;
+                                            opcode = op_getstatic_short;
                                         }
                                         break;
                                     }
@@ -2886,7 +2930,10 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     }
                                 }
                             }
-                            break;
+                            /* Recursive use during <clinit> is legal, but a failed
+                             * initializer must not leave a quickened field site. */
+                            if (class_is_initialized(r->fi->_this_class)) *r->pc = opcode;
+                            goto dispatch_opcode;
                         }
 
 
@@ -2906,32 +2953,33 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     goto label_nosuchfield_throw;
                                 }
                             }
-                            if (r->fi->_this_class->status < CLASS_STATUS_CLINITED) {
+                            if (!class_is_initialized(r->fi->_this_class)) {
                                 stack->sp = sp;
-                                class_clinit(r->fi->_this_class, r);
+                                ret = class_clinit(r->fi->_this_class, r);
+                                if (ret) goto label_exception_handle;
                                 sp = stack->sp;
                             }
                             if (r->fi->isrefer) {
                                 // garbage collection mark
-                                *r->pc = op_putstatic_ref;
+                                opcode = op_putstatic_ref;
                             } else {
                                 // check variable type to determain long/s32/f64/f32
                                 // non-reference type
                                 switch (r->fi->datatype_bytes) {
                                     case 4: {
-                                        *r->pc = op_putstatic_int;
+                                        opcode = op_putstatic_int;
                                         break;
                                     }
                                     case 1: {
-                                        *r->pc = op_putstatic_byte;
+                                        opcode = op_putstatic_byte;
                                         break;
                                     }
                                     case 8: {
-                                        *r->pc = op_putstatic_long;
+                                        opcode = op_putstatic_long;
                                         break;
                                     }
                                     case 2: {
-                                        *r->pc = op_putstatic_short;
+                                        opcode = op_putstatic_short;
                                         break;
                                     }
                                     default: {
@@ -2939,7 +2987,10 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     }
                                 }
                             }
-                            break;
+                            /* Recursive use during <clinit> is legal, but a failed
+                             * initializer must not leave a quickened field site. */
+                            if (class_is_initialized(r->fi->_this_class)) *r->pc = opcode;
+                            goto dispatch_opcode;
                         }
 
 
@@ -2967,11 +3018,6 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         r->err_msg = utf8_cstr(r->cfr->name);
                                         goto label_nosuchfield_throw;
                                     }
-                                }
-                                if (r->fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                                    stack->sp = sp;
-                                    class_clinit(r->fi->_this_class, r);
-                                    sp = stack->sp;
                                 }
                                 spin_lock(&r->jvm->lock_cloader);
                                 {
@@ -3042,11 +3088,6 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         r->err_msg = utf8_cstr(r->cfr->name);
                                         goto label_nosuchfield_throw;
                                     }
-                                }
-                                if (r->fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                                    stack->sp = sp;
-                                    class_clinit(r->fi->_this_class, r);
-                                    sp = stack->sp;
                                 }
                                 spin_lock(&r->jvm->lock_cloader);
                                 {
@@ -3206,7 +3247,9 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 goto label_nosuchmethod_throw;
                             } else {
                                 *r->pc = op_invokestatic_fast;
-                                _optimize_empty_method_call(r->m, ca, r->pc);
+                                if (class_is_initialized(r->m->_this_class)) {
+                                    _optimize_empty_method_call(r->m, ca, r->pc);
+                                }
                             }
                             break;
                         }
@@ -3270,6 +3313,10 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->other = getClassByConstantClassRef(clazz, r->idx, r);
                             r->ins = NULL;
                             if (r->other) {
+                                if (!class_is_initialized(r->other)) {
+                                    ret = class_clinit(r->other, r);
+                                    if (ret) goto label_exception_handle;
+                                }
                                 r->ins = instance_create(r, r->other);
                             }
                             sp = stack->sp;
@@ -3368,7 +3415,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             if (!r->ins) {
                                 goto label_null_throw;
                             } else {
-                                (sp++)->ivalue = jarray_length(r->ins);
+                                stack_store_i(sp++, jarray_length(r->ins));
                                 r->pc++;
                             }
                             break;
@@ -3423,7 +3470,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 }
                                 sp = stack->sp;
                             }
-                            (sp++)->ivalue = checkok;
+                            stack_store_i(sp++, checkok);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3490,7 +3537,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             switch (*r->pc) {
                                 case op_iload:
                                 case op_fload: {
-                                    (sp++)->ivalue = localvar[*((u16 *) (r->pc + 1))].ivalue;
+                                    stack_store_i(sp++, localvar[*((u16 *) (r->pc + 1))].ivalue);
                                     r->pc += 3;
                                     break;
                                 }
@@ -3501,14 +3548,14 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 }
                                 case op_lload:
                                 case op_dload: {
-                                    (sp++)->lvalue = localvar[*((u16 *) (r->pc + 1))].lvalue;
+                                    stack_store_l(sp++, localvar[*((u16 *) (r->pc + 1))].lvalue);
                                     sp++;
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_istore:
                                 case op_fstore: {
-                                    localvar[*((u16 *) (r->pc + 1))].ivalue = (--sp)->ivalue;
+                                    stack_store_i(&localvar[*((u16 *) (r->pc + 1))], (--sp)->ivalue);
                                     r->pc += 3;
                                     break;
                                 }
@@ -3520,7 +3567,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 case op_lstore:
                                 case op_dstore: {
                                     --sp;
-                                    localvar[*((u16 *) (r->pc + 1))].lvalue = (--sp)->lvalue;
+                                    stack_store_l(&localvar[*((u16 *) (r->pc + 1))], (--sp)->lvalue);
                                     r->pc += 3;
                                     break;
                                 }
@@ -3675,7 +3722,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->idx = *((u16 *) (r->pc + 1));
                             r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
                             r->ptr = getStaticFieldPtr(r->fi);
-                            (sp++)->lvalue = *((s64 *) r->ptr);
+                            stack_store_l(sp++, *((s64 *) r->ptr));
                             sp++;
                             r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
@@ -3689,7 +3736,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->idx = *((u16 *) (r->pc + 1));
                             r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
                             r->ptr = getStaticFieldPtr(r->fi);
-                            (sp++)->ivalue = *((s32 *) r->ptr);
+                            stack_store_i(sp++, *((s32 *) r->ptr));
                             r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3702,7 +3749,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->idx = *((u16 *) (r->pc + 1));
                             r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
                             r->ptr = getStaticFieldPtr(r->fi);
-                            (sp++)->ivalue = *((s16 *) r->ptr);
+                            stack_store_i(sp++, *((s16 *) r->ptr));
                             r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3715,7 +3762,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->idx = *((u16 *) (r->pc + 1));
                             r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
                             r->ptr = getStaticFieldPtr(r->fi);
-                            (sp++)->ivalue = *((u16 *) r->ptr);
+                            stack_store_i(sp++, *((u16 *) r->ptr));
                             r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3728,7 +3775,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->idx = *((u16 *) (r->pc + 1));
                             r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
                             r->ptr = getStaticFieldPtr(r->fi);
-                            (sp++)->ivalue = *((s8 *) r->ptr);
+                            stack_store_i(sp++, *((s8 *) r->ptr));
                             r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3833,7 +3880,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 r->ptr = &(instance_fields(r->ins)[r->offset]);
 
-                                (sp++)->lvalue = *((s64 *) r->ptr);
+                                stack_store_l(sp++, *((s64 *) r->ptr));
                                 sp++;
                                 r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
@@ -3853,7 +3900,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 r->ptr = &(instance_fields(r->ins)[r->offset]);
 
-                                (sp++)->ivalue = *((s32 *) r->ptr);
+                                stack_store_i(sp++, *((s32 *) r->ptr));
                                 r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -3872,7 +3919,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 r->ptr = &(instance_fields(r->ins)[r->offset]);
 
-                                (sp++)->ivalue = *((s16 *) r->ptr);
+                                stack_store_i(sp++, *((s16 *) r->ptr));
                                 r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -3891,7 +3938,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 r->ptr = &(instance_fields(r->ins)[r->offset]);
 
-                                (sp++)->ivalue = *((u16 *) r->ptr);
+                                stack_store_i(sp++, *((u16 *) r->ptr));
                                 r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
@@ -3910,7 +3957,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 r->ptr = &(instance_fields(r->ins)[r->offset]);
 
-                                (sp++)->ivalue = *((s8 *) r->ptr);
+                                stack_store_i(sp++, *((s8 *) r->ptr));
                                 r->pc += 3;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);

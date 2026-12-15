@@ -174,6 +174,9 @@ void gc_pause(GcCollector *collector);
 
 void gc_make_room(MiniJVM *jvm);
 
+/* Asynchronously request a Java-visible explicit collection. */
+void gc_request_explicit(MiniJVM *jvm);
+
 void gc_resume(GcCollector *collector);
 
 MemoryBlock *gc_is_alive(GcCollector *collector, __refer obj);
@@ -190,6 +193,8 @@ void gc_move_objs_thread_2_gc(Runtime *runtime);
 
 /* Immix side-list registration (no-op on the malloc backend). */
 void gc_side_register_instance(Runtime *runtime, Instance *ins);
+/* Fast form for callers that have already selected the Immix backend. */
+void gc_side_register_instance_immix(GcCollector *collector, Instance *ins);
 void gc_side_register_jthread_for_jvm(MiniJVM *jvm, Instance *ins);
 
 void gc_dump_runtime(GcCollector *collector);

@@ -361,10 +361,10 @@ static inline Runtime *runtime_create_inl(Runtime *parent) {
         runtime->thrd_info = threadinfo_create();
         runtime->thrd_info->top_runtime = runtime;
     } else {
-        Runtime *top_runtime = parent->thrd_info->top_runtime;
-        runtime = top_runtime->runtime_pool_header;
+        JavaThreadInfo *thrd_info = parent->thrd_info;
+        runtime = thrd_info->runtime_pool_head;
         if (runtime) {
-            top_runtime->runtime_pool_header = runtime->next;
+            thrd_info->runtime_pool_head = runtime->next;
         } else {
             runtime = _runtime_alloc();
             runtime->jvm = parent->jvm;
@@ -380,12 +380,13 @@ static inline Runtime *runtime_create_inl(Runtime *parent) {
 
 
 static inline void runtime_destroy_inl(Runtime *runtime) {
-    Runtime *top_runtime = runtime->thrd_info->top_runtime;
+    JavaThreadInfo *thrd_info = runtime->thrd_info;
+    Runtime *top_runtime = thrd_info->top_runtime;
     if (top_runtime != runtime) {
-        runtime->next = top_runtime->runtime_pool_header;
-        top_runtime->runtime_pool_header = runtime;
+        runtime->next = thrd_info->runtime_pool_head;
+        thrd_info->runtime_pool_head = runtime;
     } else {
-        Runtime *next = top_runtime->runtime_pool_header;
+        Runtime *next = thrd_info->runtime_pool_head;
         while (next) {
             Runtime *r = next;
             next = r->next;
@@ -393,8 +394,8 @@ static inline void runtime_destroy_inl(Runtime *runtime) {
         }
 
         stack_destroy(runtime->stack);
-        threadinfo_destroy(runtime->thrd_info);
-        runtime->runtime_pool_header = NULL;
+        thrd_info->runtime_pool_head = NULL;
+        threadinfo_destroy(thrd_info);
         jvm_free(runtime);
     }
 }

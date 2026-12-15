@@ -1226,8 +1226,8 @@ s32 call_method(MiniJVM *jvm, c8 *p_classname, c8 *p_methodname, c8 *p_methoddes
         }
     }
     //装入主类
-    JClass *clazz = classes_load_get_with_clinit(jloader, str_mainClsName, runtime);
-
+    /* execute_method_impl propagates initializer failures at method entry. */
+    JClass *clazz = classes_load_get_with_resolve(jloader, str_mainClsName, runtime);
 
     ret = 0;
     if (clazz) {

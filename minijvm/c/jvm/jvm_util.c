@@ -82,8 +82,11 @@ JClass *classes_load_get_without_resolve(Instance *jloader, Utf8String *ustr, Ru
 
 JClass *classes_load_get_with_resolve(Instance *jloader, Utf8String *ustr, Runtime *runtime) {
     JClass *cl = classes_load_get_without_resolve(jloader, ustr, runtime);
-    if (cl && cl->status < CLASS_STATUS_PREPARED) {
+    if (cl && ATOMIC_LOAD_ACQUIRE32(&cl->status) < CLASS_STATUS_PREPARED) {
+        /* A class is registered before class_parse finishes preparation. */
+        vm_share_lock(runtime->jvm);
         class_prepar(jloader, cl, runtime);
+        vm_share_unlock(runtime->jvm);
     }
     return cl;
 }
@@ -97,8 +100,8 @@ JClass *classes_load_get_with_clinit_c(Instance *jloader, c8 const *pclassName, 
 
 JClass *classes_load_get_with_clinit(Instance *jloader, Utf8String *ustr, Runtime *runtime) {
     JClass *cl = classes_load_get_without_resolve(jloader, ustr, runtime);
-    if (cl && cl->status < CLASS_STATUS_CLINITED) {
-        class_clinit(cl, runtime);
+    if (cl && !class_is_initialized(cl) && class_clinit(cl, runtime)) {
+        return NULL;
     }
     return cl;
 }
@@ -1467,6 +1470,7 @@ s64 jarray_get_field(Instance *arr, s32 index) {
 //===============================    实例化对象  ==================================
 
 Instance *instance_create(Runtime *runtime, JClass *clazz) {
+    GcCollector *collector = runtime->jvm->collector;
     s32 insSize = jvm_instance_alloc_size(clazz);
     if (insSize < 0) return NULL;
     Instance *ins = gc_obj_alloc(runtime, insSize, IMMIX_OBJECT_INSTANCE);
@@ -1483,11 +1487,11 @@ Instance *instance_create(Runtime *runtime, JClass *clazz) {
     //    if (utf8_equals_c(clazz->name, "java/lang/String")) {
     //        s32 debug = 1;
     //    }
-    if (!gc_backend_is_immix(runtime->jvm)) {
+    if (!collector->immix_heap) {
         //immix: enumerated by block bitmap
         gc_obj_reg(runtime, ins);
     } else {
-        gc_side_register_instance(runtime, ins); //weak/finalizable/loader side lists
+        gc_side_register_instance_immix(collector, ins); //weak/finalizable/loader side lists
     }
     return ins;
 }
@@ -1836,14 +1840,8 @@ s32 jstring_index_of(Instance *jstr, u16 ch, s32 startAt, Runtime *runtime) {
 }
 
 s32 jstring_equals(Instance *jstr1, Instance *jstr2, Runtime *runtime) {
-    if (!jstr1 && !jstr2) {
-        //两个都是null
-        return 1;
-    } else if (!jstr1) {
-        return 0;
-    } else if (!jstr2) {
-        return 0;
-    }
+    if (jstr1 == jstr2) return 1;
+    if (!jstr1 || !jstr2) return 0;
     Instance *arr1 = jstring_get_value_array(jstr1, runtime); //取得 c8[] value
     Instance *arr2 = jstring_get_value_array(jstr2, runtime); //取得 c8[] value
     s32 count1 = 0, offset1 = 0, count2 = 0, offset2 = 0;
@@ -1861,11 +1859,18 @@ s32 jstring_equals(Instance *jstr1, Instance *jstr2, Runtime *runtime) {
     } else if (count1 == 0 && count2 == 0) {
         return 1;
     }
+    if (arr1 == arr2 && offset1 == offset2) return 1;
     if (arr1 && arr2 && jarray_length(arr1) > 0 && jarray_length(arr2) > 0) {
         u16 *jchar_arr1 = (u16 *) jarray_body(arr1);
         u16 *jchar_arr2 = (u16 *) jarray_body(arr2);
         s32 i;
-        for (i = 0; i < count1; i++) {
+        for (i = 0; count1 - i >= 4; i += 4) {
+            u64 chars1, chars2;
+            memcpy(&chars1, &jchar_arr1[i + offset1], sizeof(chars1));
+            memcpy(&chars2, &jchar_arr2[i + offset2], sizeof(chars2));
+            if (chars1 != chars2) return 0;
+        }
+        for (; i < count1; i++) {
             if (jchar_arr1[i + offset1] != jchar_arr2[i + offset2]) {
                 return 0;
             }
@@ -2218,8 +2223,19 @@ s64 threadSleep(s64 ms) {
 s32 instance_hold_to_thread(Instance *ins, Runtime *runtime) {
     if (!runtime || !ins) return 0;
     GcTempRootTable *t = &runtime->thrd_info->temp_roots;
-    s32 i;
-    for (i = 0; i < t->count; i++) {
+    s32 i, scan_count = t->count;
+    if (scan_count > 0) {
+        GcTempRootEntry *last = &t->entries[scan_count - 1];
+        if (last->object == ins) {
+            if (last->ref_count == UINT32_MAX) {
+                jvm_fatal_oom("temp-root-refcount", sizeof(GcTempRootEntry));
+            }
+            last->ref_count++;
+            return 0;
+        }
+        scan_count--;
+    }
+    for (i = 0; i < scan_count; i++) {
         if (t->entries[i].object == ins) {
             if (t->entries[i].ref_count == UINT32_MAX) {
                 jvm_fatal_oom("temp-root-refcount", sizeof(GcTempRootEntry));
@@ -2260,8 +2276,16 @@ s32 instance_hold_to_thread(Instance *ins, Runtime *runtime) {
 void instance_release_from_thread(Instance *ins, Runtime *runtime) {
     if (!runtime || !ins) return;
     GcTempRootTable *t = &runtime->thrd_info->temp_roots;
-    s32 i;
-    for (i = 0; i < t->count; i++) {
+    s32 i, scan_count = t->count;
+    if (scan_count > 0) {
+        GcTempRootEntry *last = &t->entries[scan_count - 1];
+        if (last->object == ins) {
+            if (--last->ref_count == 0) t->count--;
+            return;
+        }
+        scan_count--;
+    }
+    for (i = 0; i < scan_count; i++) {
         if (t->entries[i].object == ins) {
             if (--t->entries[i].ref_count == 0) {
                 t->entries[i] = t->entries[--t->count]; //swap-remove with tail

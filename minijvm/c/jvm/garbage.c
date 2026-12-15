@@ -479,10 +479,8 @@ static void _gc_request_collection_async(MiniJVM *jvm,
                                          size_t requested_bytes) {
     GcCollector *collector = jvm ? jvm->collector : NULL;
     if (!collector) return;
-    if (collector->gc_request) return; //already armed or a cycle is in flight
     spin_lock(&collector->lock);
     if (collector->gc_request) {
-        //re-check under the lock
         spin_unlock(&collector->lock);
         return;
     }
@@ -498,6 +496,14 @@ static void _gc_request_collection_async(MiniJVM *jvm,
     //Retain the wakeup even if the GC has not entered its idle wait yet.
     //The collector lock is released before taking the independent wake lock.
     gc_wakeup_notify(&collector->wakeup);
+}
+
+/* Both collectors consume gc_request and signal a completed cycle. Keep
+ * lastgc owned by the GC thread, including on 32-bit targets. */
+void gc_request_explicit(MiniJVM *jvm) {
+    if (jvm && jvm->collector) {
+        _gc_request_collection_async(jvm, IMMIX_GC_EXPLICIT, 0);
+    }
 }
 
 static ImmixResult _gc_request_collection(void *context,
@@ -1043,8 +1049,12 @@ s32 _gc_thread_run(void *para) {
                 immix_overload = immix_should_collect((ImmixHeap *) collector->immix_heap, 0);
             }
         }
-        if (cur_mil - collector->lastgc > jvm->garbage_collect_period_ms || overload ||
-            immix_overload) {
+        /* Immix already uses allocation debt and heap pressure to trigger
+         * collection. A wall-clock fallback only adds full STW scans without
+         * reducing allocation pressure, so retain it for the classic GC. */
+        if ((!collector->immix_heap &&
+             cur_mil - collector->lastgc > jvm->garbage_collect_period_ms) ||
+            overload || immix_overload) {
             _garbage_collect(collector);
             collector->lastgc = cur_mil;
         } else {
@@ -1076,26 +1086,30 @@ typedef struct _ImmixPendingData {
  * threads inside instance_create, so the push MUST take the list spinlock
  * (_gc_side_compact may stay lock-free: it runs under STW with every
  * registrar suspended). */
-static void _gc_side_register(Runtime *runtime, Instance *ins, ArrayList *list) {
+static void _gc_side_register(Instance *ins, ArrayList *list) {
     if (!ins) return;
     if (!arraylist_push_back(list, ins)) {
         jvm_fatal_oom("gc-side-list", sizeof(void *));
     }
 }
 
+void gc_side_register_instance_immix(GcCollector *collector, Instance *ins) {
+    if (!collector || !ins) return;
+    if (GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag)) {
+        _gc_side_register(ins, collector->side_weakrefs);
+    }
+    if (ins->mb.clazz->finalizeMethod) {
+        _gc_side_register(ins, collector->side_finalizable);
+    }
+    if (GCFLAG_JLOADER_GET(ins->mb.gcflag)) {
+        _gc_side_register(ins, collector->side_capturable);
+    }
+}
+
 void gc_side_register_instance(Runtime *runtime, Instance *ins) {
     if (!runtime || !ins || !runtime->jvm) return;
     if (!gc_backend_is_immix(runtime->jvm)) return;
-    GcCollector *collector = runtime->jvm->collector;
-    if (GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag)) {
-        _gc_side_register(runtime, ins, collector->side_weakrefs);
-    }
-    if (ins->mb.clazz->finalizeMethod) {
-        _gc_side_register(runtime, ins, collector->side_finalizable);
-    }
-    if (GCFLAG_JLOADER_GET(ins->mb.gcflag)) {
-        _gc_side_register(runtime, ins, collector->side_capturable);
-    }
+    gc_side_register_instance_immix(runtime->jvm->collector, ins);
 }
 
 void gc_side_register_jthread_for_jvm(MiniJVM *jvm, Instance *ins) {

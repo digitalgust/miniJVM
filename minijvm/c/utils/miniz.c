@@ -4519,6 +4519,74 @@ static int mz_remove(const char *path) {
         return mz_zip_set_error(pZip, MZ_ZIP_FILE_NOT_FOUND);
     }
 
+    /* The central-directory index is sorted without regard to case. Search
+     * that index for the folded-name range, then compare the small equal-name
+     * range byte-for-byte. This keeps exact ZIP/JAR lookup case-sensitive and
+     * preserves first-entry behavior for duplicate names. */
+    static mz_bool mz_zip_locate_file_binary_search_case_sensitive(
+            mz_zip_archive *pZip, const char *pFilename, mz_uint32 *pIndex)
+    {
+        mz_zip_internal_state *pState = pZip->m_pState;
+        const mz_zip_array *pCentral_dir_offsets = &pState->m_central_dir_offsets;
+        const mz_zip_array *pCentral_dir = &pState->m_central_dir;
+        mz_uint32 *pIndices = &MZ_ZIP_ARRAY_ELEMENT(&pState->m_sorted_central_dir_offsets, mz_uint32, 0);
+        const mz_uint32 size = pZip->m_total_files;
+        const mz_uint filename_len = (mz_uint)strlen(pFilename);
+        mz_int64 l = 0, h = (mz_int64)size - 1;
+
+        if (pIndex)
+            *pIndex = 0;
+
+        while (l <= h)
+        {
+            mz_int64 m = l + ((h - l) >> 1);
+            int comp = mz_zip_filename_compare(pCentral_dir, pCentral_dir_offsets,
+                                               pIndices[(mz_uint32)m],
+                                               pFilename, filename_len);
+            if (!comp)
+            {
+                mz_int64 first = m, last = m, pos;
+                mz_uint32 best_index = MZ_UINT32_MAX;
+                while (first > 0 &&
+                       !mz_zip_filename_compare(pCentral_dir, pCentral_dir_offsets,
+                                                pIndices[(mz_uint32)(first - 1)],
+                                                pFilename, filename_len))
+                    first--;
+                while ((mz_uint64)(last + 1) < size &&
+                       !mz_zip_filename_compare(pCentral_dir, pCentral_dir_offsets,
+                                                pIndices[(mz_uint32)(last + 1)],
+                                                pFilename, filename_len))
+                    last++;
+
+                for (pos = first; pos <= last; pos++)
+                {
+                    mz_uint32 file_index = pIndices[(mz_uint32)pos];
+                    const mz_uint8 *pHeader = &MZ_ZIP_ARRAY_ELEMENT(
+                            pCentral_dir, mz_uint8,
+                            MZ_ZIP_ARRAY_ELEMENT(pCentral_dir_offsets, mz_uint32, file_index));
+                    mz_uint entry_len = MZ_READ_LE16(pHeader + MZ_ZIP_CDH_FILENAME_LEN_OFS);
+                    const mz_uint8 *pEntry_name = pHeader + MZ_ZIP_CENTRAL_DIR_HEADER_SIZE;
+                    if (entry_len == filename_len &&
+                        !memcmp(pEntry_name, pFilename, filename_len) &&
+                        file_index < best_index)
+                        best_index = file_index;
+                }
+                if (best_index != MZ_UINT32_MAX)
+                {
+                    if (pIndex)
+                        *pIndex = best_index;
+                    return MZ_TRUE;
+                }
+                return mz_zip_set_error(pZip, MZ_ZIP_FILE_NOT_FOUND);
+            }
+            else if (comp < 0)
+                l = m + 1;
+            else
+                h = m - 1;
+        }
+        return mz_zip_set_error(pZip, MZ_ZIP_FILE_NOT_FOUND);
+    }
+
     int mz_zip_reader_locate_file(mz_zip_archive *pZip, const char *pName, const char *pComment, mz_uint flags)
     {
         mz_uint32 index;
@@ -4539,11 +4607,14 @@ static int mz_remove(const char *path) {
         if ((!pZip) || (!pZip->m_pState) || (!pName))
             return mz_zip_set_error(pZip, MZ_ZIP_INVALID_PARAMETER);
 
-        /* See if we can use a binary search */
+        /* See if we can use a binary search. */
         if (((pZip->m_pState->m_init_flags & MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY) == 0) &&
             (pZip->m_zip_mode == MZ_ZIP_MODE_READING) &&
-            ((flags & (MZ_ZIP_FLAG_IGNORE_PATH | MZ_ZIP_FLAG_CASE_SENSITIVE)) == 0) && (!pComment) && (pZip->m_pState->m_sorted_central_dir_offsets.m_size))
+            ((flags & MZ_ZIP_FLAG_IGNORE_PATH) == 0) && (!pComment) &&
+            (pZip->m_pState->m_sorted_central_dir_offsets.m_size))
         {
+            if (flags & MZ_ZIP_FLAG_CASE_SENSITIVE)
+                return mz_zip_locate_file_binary_search_case_sensitive(pZip, pName, pIndex);
             return mz_zip_locate_file_binary_search(pZip, pName, pIndex);
         }
 

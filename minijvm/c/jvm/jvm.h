@@ -621,6 +621,7 @@ enum {
     CLASS_STATUS_LOADED,
     CLASS_STATUS_PREPARING,
     CLASS_STATUS_PREPARED,
+    CLASS_STATUS_CLINIT_FAILED,
     CLASS_STATUS_CLINITING,
     CLASS_STATUS_CLINITED,
 };
@@ -1044,8 +1045,7 @@ struct _CodeAttribute {
         s32 len;
         volatile s32 state;
         volatile s32 interpreted_count;
-        /* hot-int-local cache slots chosen at compile time; an OSR entry
-         * must preload the same S2/S3 registers the body expects */
+        /* Up to two integer locals cached in saved registers. */
         s16 hot_local[2];
         /* bc_pos -> OSR trampoline machine code (see jit_osr_execute) */
         Pairlist *osr_entry_list;
@@ -1257,9 +1257,13 @@ typedef struct _ItableEntry {
     s32 slot_count;
 } ItableEntry;
 
+typedef struct _ItableRow {
+    JClass *interface_class;
+    ItableEntry entry;
+} ItableRow;
+
 typedef struct _Itable {
-    JClass **interfaces; //[itable_length] row owner identity
-    ItableEntry *entries; //[itable_length]
+    ItableRow *rows; //[itable_length], interface identity beside its dispatch data
 } Itable;
 
 //============================================
@@ -1325,7 +1329,7 @@ struct _ClassType {
     ArrayList *supers; //cache superclass and interfaces , for checkcast and instanceof
 
     //
-    s8 status;
+    s32 status; // aligned for release publication and JIT acquire loads
     u8 is_primitive; //primitive data type int/long/short/char/short/byte/float/double
     u8 is_jcloader; //is java classoader
     u8 is_weakref; //
@@ -1379,7 +1383,12 @@ s32 select_dispatch_target_resolved(ConstantMethodRef *cmr, Instance *receiver,
 
 void _class_optimize(JClass *clazz);
 
-void class_clinit(JClass *clazz, Runtime *runtime);
+static inline s32 class_is_initialized(JClass *clazz) {
+    return ATOMIC_LOAD_ACQUIRE32(&clazz->status) == CLASS_STATUS_CLINITED;
+}
+
+/* On EXCEPTION the only new stack entry is the throwable. */
+s32 class_clinit(JClass *clazz, Runtime *runtime);
 
 void class_build_vtable(JClass *clazz);
 
@@ -1620,6 +1629,7 @@ struct _JavaThreadInfo {
     Instance *jthread;
     Instance *context_classloader;
     Runtime *top_runtime;
+    Runtime *runtime_pool_head;
     MemoryBlock pack;
     GcTempRootTable temp_roots; //jni temp roots for this thread, refcounted
     ArrayList *objs_array; //thread's registered objects, spliced to the GC at pause
@@ -1685,6 +1695,7 @@ struct _StackFrame {
     StackEntry *sp;
     StackEntry *gc_clean;
     s32 max_size;
+    StackEntry *store_end;
 };
 
 
@@ -1704,10 +1715,7 @@ struct _Runtime {
     s16 localvar_slots;
 
     //
-    union {
-        Runtime *runtime_pool_header; // cache runtimes for performance
-        Runtime *next; //for runtime pools linklist
-    };
+    Runtime *next; //for runtime pools linklist
 
     JniEnv *jnienv;
 
@@ -1788,9 +1796,33 @@ static inline s32 stack_size(RuntimeStack *stack) {
     return (s32) (stack->sp - stack->store);
 }
 
+/* Numeric values and references occupy separate fields. A reused slot
+ * must stop being a conservative GC root when it becomes numeric. */
+static inline void stack_store_i(StackEntry *slot, s32 value) {
+    slot->ivalue = value;
+    slot->rvalue = NULL;
+}
+
+static inline void stack_store_l(StackEntry *slot, s64 value) {
+    slot->lvalue = value;
+    slot->rvalue = NULL;
+    slot[1].rvalue = NULL;
+}
+
+static inline void stack_store_f(StackEntry *slot, f32 value) {
+    slot->fvalue = value;
+    slot->rvalue = NULL;
+}
+
+static inline void stack_store_d(StackEntry *slot, f64 value) {
+    slot->dvalue = value;
+    slot->rvalue = NULL;
+    slot[1].rvalue = NULL;
+}
+
 /* push Integer */
 static inline void push_int(RuntimeStack *stack, s32 value) {
-    stack->sp->ivalue = value; //clear 64bit
+    stack_store_i(stack->sp, value);
     ++stack->sp;
 }
 
@@ -1802,7 +1834,7 @@ static inline s32 pop_int(RuntimeStack *stack) {
 
 /* push Double */
 static inline void push_double(RuntimeStack *stack, f64 value) {
-    stack->sp->dvalue = value;
+    stack_store_d(stack->sp, value);
     ++stack->sp;
     ++stack->sp;
 }
@@ -1816,7 +1848,7 @@ static inline f64 pop_double(RuntimeStack *stack) {
 
 /* push Float */
 static inline void push_float(RuntimeStack *stack, f32 value) {
-    stack->sp->fvalue = value;
+    stack_store_f(stack->sp, value);
     ++stack->sp;
 }
 
@@ -1828,7 +1860,7 @@ static inline f32 pop_float(RuntimeStack *stack) {
 
 /* push Long */
 static inline void push_long(RuntimeStack *stack, s64 value) {
-    stack->sp->lvalue = value;
+    stack_store_l(stack->sp, value);
     ++stack->sp;
     ++stack->sp;
 }
@@ -1928,7 +1960,7 @@ static inline void localvar_init(Runtime *runtime, s32 var_slots, s32 para_slots
     runtime->localvar_slots = max_slots;
     s32 reserve_slots = max_slots - para_slots;
     if (reserve_slots) {
-        //memset(&stack->store[stack_size(stack)], 0, reserve_slots * sizeof(StackEntry));
+        for (s32 i = 0; i < reserve_slots; ++i) stack->sp[i].rvalue = NULL;
         stack->sp += reserve_slots;
     }
 }
@@ -1940,7 +1972,7 @@ static inline void localvar_dispose(Runtime *runtime) {
 
 
 static inline void localvar_setInt(LocalVarItem *localvar, s32 index, s32 val) {
-    localvar[index].ivalue = val;
+    stack_store_i(localvar + index, val);
 }
 
 static inline s32 localvar_getInt(LocalVarItem *localvar, s32 index) {
@@ -1948,7 +1980,9 @@ static inline s32 localvar_getInt(LocalVarItem *localvar, s32 index) {
 }
 
 static inline void localvar_setLong(LocalVarItem *localvar, s32 index, s64 val) {
+    /* Debugger callers may expose only this one physical slot. */
     localvar[index].lvalue = val;
+    localvar[index].rvalue = NULL;
 }
 
 static inline s64 localvar_getLong(LocalVarItem *localvar, s32 index) {

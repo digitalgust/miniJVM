@@ -9,6 +9,10 @@ extern "C" {
 #include "arraylist.h"
 #include "utf8_string.h"
 
+/* Serialize archive reads and updates with Java file deletion/rename. */
+void zip_file_lock(void);
+void zip_file_unlock(void);
+
 s32 zip_loadfile(char const *jarpath, char const *filename, ByteBuf *buf);
 
 s32 zip_loadfile_to_mem(char const *jarpath, char const *filename, c8 *buf, s64 bufsize);
