@@ -307,7 +307,9 @@ void threadlist_remove(Runtime *runtime) {
 }
 
 void threadlist_add(Runtime *runtime) {
-    if (runtime)arraylist_push_back(runtime->jvm->thread_list, runtime);
+    if (runtime && !arraylist_push_back(runtime->jvm->thread_list, runtime)) {
+        jvm_fatal_oom("thread-list", sizeof(ArrayListValue));
+    }
 }
 
 s32 threadlist_count_none_daemon(MiniJVM *jvm) {
@@ -762,14 +764,13 @@ s32 jthread_init(MiniJVM *jvm, Instance *jthread) {
 }
 
 s32 jthread_dispose(Instance *jthread, Runtime *runtime) {
+    jthread_set_stackframe_value(runtime->jvm, jthread, NULL);
     gc_move_objs_thread_2_gc(runtime);
     threadlist_remove(runtime);
     if (jdwp_client_count(runtime->jvm->jdwpserver)) {
         //jdwpserver might stoped when
         event_on_thread_death(runtime->jvm->jdwpserver, runtime->thrd_info->jthread);
     }
-    //destroy
-    jthread_set_stackframe_value(runtime->jvm, jthread, NULL);
 
     return 0;
 }
@@ -1611,7 +1612,7 @@ void instance_init(Instance *ins, Runtime *runtime) {
     instance_init_with_para(ins, runtime, "()V", NULL);
 }
 
-void instance_init_with_para(Instance *ins, Runtime *runtime, c8 *methodtype, RuntimeStack *para) {
+s32 instance_init_with_para(Instance *ins, Runtime *runtime, c8 *methodtype, RuntimeStack *para) {
     if (ins) {
         Utf8String *methodName = utf8_create_c("<init>");
         Utf8String *methodType = utf8_create_c(methodtype);
@@ -1632,7 +1633,9 @@ void instance_init_with_para(Instance *ins, Runtime *runtime, c8 *methodtype, Ru
         }
         utf8_destroy(methodName);
         utf8_destroy(methodType);
+        return ret;
     }
+    return RUNTIME_STATUS_ERROR;
 }
 
 void instance_finalize(Instance *ins, Runtime *runtime) {

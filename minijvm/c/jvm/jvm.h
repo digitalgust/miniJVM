@@ -1514,7 +1514,7 @@ Instance *instance_create(Runtime *runtime, JClass *clazz);
 
 void instance_init(Instance *ins, Runtime *runtime);
 
-void instance_init_with_para(Instance *ins, Runtime *runtime, c8 *methodtype, RuntimeStack *para);
+s32 instance_init_with_para(Instance *ins, Runtime *runtime, c8 *methodtype, RuntimeStack *para);
 
 void instance_finalize(Instance *ins, Runtime *runtime);
 
@@ -1937,6 +1937,8 @@ s32 is_ref(StackEntry *entry);
 //======================= localvar =============================
 
 Runtime *runtime_create(MiniJVM *jvm);
+
+void runtime_detach_mutator(Runtime *runtime);
 
 void runtime_destroy(Runtime *runtime);
 

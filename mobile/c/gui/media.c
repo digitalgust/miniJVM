@@ -82,9 +82,11 @@ static CallbackRuntimeEntry *get_or_create_runtime(CallbackRuntimeEntry **entrie
     Runtime *runtime = env->runtime_create(refers.jvm);
     if (!runtime) return NULL;
     env->thread_boundle(runtime);
-    if (runtime->thrd_info && runtime->thrd_info->jthread) {
-        env->jthread_set_daemon_value(runtime->thrd_info->jthread, runtime, 1);
+    if (!runtime->thrd_info->jthread) {
+        env->runtime_destory(runtime);
+        return NULL;
     }
+    env->jthread_set_daemon_value(runtime->thrd_info->jthread, runtime, 1);
 
     entry = (CallbackRuntimeEntry *) calloc(1, sizeof(CallbackRuntimeEntry));
     if (!entry) {
@@ -92,6 +94,9 @@ static CallbackRuntimeEntry *get_or_create_runtime(CallbackRuntimeEntry **entrie
         env->runtime_destory(runtime);
         return NULL;
     }
+    // An audio lease alone does not execute Java. Start in the same idle
+    // state that execute_method restores when the outer callback returns.
+    if (entries == &refers.audio_runtime_list) env->jthread_block_enter(runtime);
     entry->key = key;
     entry->thread_key = thread_key;
     entry->runtime = runtime;
