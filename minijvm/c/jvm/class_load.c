@@ -1368,6 +1368,11 @@ void _changeBytesOrder(MethodInfo *method) {
     memcpy(ca->bytecode_for_jit, ca->code, ca->code_length);
 
     u8 *mc = ca->code;
+    // Method references resolve later in class_clinit. Classify the callee
+    // now, before its code is shared with interpreters and the JIT.
+    method->is_empty_return = ca->code_length == 1 && mc[0] == op_return
+                              && method->return_slots == 0 && !method->is_sync
+                              && !method->is_native && !(method->access_flags & ACC_ABSTRACT);
     if (ca->code_length == 5) {
         //optimize getter eg: void getSize(){return this.size;}
         u8 mc4 = mc[4];

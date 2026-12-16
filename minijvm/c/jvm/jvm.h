@@ -1210,6 +1210,7 @@ struct _MethodInfo {
     u8 is_static;
     u8 is_getter;
     u8 is_setter;
+    u8 is_empty_return;
 #if _JVM_DEBUG_METHOD_PROFILE
     s64 profile_total_time;
     s64 profile_count;

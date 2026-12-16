@@ -400,47 +400,6 @@ static inline void _synchronized_unlock_method(MethodInfo *method, Runtime *runt
     }
 }
 
-/**
- *    only static and special can be optimize , invokevirtual and invokeinterface may called by diff instance
- * @param subm
- * @param parent_method_code
- */
-static inline void _optimize_empty_method_call(MethodInfo *subm, CodeAttribute *parent_ca, u8 *parent_method_code) {
-    CodeAttribute *ca = subm->converted_code;
-    u8 *parent_jit_code = &parent_ca->bytecode_for_jit[parent_method_code - parent_ca->code];
-    if (ca && ca->code_length == 1 && *ca->code == op_return) {
-        //empty method, do nothing
-        s32 paras = subm->para_slots; //
-
-        if (paras == 0) {
-            *parent_method_code = op_nop;
-            *(parent_method_code + 1) = op_nop;
-            *(parent_method_code + 2) = op_nop;
-
-            *parent_jit_code = op_nop;
-            *(parent_jit_code + 1) = op_nop;
-            *(parent_jit_code + 2) = op_nop;
-        } else if (paras == 1) {
-            *parent_method_code = op_pop;
-            *(parent_method_code + 1) = op_nop;
-            *(parent_method_code + 2) = op_nop;
-
-            *parent_jit_code = op_pop;
-            *(parent_jit_code + 1) = op_nop;
-            *(parent_jit_code + 2) = op_nop;
-        } else if (paras == 2) {
-            *parent_method_code = op_pop2;
-            *(parent_method_code + 1) = op_nop;
-            *(parent_method_code + 2) = op_nop;
-
-            *parent_jit_code = op_pop2;
-            *(parent_jit_code + 1) = op_nop;
-            *(parent_jit_code + 2) = op_nop;
-        }
-    }
-}
-
-
 static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
     RuntimeStack *stack = runtime->stack;
     FieldInfo *fi = class_get_constant_fieldref(clazz, cfrIdx)->fieldInfo;
@@ -739,7 +698,8 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                 sp = r->stack->sp;
 
                 do {
-                    if (r->jvm->jdwp_enable && jdwp_client_count(r->jvm->jdwpserver)) {
+                    s32 debugging = r->jvm->jdwp_enable && jdwp_client_count(r->jvm->jdwpserver);
+                    if (debugging) {
                         stack->sp = sp;
 
                         if (!r->thrd_info->no_pause) {
@@ -3220,34 +3180,37 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                             break;
                         }
-                        case op_invokespecial: {
+                        case op_invokespecial:
+                        case op_invokespecial_fast:
+                        case op_invokestatic:
+                        case op_invokestatic_fast: {
                             r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
                             r->m = r->cmr->methodInfo;
-
                             if (!r->m) {
                                 r->err_msg = utf8_cstr(r->cmr->name);
                                 goto label_nosuchmethod_throw;
-                            } else {
-                                *r->pc = op_invokespecial_fast;
-                                _optimize_empty_method_call(r->m, ca, r->pc); //if method is empty ,bytecode would replaced 'nop' and 'pop' para
                             }
-                            break;
-                        }
-
-
-                        case op_invokestatic: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
-                            r->m = r->cmr->methodInfo;
-
-                            if (!r->m) {
-                                r->err_msg = utf8_cstr(r->cmr->name);
-                                goto label_nosuchmethod_throw;
-                            } else {
-                                *r->pc = op_invokestatic_fast;
-                                if (class_is_initialized(r->m->_this_class)) {
-                                    _optimize_empty_method_call(r->m, ca, r->pc);
+                            // Never rewrite shared invoke operands. The callee's slot
+                            // count includes the receiver and both slots of long/double.
+                            if (r->m->is_empty_return && class_is_initialized(r->m->_this_class)
+                                && !debugging) {
+                                if (!r->m->is_static && !(sp - r->m->para_slots)->rvalue) {
+                                    goto label_null_throw;
                                 }
+                                sp -= r->m->para_slots;
+                                r->pc += 3;
+                                break;
                             }
+#if _JVM_DEBUG_BYTECODE_PROFILE
+                            spent = nanoTime() - start_at;
+#endif
+                            stack->sp = sp;
+                            ret = execute_method_impl(r->m, r);
+                            sp = stack->sp;
+                            if (ret) {
+                                goto label_exception_handle;
+                            }
+                            r->pc += 3;
                             break;
                         }
 
@@ -4109,40 +4072,6 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 r->pc += 3;
                             }
 
-                            break;
-                        }
-
-
-                        case op_invokespecial_fast: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
-                            r->m = r->cmr->methodInfo;
-#if _JVM_DEBUG_BYTECODE_PROFILE
-                            spent = nanoTime() - start_at;
-#endif
-                            stack->sp = sp;
-                            ret = execute_method_impl(r->m, r);
-                            sp = stack->sp;
-                            if (ret) {
-                                goto label_exception_handle;
-                            }
-                            r->pc += 3;
-                            break;
-                        }
-
-
-                        case op_invokestatic_fast: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
-                            r->m = r->cmr->methodInfo;
-#if _JVM_DEBUG_BYTECODE_PROFILE
-                            spent = nanoTime() - start_at;
-#endif
-                            stack->sp = sp;
-                            ret = execute_method_impl(r->m, r);
-                            sp = stack->sp;
-                            if (ret) {
-                                goto label_exception_handle;
-                            }
-                            r->pc += 3;
                             break;
                         }
 
