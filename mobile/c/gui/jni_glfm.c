@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
 
 #include "glfm.h"
 #include "linmath.h"
@@ -37,101 +38,201 @@ Instance *createJavaString(Runtime *runtime, c8 *cstr) {
 }
 
 /* ==============================   jni callback =================================*/
-static void _callback_error_before_init(int error, const char *description) {
-    fprintf(stderr, "GLFM Error: %s\n", description);
+// An event must use the receiver and method from the same registration.
+// The lock never spans method lookup, runtime creation or Java execution.
+typedef struct {
+    GLFMDisplay *display;
+    Instance *glfm_callback;
+
+    MethodInfo *_callback_surface_error;
+    MethodInfo *_callback_key;
+    MethodInfo *_callback_character;
+    MethodInfo *_callback_render;
+    MethodInfo *_callback_memory_warning;
+    MethodInfo *_callback_keyboard_visible;
+    MethodInfo *_callback_touch;
+    MethodInfo *_callback_surface_destroyed;
+    MethodInfo *_callback_surface_resized;
+    MethodInfo *_callback_app_focus;
+    MethodInfo *_callback_surface_created;
+    MethodInfo *_callback_photo_picked;
+    MethodInfo *_callback_notify;
+    MethodInfo *_callback_orientation_changed;
+} GlfmCallbacks;
+
+static GlfmCallbacks callbacks;
+static pthread_mutex_t callback_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t callbacks_idle = PTHREAD_COND_INITIALIZER;
+static unsigned active_callbacks;
+static bool unloading;
+
+void glfm_init_callbacks(void) {
+    pthread_mutex_lock(&callback_lock);
+    unloading = false;
+    pthread_mutex_unlock(&callback_lock);
+}
+
+static void replace_callbacks_locked(GlfmCallbacks next) {
+    Instance *old = callbacks.glfm_callback;
+    // objs_holder is a set. Re-registering the same receiver must keep its root.
+    if (old != next.glfm_callback && next.glfm_callback)
+        refers.env->garbage_refer_hold(refers.jvm->collector, next.glfm_callback);
+    callbacks = next;
+    if (old != next.glfm_callback && old)
+        refers.env->garbage_refer_release(refers.jvm->collector, old);
+}
+
+void glfmDetach(GLFMDisplay *display) {
+    pthread_mutex_lock(&callback_lock);
+    if (callbacks.display == display) replace_callbacks_locked((GlfmCallbacks){0});
+    pthread_mutex_unlock(&callback_lock);
+}
+
+void glfm_unload_callbacks(void) {
+    pthread_mutex_lock(&callback_lock);
+    unloading = true;
+    replace_callbacks_locked((GlfmCallbacks){0});
+    // Callers already in Java still own a runtime from the media registry.
+    while (active_callbacks) {
+        pthread_cond_wait(&callbacks_idle, &callback_lock);
+    }
+    pthread_mutex_unlock(&callback_lock);
+}
+
+static void end_callback(void) {
+    pthread_mutex_lock(&callback_lock);
+    if (--active_callbacks == 0 && unloading) pthread_cond_broadcast(&callbacks_idle);
+    pthread_mutex_unlock(&callback_lock);
+}
+
+static Runtime *begin_callback(GLFMDisplay *window, MethodInfo **slot, MethodInfo **method) {
+    pthread_mutex_lock(&callback_lock);
+    if (!callbacks.glfm_callback || callbacks.display != window || !*slot) {
+        pthread_mutex_unlock(&callback_lock);
+        return NULL;
+    }
+    active_callbacks++;
+    pthread_mutex_unlock(&callback_lock);
+
+    JniEnv *env = refers.env;
+    Runtime *runtime = getRuntimeCurThread(env);
+    if (!runtime) {
+        end_callback();
+        return NULL;
+    }
+    // Leave the idle state before publishing the receiver on the Java stack.
+    bool outer = runtime->thrd_info->top_runtime->son == NULL;
+    if (outer) env->jthread_block_exit(runtime);
+    pthread_mutex_lock(&callback_lock);
+    *method = callbacks.display == window ? *slot : NULL;
+    if (*method) env->push_ref(runtime->stack, callbacks.glfm_callback);
+    pthread_mutex_unlock(&callback_lock);
+    if (!*method) {
+        if (outer) env->jthread_block_enter(runtime);
+        end_callback();
+        return NULL;
+    }
+    return runtime;
 }
 
 static void _callback_surface_error(GLFMDisplay *window, const char *description) {
-    if (refers._callback_surface_error) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_surface_error, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         Instance *jstr = createJavaString(runtime, description);
         env->push_ref(runtime->stack, jstr);
 
-        s32 ret = env->execute_method(refers._callback_surface_error, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 static bool _callback_key(GLFMDisplay *window, GLFMKey key, GLFMKeyAction action, int mods) {
-    if (refers._callback_key) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_key, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, key);
         env->push_int(runtime->stack, action);
         env->push_int(runtime->stack, mods);
 
-        s32 ret = env->execute_method(refers._callback_key, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         } else {
-            return env->pop_int(runtime->stack);
+            bool result = env->pop_int(runtime->stack);
+            end_callback();
+            return result;
         }
+        end_callback();
     }
     return false;
 }
 
 static void _callback_character(GLFMDisplay *window, const char *utf8, int modifiers) {
-    if (refers._callback_character) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_character, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         Instance *ins = createJavaString(runtime, utf8);
         env->push_ref(runtime->stack, ins);
         env->push_int(runtime->stack, modifiers);
 
-        s32 ret = env->execute_method(refers._callback_character, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 static void _callback_render(GLFMDisplay *window) {
-    if (refers._callback_render) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_render, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
 
-        s32 ret = env->execute_method(refers._callback_render, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
             exit(ret);
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_memory_warning(GLFMDisplay *window) {
-    if (refers._callback_memory_warning) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_memory_warning, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
-        s32 ret = env->execute_method(refers._callback_memory_warning, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_keyboard_visible(GLFMDisplay *window, bool visible, f64 x, f64 y, f64 w, f64 h) {
-    if (refers._callback_keyboard_visible) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_keyboard_visible, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, visible);
         env->push_double(runtime->stack, x);
@@ -139,113 +240,122 @@ void _callback_keyboard_visible(GLFMDisplay *window, bool visible, f64 x, f64 y,
         env->push_double(runtime->stack, w);
         env->push_double(runtime->stack, h);
 
-        s32 ret = env->execute_method(refers._callback_keyboard_visible, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 bool _callback_touch(GLFMDisplay *window, s32 touch, GLFMTouchPhase phase, f64 x, f64 y) {
-    if (refers._callback_touch) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_touch, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, touch);
         env->push_int(runtime->stack, phase);
         env->push_double(runtime->stack, x);
         env->push_double(runtime->stack, y);
 
-        s32 ret = env->execute_method(refers._callback_touch, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         } else {
-            return env->pop_int(runtime->stack);
+            bool result = env->pop_int(runtime->stack);
+            end_callback();
+            return result;
         }
+        end_callback();
     }
     return 1;
 }
 
 
 void _callback_surface_resized(GLFMDisplay *window, s32 w, s32 h) {
-    if (refers._callback_surface_resized) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_surface_resized, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, w);
         env->push_int(runtime->stack, h);
 
-        s32 ret = env->execute_method(refers._callback_surface_resized, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_surface_destroyed(GLFMDisplay *window) {
-    if (refers._callback_surface_destroyed) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_surface_destroyed, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
 
-        s32 ret = env->execute_method(refers._callback_surface_destroyed, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_app_focus(GLFMDisplay *window, bool focus) {
-    if (refers._callback_app_focus) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_app_focus, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, focus);
 
-        s32 ret = env->execute_method(refers._callback_app_focus, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_surface_created(GLFMDisplay *window, s32 w, s32 h) {
-    gladLoadGLES2Loader(glfmGetProcAddress);
-    if (refers._callback_surface_created) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_surface_created, &method);
+    if (runtime) {
+        gladLoadGLES2Loader(glfmGetProcAddress);
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, w);
         env->push_int(runtime->stack, h);
 
-        s32 ret = env->execute_method(refers._callback_surface_created, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void
 _callback_photo_picked(GLFMDisplay *window, s32 uid, const c8 *url, c8 *data, s32 length) {
-    gladLoadGLES2Loader(glfmGetProcAddress);
-    if (refers._callback_photo_picked) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_photo_picked, &method);
+    if (runtime) {
+        gladLoadGLES2Loader(glfmGetProcAddress);
         JniEnv *env = refers.env;
         Instance *jstr_url = createJavaString(runtime, url);
         if (url && !jstr_url) {
             fprintf(stderr, "GLFM photo callback: failed to allocate URL\n");
-            return;
+            goto photo_failed;
         }
         Instance *jarr = NULL;
         if (data) {
@@ -255,61 +365,73 @@ _callback_photo_picked(GLFMDisplay *window, s32 uid, const c8 *url, c8 *data, s3
             env->pop_ref(runtime->stack);
             if (!jarr) {
                 fprintf(stderr, "GLFM photo callback: failed to allocate %d bytes\n", length);
-                return;
+                goto photo_failed;
             }
             memcpy(jarray_body(jarr), data, length);
         }
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, uid);
         env->push_ref(runtime->stack, jstr_url);
         env->push_ref(runtime->stack, jarr);
 
-        s32 ret = env->execute_method(refers._callback_photo_picked, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
+        return;
+photo_failed:
+        env->pop_ref(runtime->stack);
+        if (runtime->thrd_info->top_runtime->son == NULL) env->jthread_block_enter(runtime);
+        end_callback();
     }
 }
 
 void _callback_notify(GLFMDisplay *window, const c8 *key, const c8 *val) {
-    gladLoadGLES2Loader(glfmGetProcAddress);
-    if (refers._callback_notify) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_notify, &method);
+    if (runtime) {
+        gladLoadGLES2Loader(glfmGetProcAddress);
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         Instance *insKey = createJavaString(runtime, key);
         env->push_ref(runtime->stack, insKey);
         Instance *insVal = createJavaString(runtime, val);
         env->push_ref(runtime->stack, insVal);
 
-        s32 ret = env->execute_method(refers._callback_notify, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 void _callback_orientation_changed(GLFMDisplay *window, GLFMInterfaceOrientation orientation) {
-    if (refers._callback_orientation_changed) {
-        Runtime *runtime = getRuntimeCurThread(refers.env);
+    MethodInfo *method;
+    Runtime *runtime = begin_callback(window, &callbacks._callback_orientation_changed, &method);
+    if (runtime) {
         JniEnv *env = refers.env;
-        env->push_ref(runtime->stack, refers.glfm_callback);
         env->push_long(runtime->stack, (s64) (intptr_t) window);
         env->push_int(runtime->stack, orientation);
 
-        s32 ret = env->execute_method(refers._callback_orientation_changed, runtime);
+        s32 ret = env->execute_method(method, runtime);
         if (ret == RUNTIME_STATUS_ERROR) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
+        end_callback();
     }
 }
 
 /* ==============================   jni glfm =================================*/
+
+static MethodInfo *callback_method(Runtime *runtime, Instance *receiver, const char *name, const char *type) {
+    JClass *owner = receiver->mb.clazz;
+    return find_methodInfo_by_name_c(utf8_cstr(owner->name), name, type, owner->jloader, runtime);
+}
 
 int org_mini_glfm_Glfm_glfmSetCallBack(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
@@ -317,13 +439,36 @@ int org_mini_glfm_Glfm_glfmSetCallBack(Runtime *runtime, JClass *clazz) {
     GLFMDisplay *window = (__refer) (intptr_t)
             env->localvar_getLong_2slot(runtime->localvar, pos);
     pos += 2;
-    refers.glfm_callback = env->localvar_getRefer(runtime->localvar, pos++);
+    Instance *receiver = env->localvar_getRefer(runtime->localvar, pos++);
+    if (!window) return 0;
+    if (!receiver) {
+        glfmDetach(window);
+        return 0;
+    }
 
-    //this object not refered by jvm , so needs to hold by jni manaul
-    if (refers.glfm_callback) env->instance_release_from_thread(refers.glfm_callback, runtime);
-    //env->instance_hold_to_thread(refers.glfm_callback, runtime);
-    env->garbage_refer_hold(runtime->jvm->collector, refers.glfm_callback);
+    GlfmCallbacks next = {.display = window, .glfm_callback = receiver};
+    next._callback_key = callback_method(runtime, receiver, "onKey", "(JIII)Z");
+    next._callback_character = callback_method(runtime, receiver, "onCharacter", "(JLjava/lang/String;I)V");
+    next._callback_keyboard_visible = callback_method(runtime, receiver, "onKeyboardVisible", "(JZDDDD)V");
+    next._callback_render = callback_method(runtime, receiver, "onRender", "(J)V");
+    next._callback_memory_warning = callback_method(runtime, receiver, "onMemWarning", "(J)V");
+    next._callback_touch = callback_method(runtime, receiver, "onTouch", "(JIIDD)Z");
+    next._callback_surface_error = callback_method(runtime, receiver, "onSurfaceError", "(JLjava/lang/String;)V");
+    next._callback_surface_created = callback_method(runtime, receiver, "onSurfaceCreated", "(JII)V");
+    next._callback_surface_resized = callback_method(runtime, receiver, "onSurfaceResize", "(JII)V");
+    next._callback_surface_destroyed = callback_method(runtime, receiver, "onSurfaceDestroyed", "(J)V");
+    next._callback_app_focus = callback_method(runtime, receiver, "onAppFocus", "(JZ)V");
+    next._callback_photo_picked = callback_method(runtime, receiver, "onPhotoPicked", "(JILjava/lang/String;[B)V");
+    next._callback_notify = callback_method(runtime, receiver, "onNotify", "(JLjava/lang/String;Ljava/lang/String;)V");
+    next._callback_orientation_changed = callback_method(runtime, receiver, "onOrientationChanged", "(JI)V");
 
+    pthread_mutex_lock(&callback_lock);
+    if (unloading) {
+        pthread_mutex_unlock(&callback_lock);
+        return 0;
+    }
+    replace_callbacks_locked(next);
+    pthread_mutex_unlock(&callback_lock);
 
     glfmSetRenderFunc(window, _callback_render);
     glfmSetKeyFunc(window, _callback_key);
@@ -339,158 +484,6 @@ int org_mini_glfm_Glfm_glfmSetCallBack(Runtime *runtime, JClass *clazz) {
     glfmSetPhotoPickedFunc(window, _callback_photo_picked);
     glfmSetNotifyFunc(window, _callback_notify);
     glfmSetOrientationChangedFunc(window, _callback_orientation_changed);
-
-
-    Instance *jloader = clazz->jloader;
-    c8 *name_s, *type_s;
-    {
-        name_s = "onKey";
-        type_s = "(JIII)Z";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_key = env->find_methodInfo_by_name(refers.glfm_callback->mb.clazz->name,
-                                                            name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-        name_s = "onCharacter";
-        type_s = "(JLjava/lang/String;I)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_character = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-        name_s = "onKeyboardVisible";
-        type_s = "(JZDDDD)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_keyboard_visible = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-        name_s = "onRender";//glfm changed :from mainloop to onRender
-        type_s = "(J)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_render = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-        name_s = "onMemWarning";
-        type_s = "(J)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_memory_warning = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onTouch";
-        type_s = "(JIIDD)Z";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_touch = env->find_methodInfo_by_name(refers.glfm_callback->mb.clazz->name,
-                                                              name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-
-        name_s = "onSurfaceError";
-        type_s = "(JLjava/lang/String;)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_surface_error = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onSurfaceCreated";
-        type_s = "(JII)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_surface_created = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onSurfaceResize";
-        type_s = "(JII)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_surface_resized = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-    {
-        name_s = "onSurfaceDestroyed";
-        type_s = "(J)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_surface_destroyed = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onAppFocus";
-        type_s = "(JZ)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_app_focus = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onPhotoPicked";
-        type_s = "(JILjava/lang/String;[B)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_photo_picked = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onNotify";
-        type_s = "(JLjava/lang/String;Ljava/lang/String;)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_notify = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
-
-    {
-        name_s = "onOrientationChanged";
-        type_s = "(JI)V";
-        Utf8String *name = env->utf8_create_part_c(name_s, 0, strlen(name_s));
-        Utf8String *type = env->utf8_create_part_c(type_s, 0, strlen(type_s));
-        refers._callback_orientation_changed = env->find_methodInfo_by_name(
-                refers.glfm_callback->mb.clazz->name, name, type, jloader, runtime);
-        env->utf8_destory(name);
-        env->utf8_destory(type);
-    }
 
     return 0;
 }

@@ -342,6 +342,9 @@ typedef void (*GLFMSensorFunc)(GLFMDisplay *display, GLFMSensorEvent event);
 /// can be set.
 extern void glfmMain(GLFMDisplay *display);
 
+/// miniJVM: end a display registration, not a transient surface.
+extern void glfmDetach(GLFMDisplay *display);
+
 /// Requests the platform to terminate the application.
 void glfmRequestDestroyApp(void);
 

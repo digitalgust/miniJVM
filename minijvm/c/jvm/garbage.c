@@ -683,8 +683,8 @@ void _garbage_clear(GcCollector *collector) {
 #endif
     MiniJVM *jvm = collector->jvm;
 
-    //After all references are removed, all objects are collected
-    while (_garbage_collect(collector)); //collect instance
+    // Repeat only while making progress. Negative results indicate failure.
+    while (_garbage_collect(collector) > 0) {} //collect instance
 
 #if _JVM_DEBUG_LOG_LEVEL > 1
     jvm_printf("[INFO]objs size :%lld\n", collector->obj_count);
@@ -692,14 +692,14 @@ void _garbage_clear(GcCollector *collector) {
 #endif
     hashset_clear(collector->objs_holder);
     classloaders_clear_all_static(jvm);
-    while (_garbage_collect(collector)); //collect classes
+    while (_garbage_collect(collector) > 0) {} //collect classes
 
 #if _JVM_DEBUG_LOG_LEVEL > 1
     jvm_printf("[INFO]objs size :%lld\n", collector->obj_count);
     jvm_printf("[INFO]clear boot classes \n");
 #endif
     classloader_remove_all_class(jvm->boot_classloader);
-    while (_garbage_collect(collector)); //collect classes
+    while (_garbage_collect(collector) > 0) {} //collect classes
     classloaders_destroy_all(jvm);
 
     //
@@ -1867,7 +1867,11 @@ s32 _gc_pause_the_world(MiniJVM *jvm) {
     //jvm_printf("thread size:%d\n", thread_list->length);
     /* Java loader callbacks are ordinary mutators. Their classes and
      * loaders are rooted, so overlapping callbacks need not drain first. */
-    if (collector->exit_flag) return GC_PAUSE_CANCELLED_BEFORE_STOP;
+    // System.exit cancels background cycles while mutators unwind with
+    // no_pause set. gc_destroy still needs synchronous collection after
+    // the worker and Java threads have stopped. Preserve the exit status.
+    const s32 teardown = collector->_garbage_thread_status == GARBAGE_THREAD_DEAD;
+    if (!teardown && collector->exit_flag) return GC_PAUSE_CANCELLED_BEFORE_STOP;
     jvm->gc_class_gate = 1;
     arraylist_iter_safe(thread_list, _list_iter_thread_pause, NULL);
 
@@ -1885,7 +1889,7 @@ s32 _gc_pause_the_world(MiniJVM *jvm) {
          * they will NEVER park, and this loop has no other exit - the GC
          * would hang the whole process. Abandon the cycle instead: the
          * caller unwinds and re-arms. */
-        if (collector->exit_flag) {
+        if (!teardown && collector->exit_flag) {
             return -1;
         }
     }

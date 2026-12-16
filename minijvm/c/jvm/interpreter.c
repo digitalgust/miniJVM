@@ -140,6 +140,10 @@ static s32 filterClassName(Utf8String *clsName) {
         \
         r->stack->sp = sp;\
         check_suspend_and_pause(r);\
+        if (r->thrd_info->is_stop) {\
+            ret = RUNTIME_STATUS_INTERRUPT;\
+            goto label_exit_while;\
+        }\
     }\
     /* OSR probe: the heat test stays inline so cold loops pay only the\n\
      * counter increment; the call happens past the threshold only */\

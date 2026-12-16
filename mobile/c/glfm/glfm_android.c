@@ -1431,7 +1431,7 @@ void android_main(struct android_app *app) {
 
     if (platformData->display == NULL) {
         LOG_LIFECYCLE("glfmMain");
-        // Only call glfmMain() once per instance
+        // Allocate the display once per process.
         // This should call glfmInit()
         platformData->display = calloc(1, sizeof(GLFMDisplay));
         platformData->display->platformData = platformData;
@@ -1441,8 +1441,9 @@ void android_main(struct android_app *app) {
         platformData->orientation = glfmGetInterfaceOrientation(platformData->display);
         platformData->resizeEventWaitFrames = RESIZE_EVENT_MAX_WAIT_FRAMES;
         copyFile2ExternData(app);//gust add
-        glfmMain(platformData->display);
     }
+    // A new Activity needs a callback even when the VM and display survived.
+    glfmMain(platformData->display);
 
     // Setup window params
     int32_t windowFormat;
@@ -1597,6 +1598,7 @@ void android_main(struct android_app *app) {
                 }
                 glfm__eglDestroy(platformData);
                 glfm__setAnimating(platformData, false);
+                glfmDetach(platformData->display);
                 (*vm)->DetachCurrentThread(vm);
                 platformData->app = NULL;
                 // App is destroyed, but android_main() can be called again in the same process.

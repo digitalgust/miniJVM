@@ -1161,6 +1161,7 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
     if (_glfmDisplay->surfaceDestroyedFunc) {
         _glfmDisplay->surfaceDestroyedFunc(_glfmDisplay);
     }
+    glfmDetach(_glfmDisplay);
     free(_glfmDisplay);
     self.glfmView.preRenderCallback = nil;
 #if !__has_feature(objc_arc)
@@ -2583,6 +2584,8 @@ fetchCompletionHandler:
 
 - (void)applicationWillTerminate:(UIApplication *)application {
     self.active = NO;
+    GLFMViewController *vc = (GLFMViewController *)[self.window rootViewController];
+    glfmDetach(vc.glfmDisplay);
 }
 
 - (void)dealloc {

@@ -17,6 +17,7 @@ void JNI_OnLoad_mini(MiniJVM *jvm) {
     refers.runtime_registry_shutting_down = 0;
     refers.runtime_list_lock_initialized = ma_mutex_init(&refers.runtime_list_lock) == MA_SUCCESS;
 
+    glfm_init_callbacks();
     env->native_reg_lib(jvm, ptr_GlfmFuncTable(), count_GlfmFuncTable());
     env->native_reg_lib(jvm, ptr_GLFuncTable(), count_GLFuncTable());
     env->native_reg_lib(jvm, ptr_NanovgFuncTable(), count_NanovgFuncTable());
@@ -25,6 +26,7 @@ void JNI_OnLoad_mini(MiniJVM *jvm) {
 
 void JNI_OnUnload_mini(MiniJVM *jvm) {
     JniEnv *env = jvm->env;
+    glfm_unload_callbacks();
     env->native_remove_lib(jvm, ptr_GlfmFuncTable());
     env->native_remove_lib(jvm, ptr_GLFuncTable());
     env->native_remove_lib(jvm, ptr_NanovgFuncTable());

@@ -334,9 +334,8 @@ s32 threadlist_count_active(MiniJVM *jvm) {
     s32 i;
     for (i = 0; i < jvm->thread_list->length; i++) {
         Runtime *r = (Runtime *) arraylist_get_value_unsafe(jvm->thread_list, i);
-        Instance *ins = r->thrd_info->jthread;
-        s32 daemon = jthread_get_daemon_value(ins, r);
-        if (!daemon && r->thrd_info->thread_status != THREAD_STATUS_ZOMBIE) {
+        // After thread_stop_all even daemon threads must finish using the heap.
+        if (r->thrd_info->thread_status != THREAD_STATUS_ZOMBIE) {
             count++;
         }
     }
@@ -362,9 +361,13 @@ void thread_stop_all(MiniJVM *jvm) {
     for (i = 0; i < jvm->thread_list->length; i++) {
         Runtime *r = arraylist_get_value_unsafe(jvm->thread_list, i);
 
-        //jthread_suspend(r);
-        r->thrd_info->no_pause = 1;
-        r->thrd_info->is_stop = 1; //stop thread that's sleeping state
+        // Arm the existing interpreter/JIT backedge poll even for loops
+        // with no calls. no_pause prevents parking on this shutdown request.
+        if (!r->thrd_info->no_pause) {
+            r->thrd_info->no_pause = 1;
+            r->thrd_info->is_stop = 1;
+            jthread_suspend(r);
+        }
         /* Keep the list lock while resolving the Runtime pointer. The old
          * second unlocked pass raced GC/thread finalization and could call
          * jthread_wakeup through a freed Runtime. The monitor acquisition in

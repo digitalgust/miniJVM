@@ -36,7 +36,7 @@ static void _callback_error_before_init(int error, const char *description) {
 }
 
 static void _callback_error(int error, const char *description) {
-    if (refers._callback_error) {
+    if (refers.glfw_callback && refers._callback_error) {
         JniEnv *env = refers.env;
         Utf8String *ustr = env->utf8_create_part_c((c8 *) description, 0, strlen(description));
         Instance *jstr = refers.env->jstring_create(ustr, refers.runtime);
@@ -53,7 +53,7 @@ static void _callback_error(int error, const char *description) {
 }
 
 static void _callback_key(GLFWwindow *window, int key, int scancode, int action, int mods) {
-    if (refers._callback_key) {
+    if (refers.glfw_callback && refers._callback_key) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -70,7 +70,7 @@ static void _callback_key(GLFWwindow *window, int key, int scancode, int action,
 }
 
 static void _callback_character(GLFWwindow *window, u32 ch) {
-    if (refers._callback_character) {
+    if (refers.glfw_callback && refers._callback_character) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -84,7 +84,7 @@ static void _callback_character(GLFWwindow *window, u32 ch) {
 }
 
 static void _callback_drop(GLFWwindow *window, s32 count, const c8 **cstrs) {
-    if (refers._callback_drop) {
+    if (refers.glfw_callback && refers._callback_drop) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -108,7 +108,7 @@ static void _callback_drop(GLFWwindow *window, s32 count, const c8 **cstrs) {
 }
 
 void _button_callback_mouse(GLFWwindow *window, int button, int action, int mods) {
-    if (refers._button_callback_mouse) {
+    if (refers.glfw_callback && refers._button_callback_mouse) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -123,7 +123,7 @@ void _button_callback_mouse(GLFWwindow *window, int button, int action, int mods
 }
 
 void _callback_scroll(GLFWwindow *window, double scrollX, double scrollY) {
-    if (refers._scroll_callback) {
+    if (refers.glfw_callback && refers._scroll_callback) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -138,7 +138,7 @@ void _callback_scroll(GLFWwindow *window, double scrollX, double scrollY) {
 }
 
 void _callback_cursor_pos(GLFWwindow *window, f64 x, f64 y) {
-    if (refers._callback_cursor_pos) {
+    if (refers.glfw_callback && refers._callback_cursor_pos) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -153,7 +153,7 @@ void _callback_cursor_pos(GLFWwindow *window, f64 x, f64 y) {
 }
 
 void _callback_cursor_enter(GLFWwindow *window, s32 enter) {
-    if (refers._callback_cursor_enter) {
+    if (refers.glfw_callback && refers._callback_cursor_enter) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -167,7 +167,7 @@ void _callback_cursor_enter(GLFWwindow *window, s32 enter) {
 }
 
 void _callback_window_size(GLFWwindow *window, s32 w, s32 h) {
-    if (refers._callback_window_size) {
+    if (refers.glfw_callback && refers._callback_window_size) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -182,7 +182,7 @@ void _callback_window_size(GLFWwindow *window, s32 w, s32 h) {
 }
 
 void _callback_window_pos(GLFWwindow *window, s32 w, s32 h) {
-    if (refers._callback_window_pos) {
+    if (refers.glfw_callback && refers._callback_window_pos) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -197,7 +197,7 @@ void _callback_window_pos(GLFWwindow *window, s32 w, s32 h) {
 }
 
 void _callback_window_close(GLFWwindow *window) {
-    if (refers._callback_window_close) {
+    if (refers.glfw_callback && refers._callback_window_close) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -212,7 +212,7 @@ void _callback_window_close(GLFWwindow *window) {
 }
 
 void _callback_window_focus(GLFWwindow *window, s32 focus) {
-    if (refers._callback_window_focus) {
+    if (refers.glfw_callback && refers._callback_window_focus) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -226,7 +226,7 @@ void _callback_window_focus(GLFWwindow *window, s32 focus) {
 }
 
 void _callback_window_iconify(GLFWwindow *window, s32 iconified) {
-    if (refers._callback_window_iconify) {
+    if (refers.glfw_callback && refers._callback_window_iconify) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -240,7 +240,7 @@ void _callback_window_iconify(GLFWwindow *window, s32 iconified) {
 }
 
 void _callback_window_refresh(GLFWwindow *window) {
-    if (refers._callback_window_refresh) {
+    if (refers.glfw_callback && refers._callback_window_refresh) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -253,7 +253,7 @@ void _callback_window_refresh(GLFWwindow *window) {
 }
 
 void _callback_framebuffer_size(GLFWwindow *window, s32 w, s32 h) {
-    if (refers._callback_framebuffer_size) {
+    if (refers.glfw_callback && refers._callback_framebuffer_size) {
         JniEnv *env = refers.env;
         env->push_ref(refers.runtime->stack, refers.glfw_callback);
         env->push_long(refers.runtime->stack, (s64) (intptr_t) window);
@@ -1075,6 +1075,18 @@ s32 org_mini_glfw_utils_Gutil_img_draw(Runtime *runtime, JClass *clazz) {
 
 /* ==============================   jni glfw =================================*/
 
+// GLFW registration and teardown run on the main thread. The binding
+// holds a single Java callback, owned by the last registered window.
+static GLFWwindow *callback_window;
+
+static void release_glfw_callback(Runtime *runtime) {
+    Instance *old = refers.glfw_callback;
+    callback_window = NULL;
+    refers.glfw_callback = NULL;
+    glfwSetErrorCallback(_callback_error_before_init);
+    if (old) runtime->jnienv->instance_release_from_thread(old, runtime);
+}
+
 int org_mini_glfw_Glfw_glfwSetCallback(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
     s32 pos = 0;
@@ -1082,14 +1094,18 @@ int org_mini_glfw_Glfw_glfwSetCallback(Runtime *runtime, JClass *clazz) {
     pos += 2;
     Instance *new_callback = env->localvar_getRefer(runtime->localvar, pos++);
 
-    //this object not refered by jvm , so needs to hold by jni manaul
-    if (new_callback && env->instance_hold_to_thread(new_callback, runtime) != 0) {
+    if (!new_callback) {
+        if (window == callback_window) release_glfw_callback(runtime);
+        return 0;
+    }
+    if (env->instance_hold_to_thread(new_callback, runtime) != 0) {
         if (runtime->jvm->out_of_memory_error) {
             env->push_ref(runtime->stack, runtime->jvm->out_of_memory_error);
         }
         return RUNTIME_STATUS_EXCEPTION;
     }
     Instance *old_callback = refers.glfw_callback;
+    callback_window = window;
     refers.glfw_callback = new_callback;
     if (old_callback) env->instance_release_from_thread(old_callback, runtime);
 
@@ -1307,6 +1323,7 @@ int org_mini_glfw_Glfw_glfwDestroyWindow(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
     s32 pos = 0;
     GLFWwindow *window = (__refer) (intptr_t) env->localvar_getLong_2slot(runtime->localvar, pos);
+    if (window == callback_window) release_glfw_callback(runtime);
     glfwDestroyWindow(window);
     return 0;
 }
@@ -1328,6 +1345,7 @@ int org_mini_glfw_Glfw_glfwInitJni(Runtime *runtime, JClass *clazz) {
 }
 
 int org_mini_glfw_Glfw_glfwTerminate(Runtime *runtime, JClass *clazz) {
+    release_glfw_callback(runtime);
     glfwTerminate();
     return 0;
 }
