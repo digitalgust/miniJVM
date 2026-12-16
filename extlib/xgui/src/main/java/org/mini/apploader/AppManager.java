@@ -537,13 +537,17 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         float width = GCallBack.getInstance().getDeviceWidth() * .92f;
         float height = GCallBack.getInstance().getDeviceHeight() * .65f;
         final GFrame frame = new GFrame(mgrForm, getString("Shared files"), 0, 0, width, height);
-        if (files.length == 0) frame.add(new GLabel(mgrForm, getString("No shared files"), 10, 10, width - 20, 30));
+        GLabel description = new GLabel(mgrForm, getString("STR_SHARED_FILES_HELP"), 8, 8, width - 16, 58);
+        description.setShowMode(GLabel.MODE_MULTI_SHOW);
+        frame.add(description);
+        final float listTop = 72f;
+        if (files.length == 0) frame.add(new GLabel(mgrForm, getString("No shared files"), 10, listTop, width - 20, 30));
         for (int i = 0; i < files.length; i++) {
             final File file = files[i];
             final boolean installable = isSharedApp(file);
             final String installName = file.getName().toLowerCase().endsWith(".jar")
                     ? file.getName().substring(0, file.getName().length() - 4) + ".jar" : file.getName();
-            float y = i * 62f;
+            float y = listTop + i * 62f;
             GLabel label = new GLabel(mgrForm, file.getName() + "\n" + getString(installable ? "Installable app" : "Unrecognized file"), 8, y, width - 145, 58);
             label.setShowMode(GLabel.MODE_MULTI_SHOW);
             frame.add(label);
