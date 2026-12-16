@@ -8,6 +8,13 @@
 /* ==================================opcode implementation =============================*/
 
 
+// Field operands follow a one-byte opcode and can be unaligned.
+static inline u16 field_offset(const u8 *pc) {
+    u16 offset;
+    memcpy(&offset, pc + 1, sizeof(offset));
+    return offset;
+}
+
 void _op_notsupport(u8 *opCode, Runtime *runtime) {
     invoke_deepth(runtime);
     jvm_printf("not support instruct [%x]\n", opCode[0]);
@@ -332,7 +339,14 @@ s32 invokedynamic_prepare(Runtime *runtime, BootstrapMethod *bootMethod, Constan
                 ret = execute_method_impl(finder, runtime);
                 if (ret == RUNTIME_STATUS_NORMAL) {
                     MethodInfo *make = (MethodInfo *) (intptr_t) pop_long(stack);
-                    bootMethod->make = make;
+                    // Bootstrap runs Java code. Only serialize installation of the winner.
+                    spin_lock(&runtime->jvm->lock_cloader);
+                    if (make && !ATOMIC_LOAD_ACQUIRE_PTR(&cid->make)) {
+                        ATOMIC_STORE_RELEASE_PTR(&cid->make, make);
+                    }
+                    spin_unlock(&runtime->jvm->lock_cloader);
+                } else {
+                    return ret;
                 }
             }
         } else {
@@ -402,11 +416,11 @@ static inline void _synchronized_unlock_method(MethodInfo *method, Runtime *runt
 
 static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
     RuntimeStack *stack = runtime->stack;
-    FieldInfo *fi = class_get_constant_fieldref(clazz, cfrIdx)->fieldInfo;
+    FieldInfo *fi = field_ref_load(class_get_constant_fieldref(clazz, cfrIdx));
     if (!fi) {
         ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, cfrIdx);
         fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        cfr->fieldInfo = fi;
+        field_ref_publish(cfr, fi);
         if (!fi) {
             _nosuchfield_check_exception(utf8_cstr(cfr->name), runtime->stack, runtime);
             return RUNTIME_STATUS_EXCEPTION;
@@ -453,11 +467,11 @@ static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *ru
 
 static inline s32 _optimize_inline_setter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
     RuntimeStack *stack = runtime->stack;
-    FieldInfo *fi = class_get_constant_fieldref(clazz, cfrIdx)->fieldInfo;
+    FieldInfo *fi = field_ref_load(class_get_constant_fieldref(clazz, cfrIdx));
     if (!fi) {
         ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, cfrIdx);
         fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        cfr->fieldInfo = fi;
+        field_ref_publish(cfr, fi);
         if (!fi) {
             _nosuchfield_check_exception(utf8_cstr(cfr->name), runtime->stack, runtime);
             return RUNTIME_STATUS_EXCEPTION;
@@ -725,7 +739,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
 #if _JVM_DEBUG_BYTECODE_PROFILE
-                    u8 cur_inst = *r->pc;
+                    u8 cur_inst = ATOMIC_LOAD_ACQUIRE8(r->pc);
                     s64 spent = 0;
                     s64 start_at = nanoTime();
 #endif
@@ -734,7 +748,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 #ifdef __JVM_DEBUG__
                     s64 inst_pc = r->pc - ca->code;
 #endif
-                    u8 opcode = *r->pc;
+                    u8 opcode = ATOMIC_LOAD_ACQUIRE8(r->pc);
                 dispatch_opcode:
                     switch (opcode) {
                         case op_nop: {
@@ -2842,13 +2856,13 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_getstatic: {
                             stack->sp = sp;
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             if (!r->fi) {
                                 r->cfr = class_get_constant_fieldref(clazz, r->idx);
                                 stack->sp = sp;
                                 r->fi = find_fieldInfo_by_fieldref(clazz, r->cfr->item.index, r);
                                 sp = stack->sp;
-                                r->cfr->fieldInfo = r->fi;
+                                field_ref_publish(r->cfr, r->fi);
                                 if (!r->fi) {
                                     r->err_msg = utf8_cstr(r->cfr->name);
                                     goto label_nosuchfield_throw;
@@ -2892,7 +2906,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             }
                             /* Recursive use during <clinit> is legal, but a failed
                              * initializer must not leave a quickened field site. */
-                            if (class_is_initialized(r->fi->_this_class)) *r->pc = opcode;
+                            if (class_is_initialized(r->fi->_this_class)) ATOMIC_STORE_RELEASE8(r->pc, opcode);
                             goto dispatch_opcode;
                         }
 
@@ -2900,14 +2914,14 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_putstatic: {
                             r->idx = *((u16 *) (r->pc + 1));
 
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             if (!r->fi) {
                                 r->cfr = class_get_constant_fieldref(clazz, r->idx);
                                 stack->sp = sp;
                                 r->fi = find_fieldInfo_by_fieldref(clazz, r->cfr->item.index, r);
                                 sp = stack->sp;
 
-                                r->cfr->fieldInfo = r->fi;
+                                field_ref_publish(r->cfr, r->fi);
                                 if (!r->fi) {
                                     r->err_msg = utf8_cstr(r->cfr->name);
                                     goto label_nosuchfield_throw;
@@ -2949,144 +2963,59 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             }
                             /* Recursive use during <clinit> is legal, but a failed
                              * initializer must not leave a quickened field site. */
-                            if (class_is_initialized(r->fi->_this_class)) *r->pc = opcode;
+                            if (class_is_initialized(r->fi->_this_class)) ATOMIC_STORE_RELEASE8(r->pc, opcode);
                             goto dispatch_opcode;
                         }
 
 
-                        case op_getfield: {
-                            s8 byte_changed = 0;
-                            spin_lock(&r->jvm->lock_cloader);
-                            {
-                                if (*(r->pc) == op_getfield) {
-                                    r->idx = *((u16 *) (r->pc + 1));
-                                } else {
-                                    byte_changed = 1;
-                                }
-                            }
-                            spin_unlock(&r->jvm->lock_cloader);
-
-                            if (!byte_changed) {
-                                r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
-                                if (!r->fi) {
-                                    r->cfr = class_get_constant_fieldref(clazz, r->idx);
-                                    stack->sp = sp;
-                                    r->fi = find_fieldInfo_by_fieldref(clazz, r->cfr->item.index, r);
-                                    sp = stack->sp;
-                                    r->cfr->fieldInfo = r->fi;
-                                    if (!r->fi) {
-                                        r->err_msg = utf8_cstr(r->cfr->name);
-                                        goto label_nosuchfield_throw;
-                                    }
-                                }
-                                spin_lock(&r->jvm->lock_cloader);
-                                {
-                                    if (r->fi->isrefer) {
-                                        *r->pc = op_getfield_ref;
-                                    } else {
-                                        // check variable type to determine s64/s32/f64/f32
-                                        switch (r->fi->datatype_bytes) {
-                                            case 4: {
-                                                *r->pc = op_getfield_int;
-                                                break;
-                                            }
-                                            case 1: {
-                                                *r->pc = op_getfield_byte;
-                                                break;
-                                            }
-                                            case 8: {
-                                                *r->pc = op_getfield_long;
-                                                break;
-                                            }
-                                            case 2: {
-                                                if (r->fi->datatype_idx == DATATYPE_JCHAR) {
-                                                    *r->pc = op_getfield_jchar;
-                                                } else {
-                                                    *r->pc = op_getfield_short;
-                                                }
-                                                break;
-                                            }
-                                            default: {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    *((u16 *) (r->pc + 1)) = r->fi->offset_instance;
-                                }
-                                spin_unlock(&r->jvm->lock_cloader);
-                            } else {
-                                //jvm_printf("getfield byte code changed by r->other thread.\n");
-                            }
-                            break;
-                        }
-
-
+                        case op_getfield:
                         case op_putfield: {
-                            //there were a multithread error , one enter the r->ins but changed by another
-                            s8 byte_changed = 0;
-
-                            spin_lock(&r->jvm->lock_cloader);
-                            {
-                                if (*(r->pc) == op_putfield) {
-                                    r->idx = *((u16 *) (r->pc + 1));
-                                } else {
-                                    byte_changed = 1;
-                                }
-                            }
-                            spin_unlock(&r->jvm->lock_cloader);
-
-                            if (!byte_changed) {
-                                r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            // Another thread may already have replaced the live operand
+                            // with an offset. Resolve from the immutable bytecode instead.
+                            u16 index;
+                            memcpy(&index, ca->bytecode_for_jit + (r->pc - ca->code) + 1, sizeof(index));
+                            r->cfr = class_get_constant_fieldref(clazz, index);
+                            r->fi = field_ref_load(r->cfr);
+                            if (!r->fi) {
+                                stack->sp = sp;
+                                r->fi = find_fieldInfo_by_fieldref(clazz, index, r);
+                                sp = stack->sp;
                                 if (!r->fi) {
-                                    r->cfr = class_get_constant_fieldref(clazz, r->idx);
+                                    r->err_msg = utf8_cstr(r->cfr->name);
+                                    goto label_nosuchfield_throw;
+                                }
+                                field_ref_publish(r->cfr, r->fi);
+                            }
 
-                                    stack->sp = sp;
-                                    r->fi = find_fieldInfo_by_fieldref(clazz, r->cfr->item.index, r);
-                                    sp = stack->sp;
-                                    r->cfr->fieldInfo = r->fi;
-                                    if (!r->fi) {
+                            u8 fast;
+                            int get = opcode == op_getfield;
+                            if (r->fi->isrefer) {
+                                fast = get ? op_getfield_ref : op_putfield_ref;
+                            } else {
+                                switch (r->fi->datatype_bytes) {
+                                    case 1: fast = get ? op_getfield_byte : op_putfield_byte; break;
+                                    case 2:
+                                        fast = get ? op_getfield_short : op_putfield_short;
+                                        if (get && r->fi->datatype_idx == DATATYPE_JCHAR) fast = op_getfield_jchar;
+                                        break;
+                                    case 4: fast = get ? op_getfield_int : op_putfield_int; break;
+                                    case 8: fast = get ? op_getfield_long : op_putfield_long; break;
+                                    default:
                                         r->err_msg = utf8_cstr(r->cfr->name);
                                         goto label_nosuchfield_throw;
-                                    }
                                 }
-                                spin_lock(&r->jvm->lock_cloader);
-                                {
-                                    if (r->fi->isrefer) {
-                                        // garbage collection flag
-                                        *r->pc = op_putfield_ref;
-                                    } else {
-                                        // non-reference type
-                                        switch (r->fi->datatype_bytes) {
-                                            case 4: {
-                                                *r->pc = op_putfield_int;
-                                                break;
-                                            }
-                                            case 1: {
-                                                *r->pc = op_putfield_byte;
-                                                break;
-                                            }
-                                            case 8: {
-                                                *r->pc = op_putfield_long;
-                                                break;
-                                            }
-                                            case 2: {
-                                                *r->pc = op_putfield_short;
-                                                break;
-                                            }
-                                            default: {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    *((u16 *) (r->pc + 1)) = r->fi->offset_instance;
-                                }
-                                spin_unlock(&r->jvm->lock_cloader);
-                            } else {
-                                //jvm_printf("putfield byte code changed by r->other thread.\n");
                             }
+
+                            // Only the first resolver writes the operand. Once the fast
+                            // opcode is visible, lock-free readers must see a stable offset.
+                            spin_lock(&r->jvm->lock_cloader);
+                            if (ATOMIC_LOAD_ACQUIRE8(r->pc) == opcode) {
+                                memcpy(r->pc + 1, &r->fi->offset_instance, sizeof(u16));
+                                ATOMIC_STORE_RELEASE8(r->pc, fast);
+                            }
+                            spin_unlock(&r->jvm->lock_cloader);
                             break;
                         }
-
 
                         case op_invokevirtual: {
                             r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
@@ -3173,7 +3102,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         r->pc += 3;
                                     }
                                     if (!match) {
-                                        *r->pc = op_invokevirtual_fast;
+                                        ATOMIC_STORE_RELEASE8(r->pc, op_invokevirtual_fast);
                                     }
                                 }
                             }
@@ -3235,7 +3164,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     goto label_exception_handle;
                                 }
                                 r->m = m;
-                                *r->pc = op_invokeinterface_fast;
+                                ATOMIC_STORE_RELEASE8(r->pc, op_invokeinterface_fast);
                             }
                             break;
                         }
@@ -3246,7 +3175,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             r->cid = class_get_invoke_dynamic(clazz, *((u16 *) (r->pc + 1)));
                             r->bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[r->cid->bootstrap_method_attr_index]; //Boot
 
-                            if (r->bootMethod->make == NULL) {
+                            if (ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make) == NULL) {
                                 stack->sp = sp;
                                 ret = invokedynamic_prepare(r, r->bootMethod, r->cid);
                                 sp = stack->sp;
@@ -3254,13 +3183,13 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     goto label_exception_handle;
                                 }
                             }
-                            r->m = r->bootMethod->make;
+                            r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
 
                             if (!r->m) {
                                 r->err_msg = "Lambda generated method err";
                                 goto label_nosuchmethod_throw;
                             } else {
-                                *r->pc = op_invokedynamic_fast;
+                                ATOMIC_STORE_RELEASE8(r->pc, op_invokedynamic_fast);
                             }
                             break;
                         }
@@ -3336,19 +3265,9 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             if (r->count < 0) {
                                 goto label_negativearraysize_throw;
                             }
-                            r->other = pairlist_get(clazz->arr_class_type, (__refer) (intptr_t) r->idx);
-
                             stack->sp = sp;
-                            if (!r->other) {
-                                //cache to speed
-                                r->other = array_class_get_by_name(r, r->clazz->jloader, class_get_utf8_string(clazz, r->idx));
-                                spin_lock(&r->jvm->lock_cloader);
-                                {
-                                    pairlist_put(clazz->arr_class_type, (__refer) (intptr_t) r->idx, r->other);
-                                }
-                                spin_unlock(&r->jvm->lock_cloader);
-                            }
-                            r->ins = jarray_create_by_class_at_safepoint(r, r->count, r->other);
+                            r->other = getArrayClassByConstantClassRef(clazz, r->idx, r);
+                            r->ins = r->other ? jarray_create_by_class_at_safepoint(r, r->count, r->other) : NULL;
                             sp = stack->sp;
 
                             if (!r->ins) {
@@ -3357,7 +3276,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("(a)newarray  [%llx] type:%d , r->count:%d  \n", (s64) (intptr_t) r->ins, r->other->arr_class_type, r->count);
+                            jvm_printf("(a)newarray  [%llx] type:%d , r->count:%d  \n", (s64) (intptr_t) r->ins, r->other->mb.type, r->count);
 #endif
                             (sp++)->rvalue = r->ins;
                             r->pc += 3;
@@ -3666,7 +3585,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_ref: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
 
                             (sp++)->rvalue = *((__refer *) r->ptr);
@@ -3680,7 +3599,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_long: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_l(sp++, *((s64 *) r->ptr));
                             sp++;
@@ -3694,7 +3613,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_int: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s32 *) r->ptr));
                             r->pc += 3;
@@ -3707,7 +3626,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_short: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s16 *) r->ptr));
                             r->pc += 3;
@@ -3720,7 +3639,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_jchar: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((u16 *) r->ptr));
                             r->pc += 3;
@@ -3733,7 +3652,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_getstatic_byte: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s8 *) r->ptr));
                             r->pc += 3;
@@ -3747,7 +3666,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_putstatic_ref: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((__refer *) r->ptr) = (--sp)->rvalue;
                             r->pc += 3;
@@ -3761,7 +3680,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_putstatic_long: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             --sp;
                             *((s64 *) r->ptr) = (--sp)->lvalue;
@@ -3775,7 +3694,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_putstatic_int: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s32 *) r->ptr) = (--sp)->ivalue;
                             r->pc += 3;
@@ -3788,7 +3707,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_putstatic_short: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s16 *) r->ptr) = (s16) (--sp)->ivalue;
                             r->pc += 3;
@@ -3801,7 +3720,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_putstatic_byte: {
                             r->idx = *((u16 *) (r->pc + 1));
-                            r->fi = class_get_constant_fieldref(clazz, r->idx)->fieldInfo;
+                            r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s8 *) r->ptr) = (s8) (--sp)->ivalue;
                             r->pc += 3;
@@ -3814,7 +3733,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_ref: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3833,7 +3752,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_long: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3853,7 +3772,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_int: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3872,7 +3791,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_short: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3891,7 +3810,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_jchar: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3910,7 +3829,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_byte: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3929,7 +3848,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_ref: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->rval1 = (--sp)->rvalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3949,7 +3868,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_long: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             --sp;
                             r->lval1 = (--sp)->lvalue;
                             r->ins = (--sp)->rvalue;
@@ -3969,7 +3888,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_int: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3988,7 +3907,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_short: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -4007,7 +3926,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_byte: {
-                            r->offset = *((u16 *) (r->pc + 1));
+                            r->offset = field_offset(r->pc);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -4111,10 +4030,8 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_invokedynamic_fast: {
-                            //get r->bootMethod struct
                             r->cid = class_get_invoke_dynamic(clazz, *((u16 *) (r->pc + 1)));
-                            r->bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[r->cid->bootstrap_method_attr_index]; //Boot
-                            r->m = r->bootMethod->make;
+                            r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
 
 #if _JVM_DEBUG_BYTECODE_PROFILE
                             spent = nanoTime() - start_at;

@@ -2105,12 +2105,10 @@ static s32 _jit_try_emit_fusion_peephole(struct sljit_compiler *C, MethodInfo *m
 
 static FieldInfo *_jit_compile_resolve_field(JClass *clazz, Runtime *runtime, u16 idx) {
     ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-    FieldInfo *fi = cfr->fieldInfo;
+    FieldInfo *fi = field_ref_load(cfr);
     if (!fi) {
         fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        if (fi) {
-            cfr->fieldInfo = fi;
-        }
+        field_ref_publish(cfr, fi);
     }
     return fi;
 }
@@ -5167,16 +5165,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 
             case op_getstatic: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
                 _jit_emit_clinit_call(C, fi->_this_class);
 
                 c8 *ptr = getStaticFieldPtr(fi);
@@ -5241,15 +5231,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_putstatic: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
                 _jit_emit_clinit_call(C, fi->_this_class);
                 c8 *ptr = getStaticFieldPtr(fi);
 
@@ -5291,15 +5274,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_getfield: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
                 sljit_sw field_offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
                 JitGenContext *ctx = jit_gen_context;
                 s32 cached_this = 0;
@@ -5385,15 +5361,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_putfield: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
                 s32 stack_size;
                 s32 cached_operands = 0;
                 sljit_sw field_offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
@@ -5625,13 +5594,14 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 ConstantInvokeDynamic *cid = class_get_invoke_dynamic(clazz, idx);
                 BootstrapMethod *bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[cid->bootstrap_method_attr_index]; //Boot
 
-                if (bootMethod->make == NULL) {
+                if (!ATOMIC_LOAD_ACQUIRE_PTR(&cid->make)) {
                     s32 ret = invokedynamic_prepare(runtime, bootMethod, cid);
                     if (ret) {
                         return JIT_GEN_ERROR;
                     }
                 }
-                MethodInfo *m = bootMethod->make;
+                MethodInfo *m = ATOMIC_LOAD_ACQUIRE_PTR(&cid->make);
+                if (!m) return JIT_GEN_ERROR;
                 //R0 = method
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) m);
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
@@ -5749,17 +5719,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 _gen_save_sp_ip(C);
 
                 s32 idx = *((u16 *) (ip + 1));
-                JClass *arr_class = pairlist_get(clazz->arr_class_type, (__refer) (intptr_t) idx);
-
-                if (!arr_class) {
-                    //cache to speed
-                    arr_class = array_class_get_by_name(runtime, runtime->clazz->jloader, class_get_utf8_string(clazz, idx));
-                    spin_lock(&runtime->jvm->lock_cloader);
-                    {
-                        pairlist_put(clazz->arr_class_type, (__refer) (intptr_t) idx, arr_class);
-                    }
-                    spin_unlock(&runtime->jvm->lock_cloader);
-                }
+                JClass *arr_class = getArrayClassByConstantClassRef(clazz, idx, runtime);
+                if (!arr_class) return JIT_GEN_ERROR;
 
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
                 _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
@@ -5826,7 +5787,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             case op_checkcast: {
                 s32 typeIdx = *((u16 *) (ip + 1));
                 ConstantClassRef *ccr = class_get_constant_classref(clazz, typeIdx);
-                JClass *other = ccr ? ccr->clazz : NULL;
+                JClass *other = ccr ? ATOMIC_LOAD_ACQUIRE_PTR(&ccr->clazz) : NULL;
                 u8 target_is_object = other && utf8_equals_c(other->name, STR_CLASS_JAVA_LANG_OBJECT);
                 u8 target_is_class = other && !other->is_primitive
                                      && !other->component_class

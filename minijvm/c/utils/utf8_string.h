@@ -28,7 +28,7 @@ typedef struct _utf8_string {
     utf8_char *data;
 
     int length;
-    int _alloced;
+    int _alloced; /* data capacity, excluding the trailing zero byte */
     unsigned long hash;
 } Utf8String;
 

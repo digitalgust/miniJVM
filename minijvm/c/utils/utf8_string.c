@@ -21,7 +21,7 @@ Utf8String *utf8_create() {
 
     /* Allocate the data array */
 
-    uni_str->data = jvm_calloc(length * sizeof(utf8_char));
+    uni_str->data = jvm_calloc((length + 1) * sizeof(utf8_char));
 
     if (uni_str->data == NULL) {
         jvm_free(uni_str);
@@ -70,6 +70,7 @@ void utf8_clear(Utf8String *ustr) {
     /* To clear the list, simply set the arr_length to zero */
 
     ustr->length = 0;
+    ustr->data[0] = 0;
     ustr->hash = 0;
 }
 
@@ -80,9 +81,11 @@ void utf8_append(Utf8String *a1, Utf8String *a2) {
 
 void utf8_append_part(Utf8String *a1, Utf8String *a2, int start, int len) {
     if (a1 == NULL || a2 == NULL)return;
-    _utf8_space_require(a1, len);
+    if (len > a1->_alloced - a1->length && !_utf8_space_require(a1, len)) return;
     memcpy(a1->data + a1->length, a2->data + start * sizeof(utf8_char), len * sizeof(utf8_char));
     a1->length += len;
+    a1->data[a1->length] = 0;
+    a1->hash = 0;
 }
 
 void utf8_append_c(Utf8String *a1, char const *a2) {
@@ -102,6 +105,7 @@ void utf8_append_c(Utf8String *a1, char const *a2) {
 
     memmove(a1->data + old_len, a2, (size_t) append_len);
     a1->length = old_len + append_len;
+    a1->data[a1->length] = 0;
     a1->hash = 0;
 }
 
@@ -195,8 +199,6 @@ void utf8_substring(Utf8String *a1, int start, int end) {
 }
 
 char const *utf8_cstr(Utf8String *a1) {
-    _utf8_space_require(a1, 1);
-    a1->data[a1->length] = 0;
     return (char *) &(a1->data[0]);
 }
 
@@ -452,13 +454,14 @@ int _utf8_space_require(Utf8String *ustr, int need) {
 
     /* Reallocate the array to the new size */
 
-    data = jvm_malloc(sizeof(utf8_char) * newsize);
+    data = jvm_malloc(sizeof(utf8_char) * (newsize + 1));
     if (data == NULL) {
         return 0;
     }
 
     /* Copy existing data to new memory */
     memmove(data, ustr->data, sizeof(utf8_char) * ustr->length);
+    data[ustr->length] = 0;
 
     /* Free old memory */
     jvm_free(ustr->data);
@@ -477,6 +480,7 @@ int utf8_expand(Utf8String *ustr, int newlen) {
         }
     }
     ustr->length = newlen;
+    ustr->data[newlen] = 0;
     ustr->hash = 0;
     return 1;
 }
@@ -507,6 +511,7 @@ int utf8_insert(Utf8String *ustr, int index, utf8_char data) {
 
     ustr->data[index] = data;
     ++ustr->length;
+    ustr->data[ustr->length] = 0;
     ustr->hash = 0;
     return 1;
 }
@@ -535,6 +540,7 @@ void utf8_remove_range(Utf8String *ustr, int index, int length) {
     /* Decrease the counter */
 
     ustr->length -= length;
+    ustr->data[ustr->length] = 0;
     ustr->hash = 0;
 }
 

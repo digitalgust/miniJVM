@@ -290,7 +290,7 @@ void *_parseCPMethodHandle(JClass *_this, ByteBuf *buf, s32 index) {
 
 
 void *_parseCPInvokeDynamic(JClass *_this, ByteBuf *buf, s32 index) {
-    ConstantInvokeDynamic *ptr = jvm_calloc(sizeof(ConstantNameAndType));
+    ConstantInvokeDynamic *ptr = jvm_calloc(sizeof(ConstantInvokeDynamic));
 
     ptr->item.tag = CONSTANT_INVOKE_DYNAMIC;
     ptr->item.index = index;

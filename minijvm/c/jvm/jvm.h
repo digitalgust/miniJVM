@@ -878,6 +878,7 @@ typedef struct _ConstantClassRef {
     //
     Utf8String *name;
     JClass *clazz;
+    JClass *array_class; // Cached anewarray result for this component type
 } ConstantClassRef;
 
 typedef struct _ConstantStringRef {
@@ -896,6 +897,15 @@ typedef struct _ConstantFieldRef {
     Utf8String *descriptor;
     Utf8String *clsName;
 } ConstantFieldRef;
+
+static inline FieldInfo *field_ref_load(ConstantFieldRef *ref) {
+    return (FieldInfo *) ATOMIC_LOAD_ACQUIRE_PTR(&ref->fieldInfo);
+}
+
+static inline void field_ref_publish(ConstantFieldRef *ref, FieldInfo *fi) {
+    // A failed concurrent resolution must not clear an already linked field.
+    if (fi) ATOMIC_STORE_RELEASE_PTR(&ref->fieldInfo, fi);
+}
 
 /* dynamic dispatch plan for virtual/interface call sites: resolved once
  * (cold path, under lock_cloader) and immutable afterwards, so the
@@ -966,6 +976,7 @@ typedef struct _ConstantInvokeDynamic {
     ConstantItem item;
     u16 bootstrap_method_attr_index;
     u16 nameAndTypeIndex;
+    MethodInfo *make; // Different dynamic constants may share a bootstrap entry.
 } ConstantInvokeDynamic;
 
 
@@ -1072,9 +1083,6 @@ typedef struct _BootstrapMethod {
     u16 bootstrap_method_ref;
     u16 num_bootstrap_arguments;
     u16 *bootstrap_arguments;
-
-    //cache
-    MethodInfo *make;
 } BootstrapMethod;
 
 typedef struct _BootstrapMethodsAttribute {
@@ -1323,8 +1331,6 @@ struct _ClassType {
     MethodPool methodPool;
     AttributePool attributePool;
 
-    //for array class
-    Pairlist *arr_class_type; //for object array create speedup,left is utf8 index of class, right is arr class
     ArrayList *insFieldPtrIndex; //for optmize , save object pointer field index
     ArrayList *staticFieldPtrIndex; //save static field index
     ArrayList *supers; //cache superclass and interfaces , for checkcast and instanceof
@@ -1619,6 +1625,7 @@ FieldInfo *find_fieldInfo_by_name(Utf8String *clsName, Utf8String *fieldName, Ut
 //
 
 
+JClass *getArrayClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime);
 JClass *getClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime);
 
 //======================= runtime =============================

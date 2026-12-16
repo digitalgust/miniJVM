@@ -25,14 +25,13 @@ JClass *class_create(Runtime *runtime) {
     //
     jthreadlock_create(runtime, &clazz->mb);
     constant_list_create(clazz);
-    clazz->arr_class_type = pairlist_create(16);
     clazz->insFieldPtrIndex = arraylist_create(8);
     clazz->staticFieldPtrIndex = arraylist_create(4);
     clazz->supers = arraylist_create(4);
     if (!clazz->constantPool.utf8CP || !clazz->constantPool.classRef ||
         !clazz->constantPool.stringRef || !clazz->constantPool.fieldRef ||
         !clazz->constantPool.methodRef || !clazz->constantPool.interfaceMethodRef ||
-        !clazz->arr_class_type || !clazz->insFieldPtrIndex ||
+        !clazz->insFieldPtrIndex ||
         !clazz->staticFieldPtrIndex || !clazz->supers) {
         jvm_fatal_oom("class-core-metadata", sizeof(JClass));
     }
@@ -43,7 +42,6 @@ JClass *class_create(Runtime *runtime) {
 s32 class_destroy(JClass *clazz) {
     //jvm_printf("class_destroy   : %s\n", utf8_cstr(clazz->name));
     _DESTROY_CLASS(clazz);
-    pairlist_destroy(clazz->arr_class_type);
     arraylist_destroy(clazz->insFieldPtrIndex);
     arraylist_destroy(clazz->staticFieldPtrIndex);
     arraylist_destroy(clazz->supers);
@@ -1086,7 +1084,7 @@ static s32 class_clinit_rooted(JClass *clazz, Runtime *runtime) {
         for (i = 0; i < clazz->constantPool.fieldRef->length; i++) {
             ConstantFieldRef *cfr = (ConstantFieldRef *) arraylist_get_value(clazz->constantPool.fieldRef, i);
             FieldInfo *fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-            cfr->fieldInfo = fi;
+            field_ref_publish(cfr, fi);
             if (!fi) {
                 jvm_printf("field not found %s.%s \n", utf8_cstr(class_get_constant_classref(clazz, cfr->classIndex)->name), utf8_cstr(class_get_constant_utf8(clazz, class_get_constant_name_and_type(clazz, cfr->nameAndTypeIndex)->nameIndex)->utfstr));
                 fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
@@ -1305,11 +1303,22 @@ JClass *getSuperClass(JClass *clazz) {
 
 JClass *getClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime) {
     ConstantClassRef *ccf = class_get_constant_classref(clazz, index);
-    if (!ccf->clazz) {
-        Utf8String *clsName = class_get_utf8_string(clazz, ccf->stringIndex);
-        ccf->clazz = classes_load_get_with_resolve(clazz->jloader, clsName, runtime);
+    JClass *target = ATOMIC_LOAD_ACQUIRE_PTR(&ccf->clazz);
+    if (!target) {
+        target = classes_load_get_with_resolve(clazz->jloader, ccf->name, runtime);
+        if (target) ATOMIC_STORE_RELEASE_PTR(&ccf->clazz, target);
     }
-    return ccf->clazz;
+    return target;
+}
+
+JClass *getArrayClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime) {
+    ConstantClassRef *ref = class_get_constant_classref(clazz, index);
+    JClass *array = ATOMIC_LOAD_ACQUIRE_PTR(&ref->array_class);
+    if (!array) {
+        array = array_class_get_by_name(runtime, clazz->jloader, ref->name);
+        if (array) ATOMIC_STORE_RELEASE_PTR(&ref->array_class, array);
+    }
+    return array;
 }
 
 
