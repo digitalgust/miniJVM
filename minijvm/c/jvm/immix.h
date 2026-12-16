@@ -102,7 +102,7 @@ typedef struct ImmixPlatformOps {
 } ImmixPlatformOps;
 
 /*
- * The allocator requests a synchronous collection through this boundary on a
+ * The allocator requests a collection through this boundary on a
  * block-allocation slow path. The VM owns safepoints and exception delivery;
  * returning an error lets the allocation caller raise OutOfMemoryError.
  */
@@ -228,6 +228,9 @@ void *immix_alloc_slow(ImmixMutator *mutator,
                        size_t size,
                        ImmixObjectKind kind);
 
+/* Slow path for callers that have published their Java stack and roots. */
+void *immix_alloc_at_safepoint(ImmixMutator *mutator, size_t size, ImmixObjectKind kind);
+
 void *immix_alloc_large(ImmixMutator *mutator,
                         size_t size,
                         ImmixObjectKind kind);
@@ -285,6 +288,10 @@ ImmixResult immix_sweep_pending_objects(ImmixHeap *heap, const ImmixSweepOps *op
 
 /* Raises or lowers the allocation limit without rebuilding the heap. */
 ImmixResult immix_set_heap_limit(ImmixHeap *heap, size_t heap_limit);
+
+/* Reconcile Java accounting and apply the same budget as allocation. */
+void immix_adjust_after_gc(ImmixHeap *heap, const ImmixStats *stats,
+                           ImmixCollectionReason reason, size_t requested);
 
 void immix_get_stats(const ImmixHeap *heap, ImmixStats *out_stats);
 

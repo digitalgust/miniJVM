@@ -71,6 +71,8 @@ s32 sys_properties_load(MiniJVM *jvm);
 
 void sys_properties_dispose(MiniJVM *jvm);
 
+/* Owned snapshot, or NULL for a missing property. */
+Utf8String *sys_property_copy(MiniJVM *jvm, Utf8String *key);
 void sys_properties_set_c(MiniJVM *jvm, c8 const *key, c8 const *val);
 
 void instance_release_from_thread(Instance *ref, Runtime *runtime);
@@ -256,9 +258,17 @@ void vm_share_lock(MiniJVM *jvm);
 
 void vm_share_unlock(MiniJVM *jvm);
 
+/* Temporarily release and later restore the caller's full recursive depth. */
+u32 vm_share_unlock_all(MiniJVM *jvm);
+void vm_share_relock(MiniJVM *jvm, u32 depth);
+
 void vm_share_wait(MiniJVM *jvm);
 
 void vm_share_timedwait(MiniJVM *jvm, s64 ms);
+
+/* Caller holds vm_share_lock(). Waits out a GC world-stop gate while exposing
+ * this Runtime as safely blocked to the collector. */
+void vm_share_wait_gc_class_gate(Runtime *runtime);
 
 void vm_share_notify(MiniJVM *jvm);
 
@@ -406,6 +416,11 @@ static inline void runtime_clear_stacktrack(Runtime *runtime) {
 }
 
 ////======================= array =============================
+
+/* Only for bytecode allocation sites with a published operand stack. */
+Instance *instance_create_at_safepoint(Runtime *runtime, JClass *clazz);
+Instance *jarray_create_by_class_at_safepoint(Runtime *runtime, s32 count, JClass *clazz);
+Instance *jarray_create_by_type_index_at_safepoint(Runtime *runtime, s32 count, s32 typeIdx);
 
 Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz);
 

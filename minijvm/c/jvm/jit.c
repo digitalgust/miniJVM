@@ -2723,9 +2723,7 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
          * half a fast path (including an NPE check) in the caller. */
         derr = 0;
         if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
-            spin_lock(&compile_runtime->jvm->lock_cloader);
             derr = resolve_dispatch_plan(compile_runtime, cmr, (u8) opcode);
-            spin_unlock(&compile_runtime->jvm->lock_cloader);
         }
         if (derr) return 0;
         kind = dispatch_kind_load(cmr);
@@ -5523,9 +5521,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                          * the dynamic path still happen before code emission. */
                         derr = 0;
                         if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
-                            spin_lock(&runtime->jvm->lock_cloader);
                             derr = resolve_dispatch_plan(runtime, cmr, cur_inst);
-                            spin_unlock(&runtime->jvm->lock_cloader);
                         }
                         if (!derr && dispatch_kind_load(cmr) == DISP_VTABLE
                             && ((target->access_flags & ACC_FINAL)
@@ -5679,10 +5675,10 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                                        sizeof(sljit_sw) * LOCAL_RUNTIME);
                         sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R1, 0,
                                        SLJIT_IMM, (sljit_sw) ins_size);
-                        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0,
-                                       SLJIT_IMM, IMMIX_OBJECT_INSTANCE);
-                        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, 32),
-                                         SLJIT_IMM, SLJIT_FUNC_ADDR(gc_obj_alloc));
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                                       SLJIT_IMM, (sljit_sw) other);
+                        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P),
+                                         SLJIT_IMM, SLJIT_FUNC_ADDR(gc_alloc_instance_at_safepoint));
                     } else {
                         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
                                        SLJIT_MEM1(SLJIT_SP),
@@ -5690,7 +5686,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0,
                                        SLJIT_IMM, (sljit_sw) other);
                         sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, P),
-                                         SLJIT_IMM, SLJIT_FUNC_ADDR(instance_create));
+                                         SLJIT_IMM, SLJIT_FUNC_ADDR(instance_create_at_safepoint));
                     }
                     _gen_load_sp_ip(C);
                     _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
@@ -5733,7 +5729,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
                 _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
                 sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_IMM, typeIdx);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, 32), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_type_index));
+                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, 32), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_type_index_at_safepoint));
                 _gen_load_sp_ip(C);
                 _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
                                                   SLJIT_RETURN_REG, 0,
@@ -5768,7 +5764,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
                 _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw) arr_class);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_class));
+                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_class_at_safepoint));
                 _gen_load_sp_ip(C);
                 _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
                                                   SLJIT_RETURN_REG, 0,

@@ -438,10 +438,41 @@ public final class AppManager extends GApplication implements XuiAppHolder {
     }
 
     private long lastShareScan;
+    private volatile long cleanupAfterClose;
+    private long cleanupAfterFinalizers;
+    private long cleanupAfterIdle;
+
+    void appThreadsClosed() {
+        // Let closeApp unwind and the desktop detach the previous form.
+        cleanupAfterClose = System.currentTimeMillis() + 1000;
+    }
 
     /** Called by the render loop while the manager is visible. */
     public void pollSharedFiles() {
         long now = System.currentTimeMillis();
+        if (cleanupAfterClose != 0 && now >= cleanupAfterClose) {
+            cleanupAfterClose = 0;
+            cleanupAfterFinalizers = 0;
+            cleanupAfterIdle = 0;
+            if (runningApps.isEmpty()) {
+                GToolkit.releaseAppCaches(mgrForm);
+                System.gc();
+                // Finalizable images survive the first collection. Allow the
+                // render loop to drain texture deletions before reclaiming them.
+                cleanupAfterFinalizers = now + 3000;
+            }
+        } else if (cleanupAfterFinalizers != 0 && now >= cleanupAfterFinalizers) {
+            cleanupAfterFinalizers = 0;
+            if (runningApps.isEmpty()) {
+                System.gc();
+                // Unloading class tables can leave loaders alive for one
+                // more sweep. Allow Immix's 30s trim cooldown to expire.
+                cleanupAfterIdle = now + 32000;
+            }
+        } else if (cleanupAfterIdle != 0 && now >= cleanupAfterIdle) {
+            cleanupAfterIdle = 0;
+            if (runningApps.isEmpty()) System.gc();
+        }
         if (now - lastShareScan >= 2000) {
             lastShareScan = now;
             refreshShareBadge();
@@ -488,7 +519,6 @@ public final class AppManager extends GApplication implements XuiAppHolder {
         if (changed) AppLoader.savePropFile(getSaveRoot() + "/" + APP_CONFIG_FILE, props);
         GButton button = GToolkit.getComponent(mgrForm, "BT_SHARE");
         if (button != null) button.setBadgeCount(unread);
-        GForm.flush();
     }
 
     private boolean isSharedApp(File file) {

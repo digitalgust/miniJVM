@@ -2007,11 +2007,19 @@ s32 _LOAD_CLASS_FROM_BYTES(JClass *_this, ByteBuf *buf) {
 
 JClass *class_parse(Instance *loader, ByteBuf *bytebuf, Runtime *runtime) {
     JClass *tmpclazz = NULL, *tmp_for_del = NULL;
-    if (bytebuf != NULL) {
+    if (!bytebuf) return NULL;
+    MiniJVM *jvm = runtime->jvm;
+    /* defineClass may call class_parse from Java loadClass after that callback
+     * has released vm_share. Keep registration and preparation serialized. */
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    {
         tmp_for_del = class_create(runtime);
-        if (!tmp_for_del) return NULL;
+        if (!tmp_for_del) {
+            vm_share_unlock(jvm);
+            return NULL;
+        }
         tmp_for_del->jloader = loader;
-        MiniJVM *jvm = runtime->jvm;
 
         s32 iret = tmp_for_del->_load_class_from_bytes(tmp_for_del, bytebuf); //load file
 
@@ -2040,6 +2048,7 @@ JClass *class_parse(Instance *loader, ByteBuf *bytebuf, Runtime *runtime) {
             utf8_clear(tmp_for_del->name);
         }
     }
+    vm_share_unlock(jvm);
     if (tmpclazz) {
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
         if (runtime && runtime->jvm) {
@@ -2098,31 +2107,29 @@ JClass *load_class(Instance *jloader, Utf8String *pClassName, Runtime *runtime) 
         } else if (jloader) {
             //using appclassloader load
             if (jvm->shortcut.launcher_loadClass) {
-                //                if (utf8_equals_c(pClassName, "test/AppManagerTest")) {
-                //                    int debug = 1;
-                //                }
-
-                runtime->thrd_info->no_pause++;
-                utf8_clear(clsName);
-                utf8_append(clsName, pClassName);
-                utf8_replace_c(clsName, "/", ".");
+                /* Keep the loader alive before it reaches the operand stack.
+                 * Leave the returned mirror there until after the GC gate. */
+                instance_hold_to_thread(jloader, runtime);
+                u32 vm_share_depth = vm_share_unlock_all(jvm);
+                RuntimeStack *stack = runtime->stack;
+                StackEntry *saved_sp = stack->sp;
                 Instance *jstr = jstring_create(pClassName, runtime);
-                push_ref(runtime->stack, jstr);
-                push_ref(runtime->stack, jloader);
-
-                s32 ret = execute_method_impl(jvm->shortcut.launcher_loadClass, runtime);
-                if (!ret) {
-                    Instance *ins_of_clazz = pop_ref(runtime->stack);
-                    if (ins_of_clazz) {
-                        tmpclazz = insOfJavaLangClass_get_classHandle(runtime, ins_of_clazz);
-                    }
-                } else {
-                    //jvm_printf("class_load.c class not found:%s\n", utf8_cstr(clsName));
-                    //print_exception(runtime);
-                    //Instance *ins = pop_ref(runtime->stack);
-                    //jvm_printf("load class exception:%s\n", utf8_cstr(ins->mb.clazz->name));
+                s32 ret = RUNTIME_STATUS_EXCEPTION;
+                if (jstr) {
+                    push_ref(stack, jstr);
+                    push_ref(stack, jloader);
+                    ret = execute_method_impl(jvm->shortcut.launcher_loadClass, runtime);
                 }
-                runtime->thrd_info->no_pause--;
+                vm_share_relock(jvm, vm_share_depth);
+                vm_share_wait_gc_class_gate(runtime);
+                if (ret == RUNTIME_STATUS_NORMAL) {
+                    Instance *mirror = pop_ref(stack);
+                    if (mirror) tmpclazz = insOfJavaLangClass_get_classHandle(runtime, mirror);
+                }
+                /* A failed lookup returns NULL. Do not accumulate exceptions
+                 * from speculative constant-pool lookups on the caller stack. */
+                stack->sp = saved_sp;
+                instance_release_from_thread(jloader, runtime);
             }
         }
     }

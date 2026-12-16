@@ -541,6 +541,19 @@ static ItableRow *_itable_find_row(Itable *itable, s32 length, JClass *interface
 
 /* ---------------- dispatch plan resolution and target selection ------------- */
 
+static void publish_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, JClass *owner,
+                                  JClass *symbolic, s32 slot, s32 kind) {
+    /* Resolution can load or prepare classes, so only serialize publication. */
+    spin_lock(&caller->jvm->lock_cloader);
+    if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
+        cmr->disp_slot = slot;
+        cmr->disp_owner = owner;
+        cmr->symbolic_owner = symbolic;
+        dispatch_kind_store(cmr, kind);
+    }
+    spin_unlock(&caller->jvm->lock_cloader);
+}
+
 s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
     MethodInfo *m;
     JClass *owner, *symbolic;
@@ -573,10 +586,7 @@ s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
             /* private/static/static-initializer target in a virtual site */
             return JVM_EXCEPTION_ILLEGALACCESS;
         }
-        cmr->disp_slot = slot;
-        cmr->disp_owner = owner;
-        cmr->symbolic_owner = symbolic;
-        dispatch_kind_store(cmr, DISP_VTABLE);
+        publish_dispatch_plan(caller, cmr, owner, symbolic, slot, DISP_VTABLE);
         return 0;
     }
 
@@ -606,10 +616,7 @@ s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
     if (slot < 0) {
         return JVM_EXCEPTION_NOSUCHMETHOD;
     }
-    cmr->disp_slot = slot;
-    cmr->disp_owner = owner;
-    cmr->symbolic_owner = symbolic;
-    dispatch_kind_store(cmr, DISP_ITABLE);
+    publish_dispatch_plan(caller, cmr, owner, symbolic, slot, DISP_ITABLE);
     return 0;
 }
 
@@ -676,9 +683,7 @@ s32 select_dispatch_target(Runtime *caller, ConstantMethodRef *cmr, Instance *re
     s32 kind = dispatch_kind_load(cmr);
     if (kind == DISP_UNRESOLVED) {
         s32 err;
-        spin_lock(&caller->jvm->lock_cloader);
         err = resolve_dispatch_plan(caller, cmr, opcode);
-        spin_unlock(&caller->jvm->lock_cloader);
         if (err) {
             *target = NULL;
             return err;
@@ -694,8 +699,35 @@ s32 select_dispatch_target(Runtime *caller, ConstantMethodRef *cmr, Instance *re
  * @param clazz class
  * @return ret
  */
+static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime);
+
 s32 class_prepar(Instance *loader, JClass *clazz, Runtime *runtime) {
-    if (clazz->status >= CLASS_STATUS_PREPARING)return 0;
+    /* C locals are invisible to GC while this thread waits or calls Java.
+     * JClass shares the MemoryBlock header used by the temporary root table. */
+    instance_hold_to_thread((Instance *) clazz, runtime);
+    s32 result = class_prepar_rooted(loader, clazz, runtime);
+    instance_release_from_thread((Instance *) clazz, runtime);
+    return result;
+}
+
+static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime) {
+    MiniJVM *jvm = runtime->jvm;
+    JavaThreadInfo *thread_info = runtime->thrd_info;
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    while (clazz->status == CLASS_STATUS_PREPARING && clazz->preparing_owner != thread_info) {
+        jthread_block_enter(runtime);
+        vm_share_wait(jvm);
+        vm_share_unlock(jvm);
+        jthread_block_exit(runtime);
+        vm_share_lock(jvm);
+        vm_share_wait_gc_class_gate(runtime);
+    }
+    if (clazz->status >= CLASS_STATUS_PREPARING) {
+        vm_share_unlock(jvm);
+        return 0;
+    }
+    clazz->preparing_owner = thread_info;
     ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_PREPARING);
 
     s32 ret = 0;
@@ -915,6 +947,9 @@ s32 class_prepar(Instance *loader, JClass *clazz, Runtime *runtime) {
     }
 
     ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_PREPARED);
+    clazz->preparing_owner = NULL;
+    vm_share_notifyall(jvm);
+    vm_share_unlock(jvm);
     return ret;
 }
 
@@ -951,28 +986,79 @@ static s32 class_init_exception(Runtime *runtime) {
     return RUNTIME_STATUS_EXCEPTION;
 }
 
-/* The recursive VM lock serializes first use. A recursive access by the
- * initializing thread can use the current values without publishing them. */
-s32 class_clinit(JClass *clazz, Runtime *runtime) {
-    s32 status = RUNTIME_STATUS_NORMAL;
-    if (class_is_initialized(clazz)) return status;
-    vm_share_lock(runtime->jvm);
-    runtime->thrd_info->no_pause++;
-    if (clazz->status < CLASS_STATUS_PREPARED) {
-        class_prepar(clazz->jloader, clazz, runtime);
-    }
-    if (clazz->status == CLASS_STATUS_CLINIT_FAILED) {
-        Instance *error = exception_create(JVM_ERROR_NOCLASSDEFFOUND, runtime);
-        if (error) {
-            push_ref(runtime->stack, error);
-            status = RUNTIME_STATUS_EXCEPTION;
-        } else {
-            status = exception_throw_out_of_memory(runtime);
-        }
-    } else if (clazz->status < CLASS_STATUS_CLINITING) {
-        ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_CLINITING);
+/* The VM lock publishes initialization state; clinit_owner lets competing
+ * threads wait while the Java initializer runs without that lock. A recursive
+ * access by the owner may use the current values. */
+static s32 class_clinit_rooted(JClass *clazz, Runtime *runtime);
 
-        s32 i, len;
+s32 class_clinit(JClass *clazz, Runtime *runtime) {
+    /* C locals are invisible to GC while this thread waits or calls Java.
+     * JClass shares the MemoryBlock header used by the temporary root table. */
+    instance_hold_to_thread((Instance *) clazz, runtime);
+    s32 result = class_clinit_rooted(clazz, runtime);
+    instance_release_from_thread((Instance *) clazz, runtime);
+    return result;
+}
+
+static s32 class_clinit_rooted(JClass *clazz, Runtime *runtime) {
+    s32 status = RUNTIME_STATUS_NORMAL;
+    MiniJVM *jvm = runtime->jvm;
+    JavaThreadInfo *thread_info = runtime->thrd_info;
+    s32 i, len;
+
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    for (;;) {
+        if (class_is_initialized(clazz)) {
+            vm_share_unlock(jvm);
+            return RUNTIME_STATUS_NORMAL;
+        }
+        if (clazz->status == CLASS_STATUS_CLINIT_FAILED) {
+            vm_share_unlock(jvm);
+            Instance *error = exception_create(JVM_ERROR_NOCLASSDEFFOUND, runtime);
+            if (error) {
+                push_ref(runtime->stack, error);
+                return RUNTIME_STATUS_EXCEPTION;
+            }
+            return exception_throw_out_of_memory(runtime);
+        }
+        if (clazz->clinit_owner == thread_info) {
+            /* The initializing thread may recursively use the class. */
+            vm_share_unlock(jvm);
+            return RUNTIME_STATUS_NORMAL;
+        }
+        if (!clazz->clinit_owner) {
+            if (clazz->status < CLASS_STATUS_PREPARED) {
+                class_prepar(clazz->jloader, clazz, runtime);
+                if (clazz->status < CLASS_STATUS_PREPARED) {
+                    /* The preparing thread recursively requested initialization
+                     * before this class was ready. */
+                    vm_share_unlock(jvm);
+                    Instance *error = exception_create_str(JVM_ERROR_NOCLASSDEFFOUND, runtime,
+                                                           "class initialization during preparation");
+                    if (!error) return exception_throw_out_of_memory(runtime);
+                    push_ref(runtime->stack, error);
+                    return RUNTIME_STATUS_EXCEPTION;
+                }
+                continue;
+            }
+            break;
+        }
+
+        /* A second thread must wait for the owner to publish the final class
+         * status. cnd_wait releases vm_share_lock while the waiter sleeps, so
+         * the initializer and GC rendezvous can both make progress. */
+        jthread_block_enter(runtime);
+        vm_share_wait(jvm);
+        vm_share_unlock(jvm);
+        jthread_block_exit(runtime);
+        vm_share_lock(jvm);
+        vm_share_wait_gc_class_gate(runtime);
+    }
+
+    clazz->clinit_owner = thread_info;
+    if (clazz->status < CLASS_STATUS_CLINITING) {
+        ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_CLINITING);
 
         /**
          * Convert some index references to memory object references to speed up bytecode execution
@@ -1022,6 +1108,10 @@ s32 class_clinit(JClass *clazz, Runtime *runtime) {
             Instance *jstr = hashtable_get(runtime->jvm->table_jstring_const, cutf->utfstr);
             if (!jstr) {
                 jstr = jstring_create(cutf->utfstr, runtime);
+                if (!jstr) {
+                    status = exception_throw_out_of_memory(runtime);
+                    goto publish_init;
+                }
                 Utf8String *ustr = utf8_create_copy(cutf->utfstr);
                 hashtable_put(runtime->jvm->table_jstring_const, ustr, jstr);
                 gc_obj_hold(runtime->jvm->collector, jstr);
@@ -1074,36 +1164,39 @@ s32 class_clinit(JClass *clazz, Runtime *runtime) {
                 }
             }
         }
+    }
 
-        //Initialize the base class first
-        JClass *superclass = getSuperClass(clazz);
-        if (superclass && !class_is_initialized(superclass)) {
-            status = class_clinit(superclass, runtime);
-            if (status) goto finish_init;
-        }
+    /* Keep the class reserved by clinit_owner, but never hold vm_share while
+     * running Java code. The class remains rooted across safepoints. */
+    u32 vm_share_depth = vm_share_unlock_all(jvm);
 
+    JClass *superclass = getSuperClass(clazz);
+    if (superclass && !class_is_initialized(superclass)) {
+        status = class_clinit(superclass, runtime);
+    }
+
+    if (!status) {
         MethodPool *p = &(clazz->methodPool);
         for (i = 0; i < p->method_used; i++) {
-            //jvm_printf("%s,%s\n", utf8_cstr(p->methodRef[i].name), utf8_cstr(p->methodRef[i].descriptor));
             MethodInfo *mi = &(p->method[i]);
             if (utf8_equals_c(mi->name, STR_METHOD_CLINIT)) {
                 status = execute_method_impl(mi, runtime);
                 if (status == RUNTIME_STATUS_EXCEPTION) {
                     status = class_init_exception(runtime);
                 }
-                //jvm_printf("clinit %s.%s\n", utf8_cstr(clazz->name), utf8_cstr(mi->name));
                 break;
             }
         }
-#if _JVM_DEBUG_LOG_LEVEL > 2
-        //jvm_printf("hold class %s\n", utf8_cstr(clazz->name));
-#endif
-    finish_init:
-        ATOMIC_STORE_RELEASE32(&clazz->status,
-                               status ? CLASS_STATUS_CLINIT_FAILED : CLASS_STATUS_CLINITED);
     }
-    runtime->thrd_info->no_pause--;
-    vm_share_unlock(runtime->jvm);
+    vm_share_relock(jvm, vm_share_depth);
+    vm_share_wait_gc_class_gate(runtime);
+publish_init:
+    ATOMIC_STORE_RELEASE32(&clazz->status,
+                           status ? CLASS_STATUS_CLINIT_FAILED : CLASS_STATUS_CLINITED);
+    clazz->clinit_owner = NULL;
+    vm_share_notifyall(jvm);
+    vm_share_unlock(jvm);
+    check_suspend_and_pause(runtime);
     return status;
 }
 

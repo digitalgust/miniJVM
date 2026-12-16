@@ -151,6 +151,7 @@ public abstract class GApplication implements FormHolder {
         }));
         closeThreads();
         setState(AppState.STATE_CLOSED);
+        AppManager.getInstance().appThreadsClosed();
 
         if (!AppLoader.isShowHome()) {
             String osName = System.getProperty("os.name");

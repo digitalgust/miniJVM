@@ -2098,7 +2098,7 @@ public class GToolkit {
 
         @Override
         public boolean paint(long vg) {
-            if (text != null && text.getParent().getForm() == null) {
+            if (text != null && (text.getParent() == null || text.getParent().getForm() == null)) {
                 dispose();
             }
             return super.paint(vg);
@@ -2108,14 +2108,15 @@ public class GToolkit {
         synchronized void dispose() {
             GForm gf = getForm();
             if (gf != null) {
-                gf.remove(editMenu);
+                gf.remove(this);
                 if (text != null) {
                     text.resetSelect();
                     text.selectMode = false;
                 }
                 form = null;
             }
-            //System.out.println("edit menu dispose");
+            text = null;
+            if (editMenu == this) editMenu = null;
         }
     }
 
@@ -2152,7 +2153,7 @@ public class GToolkit {
 //        my += gform.getY();
 
         if (editMenu != null) {
-            if (editMenu.curLang != GLanguage.getCurLang()) {
+            if (editMenu.curLang != GLanguage.getCurLang() || editMenu.getForm() != gform) {
                 editMenu.dispose();
                 editMenu = null;
             }
@@ -2160,45 +2161,51 @@ public class GToolkit {
 
         if (editMenu == null) {
             editMenu = new EditMenu(gform, mx, my, menuW, menuH);
+            final EditMenu menu = editMenu;
             GMenuItem item;
 
-            item = editMenu.addItem(GLanguage.getString(null, "Select"), null);
+            item = menu.addItem(GLanguage.getString(null, "Select"), null);
             item.setName(NAME_EDITMENUCTX_SELECT);
             item.setActionListener(gobj -> {
-                editMenu.text.doSelectText();
-                setCompEnable(editMenu, NAME_EDITMENUCTX_COPY, true);
+                if (menu.text == null) return;
+                menu.text.doSelectText();
+                setCompEnable(menu, NAME_EDITMENUCTX_COPY, true);
             });
-            item = editMenu.addItem(GLanguage.getString(null, "Copy"), null);
+            item = menu.addItem(GLanguage.getString(null, "Copy"), null);
             item.setName(NAME_EDITMENUCTX_COPY);
             item.setActionListener(gobj -> {
-                editMenu.text.doCopyClipBoard();
-                editMenu.dispose();
+                if (menu.text == null) return;
+                menu.text.doCopyClipBoard();
+                menu.dispose();
             });
-            item = editMenu.addItem(GLanguage.getString(null, "Paste"), null);
+            item = menu.addItem(GLanguage.getString(null, "Paste"), null);
             item.setName(NAME_EDITMENUCTX_PASTE);
             item.setActionListener(gobj -> {
-                if (editMenu.text.enable) {
-                    editMenu.text.doPasteClipBoard();
+                if (menu.text == null) return;
+                if (menu.text.enable) {
+                    menu.text.doPasteClipBoard();
                 }
-                editMenu.dispose();
+                menu.dispose();
             });
-            item = editMenu.addItem(GLanguage.getString(null, "Cut"), null);
+            item = menu.addItem(GLanguage.getString(null, "Cut"), null);
             item.setName(NAME_EDITMENUCTX_CUT);
             item.setActionListener(gobj -> {
-                if (editMenu.text.enable) {
-                    editMenu.text.doCut();
+                if (menu.text == null) return;
+                if (menu.text.enable) {
+                    menu.text.doCut();
                 }
-                editMenu.dispose();
+                menu.dispose();
             });
-            item = editMenu.addItem(GLanguage.getString(null, "SeleAll"), null);
+            item = menu.addItem(GLanguage.getString(null, "SeleAll"), null);
             item.setName(NAME_EDITMENUCTX_SELECTALL);
             item.setActionListener(gobj -> {
-                editMenu.text.doSelectAll();
-                setCompEnable(editMenu, NAME_EDITMENUCTX_COPY, true);
+                if (menu.text == null) return;
+                menu.text.doSelectAll();
+                setCompEnable(menu, NAME_EDITMENUCTX_COPY, true);
             });
 
-            editMenu.setFixed(true);
-            editMenu.setContextMenu(true);
+            menu.setFixed(true);
+            menu.setContextMenu(true);
         }
         if (focus.isEditable()) {
             setCompEnable(editMenu, NAME_EDITMENUCTX_PASTE, true);
@@ -2225,6 +2232,15 @@ public class GToolkit {
      */
     static Map<String, GImage> imageCache = Collections.synchronizedMap(new WeakHashMap<>());
     static Map<String, GImage> fileImageCache = Collections.synchronizedMap(new WeakHashMap<>());
+
+    /** Called on the render thread after returning from the last app.
+     * Weak keys can be string constants. Drop the cache references only,
+     * leaving images still used by widgets and their textures intact. */
+    public static void releaseAppCaches(GForm managerForm) {
+        if (editMenu != null && editMenu.getForm() != managerForm) hideEditMenu();
+        imageCache.clear();
+        fileImageCache.clear();
+    }
 
     /**
      * 从缓存中取得图象,如果缓存中没有,则加载

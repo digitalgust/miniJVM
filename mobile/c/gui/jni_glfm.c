@@ -243,9 +243,20 @@ _callback_photo_picked(GLFMDisplay *window, s32 uid, const c8 *url, c8 *data, s3
         Runtime *runtime = getRuntimeCurThread(refers.env);
         JniEnv *env = refers.env;
         Instance *jstr_url = createJavaString(runtime, url);
+        if (url && !jstr_url) {
+            fprintf(stderr, "GLFM photo callback: failed to allocate URL\n");
+            return;
+        }
         Instance *jarr = NULL;
         if (data) {
+            // Array allocation may trigger GC before the callback arguments are pushed.
+            env->push_ref(runtime->stack, jstr_url);
             jarr = env->jarray_create_by_type_index(runtime, length, DATATYPE_BYTE);
+            env->pop_ref(runtime->stack);
+            if (!jarr) {
+                fprintf(stderr, "GLFM photo callback: failed to allocate %d bytes\n", length);
+                return;
+            }
             memcpy(jarray_body(jarr), data, length);
         }
         env->push_ref(runtime->stack, refers.glfm_callback);

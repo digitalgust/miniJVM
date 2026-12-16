@@ -1265,11 +1265,11 @@ s32 org_mini_fs_InnerFile_rename0(Runtime *runtime, JClass *clazz) {
 
 s32 org_mini_fs_InnerFile_getTmpDir(Runtime *runtime, JClass *clazz) {
     Utf8String *key = utf8_create_c("glfm.save.root"); //mobile platform get the write privilege dir
-    Utf8String *val = hashtable_get(runtime->jvm->sys_prop, key); //don't destroy the val
+    Utf8String *val = sys_property_copy(runtime->jvm, key);
 
     Utf8String *tdir;
     if (val) {
-        tdir = utf8_create_copy(val);
+        tdir = val;
         utf8_append_c(tdir, "/tmp/");
         os_mkdir(utf8_cstr(tdir));
     } else {

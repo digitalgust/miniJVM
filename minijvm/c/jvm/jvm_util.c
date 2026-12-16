@@ -71,11 +71,20 @@ JClass *classes_load_get_without_resolve(Instance *jloader, Utf8String *ustr, Ru
     cl = classes_get(jvm, jloader, ustr);
     if (!cl) {
         vm_share_lock(jvm); //slow lock
+        vm_share_wait_gc_class_gate(runtime);
         cl = classes_get(jvm, jloader, ustr);
         if (!cl) {
             cl = load_class(jloader, ustr, runtime);
         }
         vm_share_unlock(jvm);
+    }
+    if (cl) {
+        s32 status = ATOMIC_LOAD_ACQUIRE32(&cl->status);
+        if (status >= CLASS_STATUS_LOADED && status < CLASS_STATUS_PREPARED) {
+            /* A loader callback can release vm_share while this class is
+             * being prepared. Only its preparing thread may see it early. */
+            class_prepar(cl->jloader, cl, runtime);
+        }
     }
     return cl;
 }
@@ -85,6 +94,7 @@ JClass *classes_load_get_with_resolve(Instance *jloader, Utf8String *ustr, Runti
     if (cl && ATOMIC_LOAD_ACQUIRE32(&cl->status) < CLASS_STATUS_PREPARED) {
         /* A class is registered before class_parse finishes preparation. */
         vm_share_lock(runtime->jvm);
+        vm_share_wait_gc_class_gate(runtime);
         class_prepar(jloader, cl, runtime);
         vm_share_unlock(runtime->jvm);
     }
@@ -139,6 +149,7 @@ JClass *primitive_class_create_get(Runtime *runtime, Utf8String *ustr) {
     if (!cl) {
         Utf8String *typename = utf8_create_copy(ustr);
         vm_share_lock(jvm);
+        vm_share_wait_gc_class_gate(runtime);
         cl = class_create(runtime);
         if (!cl) {
             vm_share_unlock(jvm);
@@ -192,6 +203,7 @@ JClass *array_class_create_get(Runtime *runtime, Instance *jloader, Utf8String *
             JClass *component_class = arraytype_get_by_desc(runtime, jloader, desc);
             if (!component_class) return NULL;
             vm_share_lock(jvm);
+            vm_share_wait_gc_class_gate(runtime);
             clazz = classes_get(jvm, jloader, desc); //maybe other thread created
             if (!clazz) {
                 clazz = class_create(runtime);
@@ -380,30 +392,94 @@ void thread_lock_dispose(ThreadLock *lock) {
 
 
 s32 vm_share_trylock(MiniJVM *jvm) {
-    return mtx_trylock(&jvm->threadlock.mutex_lock);
+    s32 ret = mtx_trylock(&jvm->threadlock.mutex_lock);
+    if (ret == thrd_success) {
+        jvm->vm_share_depth++;
+    }
+    return ret;
 }
 
 void vm_share_lock(MiniJVM *jvm) {
     mtx_lock(&jvm->threadlock.mutex_lock);
+    jvm->vm_share_depth++;
 }
 
 void vm_share_unlock(MiniJVM *jvm) {
+    if (jvm->vm_share_depth > 0) {
+        jvm->vm_share_depth--;
+    }
     mtx_unlock(&jvm->threadlock.mutex_lock);
 }
 
+u32 vm_share_unlock_all(MiniJVM *jvm) {
+    u32 depth = jvm->vm_share_depth;
+    u32 i;
+    for (i = 0; i < depth; i++) {
+        vm_share_unlock(jvm);
+    }
+    return depth;
+}
+
+void vm_share_relock(MiniJVM *jvm, u32 depth) {
+    u32 i;
+    for (i = 0; i < depth; i++) {
+        vm_share_lock(jvm);
+    }
+}
+
+static u32 vm_share_wait_prepare(MiniJVM *jvm) {
+    u32 depth = jvm->vm_share_depth;
+    while (jvm->vm_share_depth > 1) {
+        vm_share_unlock(jvm);
+    }
+    /* cnd_wait must see exactly one acquisition of this recursive mutex. */
+    jvm->vm_share_depth = 0;
+    return depth;
+}
+
+static void vm_share_wait_restore(MiniJVM *jvm, u32 depth) {
+    u32 i;
+    jvm->vm_share_depth = 1; // cnd_wait returned with the mutex reacquired once
+    for (i = 1; i < depth; i++) {
+        vm_share_lock(jvm);
+    }
+}
+
 void vm_share_wait(MiniJVM *jvm) {
+    u32 depth = vm_share_wait_prepare(jvm);
     cnd_wait(&jvm->threadlock.thread_cond, &jvm->threadlock.mutex_lock);
+    vm_share_wait_restore(jvm, depth);
 }
 
 void vm_share_timedwait(MiniJVM *jvm, s64 ms) {
     struct timespec t;
+    u32 depth = vm_share_wait_prepare(jvm);
     timespec_get(&t, TIME_UTC);
     t.tv_sec += ms / 1000;
     t.tv_nsec += (ms % 1000) * 1000000;
-    s32 ret = cnd_timedwait(&jvm->threadlock.thread_cond, &jvm->threadlock.mutex_lock, &t);
-    //    if (ret == ETIMEDOUT) {
-    //        s32 debug = 1;
-    //    }
+    t.tv_sec += t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    cnd_timedwait(&jvm->threadlock.thread_cond, &jvm->threadlock.mutex_lock, &t);
+    vm_share_wait_restore(jvm, depth);
+}
+
+void vm_share_wait_gc_class_gate(Runtime *runtime) {
+    MiniJVM *jvm;
+    if (!runtime || !runtime->jvm || !runtime->thrd_info ||
+        runtime->thrd_info->type == THREAD_TYPE_GC) {
+        return;
+    }
+    jvm = runtime->jvm;
+    while (jvm->gc_class_gate) {
+        /* Keep the waiter visible as safe while cnd_wait releases the shared
+         * VM mutex. On wake, leave the mutex before checking for a pending
+         * stop request, then reacquire it and recheck the gate. */
+        jthread_block_enter(runtime);
+        vm_share_wait(jvm);
+        vm_share_unlock(jvm);
+        jthread_block_exit(runtime);
+        vm_share_lock(jvm);
+    }
 }
 
 void vm_share_notify(MiniJVM *jvm) {
@@ -542,6 +618,17 @@ s32 isDataReferByIndex(s32 index) {
     return 0;
 }
 
+
+Utf8String *sys_property_copy(MiniJVM *jvm, Utf8String *key) {
+    Hashtable *props = jvm->sys_prop;
+    /* Replacement frees both key and value. Copy under the table's
+     * recursive lock, then let callers allocate Java objects unlocked. */
+    spin_lock(&props->spinlock);
+    Utf8String *value = hashtable_get(props, key);
+    Utf8String *copy = value ? utf8_create_copy(value) : NULL;
+    spin_unlock(&props->spinlock);
+    return copy;
+}
 
 void sys_properties_set_c(MiniJVM *jvm, c8 const *key, c8 const *val) {
     Utf8String *ukey = utf8_create_c(key);
@@ -1139,6 +1226,9 @@ s32 jthread_waitTime(MemoryBlock *mb, Runtime *runtime, s64 waitms) {
             break;
         }
     }
+    /* Keep waiting_lock stable until GC has finished scanning blocked
+     * threads. Only then move this monitor back to the owned chain. */
+    jthread_block_exit(runtime);
     ti->thread_status = thread_status;
     //cnd_wait returned holding the flat mutex: restore the monitor fully
     spin_lock(&tl->metadata_lock);
@@ -1156,7 +1246,6 @@ s32 jthread_waitTime(MemoryBlock *mb, Runtime *runtime, s64 waitms) {
             ti->curThreadLock = mb;
         }
     }
-    jthread_block_exit(runtime);
     /* Thread.stop() while parked: die now instead of waiting for the next
      * java method entry (a catch-everything loop parked here may never
      * call one). The monitor just reacquired is released by the unified
@@ -1311,7 +1400,7 @@ s32 check_suspend_and_pause(Runtime *runtime) {
 }
 
 //===============================    实例化数组  ==================================
-Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz) {
+static inline Instance *jarray_create_by_class_impl(Runtime *runtime, s32 count, JClass *clazz, s32 safepoint) {
     if (count < 0 || !clazz) {
         jvm_printf("[WARN] array create failed: count=%d clazz=%p\n", count, (void *) clazz);
         return NULL;
@@ -1322,7 +1411,8 @@ Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz) {
         jvm_printf("[WARN] array create failed: insSize<0 count=%d typeIdx=%d\n", count, typeIdx);
         return NULL;
     }
-    Instance *arr = gc_obj_alloc(runtime, insSize, IMMIX_OBJECT_ARRAY);
+    Instance *arr = safepoint ? gc_alloc_array_at_safepoint(runtime, insSize, clazz)
+                              : gc_obj_alloc(runtime, insSize, IMMIX_OBJECT_ARRAY);
     if (!arr) {
         jvm_printf("[WARN] array create failed: gc_obj_alloc NULL count=%d insSize=%d\n", count, insSize);
         return NULL;
@@ -1341,6 +1431,18 @@ Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz) {
     //        int debug = 1;
     //    }
     return arr;
+}
+
+Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz) {
+    return jarray_create_by_class_impl(runtime, count, clazz, 0);
+}
+
+Instance *jarray_create_by_class_at_safepoint(Runtime *runtime, s32 count, JClass *clazz) {
+    return jarray_create_by_class_impl(runtime, count, clazz, 1);
+}
+
+Instance *jarray_create_by_type_index_at_safepoint(Runtime *runtime, s32 count, s32 typeIdx) {
+    return jarray_create_by_class_at_safepoint(runtime, count, array_class_get_by_index(runtime, typeIdx));
 }
 
 Instance *jarray_create_by_type_index(Runtime *runtime, s32 count, s32 typeIdx) {
@@ -1383,7 +1485,7 @@ Instance *jarray_multi_create(Runtime *runtime, s32 *dim, s32 dim_size, Utf8Stri
         return NULL;
     }
     JClass *cl = array_class_create_get(runtime, runtime->clazz->jloader, pdesc);
-    Instance *arr = jarray_create_by_class(runtime, len, cl);
+    Instance *arr = jarray_create_by_class_at_safepoint(runtime, len, cl);
     if (!arr) return NULL;
     if (instance_hold_to_thread(arr, runtime) != 0) return NULL;
     Utf8String *desc = utf8_create_part(pdesc, 1, pdesc->length - 1);
@@ -1469,11 +1571,12 @@ s64 jarray_get_field(Instance *arr, s32 index) {
 
 //===============================    实例化对象  ==================================
 
-Instance *instance_create(Runtime *runtime, JClass *clazz) {
+static inline Instance *instance_create_impl(Runtime *runtime, JClass *clazz, s32 safepoint) {
     GcCollector *collector = runtime->jvm->collector;
     s32 insSize = jvm_instance_alloc_size(clazz);
     if (insSize < 0) return NULL;
-    Instance *ins = gc_obj_alloc(runtime, insSize, IMMIX_OBJECT_INSTANCE);
+    Instance *ins = safepoint ? gc_alloc_instance_at_safepoint(runtime, insSize, clazz)
+                              : gc_obj_alloc(runtime, insSize, IMMIX_OBJECT_INSTANCE);
     if (!ins) return NULL;
     ins->mb.type = MEM_TYPE_INS;
     ins->mb.clazz = clazz;
@@ -1494,6 +1597,14 @@ Instance *instance_create(Runtime *runtime, JClass *clazz) {
         gc_side_register_instance_immix(collector, ins); //weak/finalizable/loader side lists
     }
     return ins;
+}
+
+Instance *instance_create(Runtime *runtime, JClass *clazz) {
+    return instance_create_impl(runtime, clazz, 0);
+}
+
+Instance *instance_create_at_safepoint(Runtime *runtime, JClass *clazz) {
+    return instance_create_impl(runtime, clazz, 1);
 }
 
 void instance_init(Instance *ins, Runtime *runtime) {

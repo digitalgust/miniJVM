@@ -1330,6 +1330,8 @@ struct _ClassType {
 
     //
     s32 status; // aligned for release publication and JIT acquire loads
+    JavaThreadInfo *preparing_owner; //guarded by jvm->threadlock
+    JavaThreadInfo *clinit_owner; //published under jvm->threadlock; NULL when no thread owns initialization
     u8 is_primitive; //primitive data type int/long/short/char/short/byte/float/double
     u8 is_jcloader; //is java classoader
     u8 is_weakref; //
@@ -1647,7 +1649,7 @@ struct _JavaThreadInfo {
     s64 objs_heap_of_thread; // heap use for objs_array, cleared when spliced to the GC
     spinlock_t lock;
     u16 volatile suspend_count; //for jdwp suspend ,>0 suspend, ==0 resume
-    u16 volatile no_pause; //can't pause when clinit
+    u16 volatile no_pause; //suppress suspension during VM shutdown
     u8 volatile thread_status;
     u8 volatile is_suspend;
     u8 volatile is_unparked;
@@ -2357,6 +2359,8 @@ struct _MiniJVM {
     Hashtable *table_jstring_const; //for cache same string
 
     ThreadLock threadlock;
+    u32 vm_share_depth; //recursive acquisition count; guarded by threadlock.mutex_lock
+    u8 gc_class_gate; //guarded by threadlock.mutex_lock; blocks class load/init while GC owns the world
     spinlock_t monitor_create_lock; //guards lazy ThreadLock creation (objects)
 
     Utf8String *startup_dir;

@@ -19,6 +19,7 @@
 #endif
 
 #include "immix.h"
+#include "garbage.h"
 
 #include <limits.h>
 #include <string.h>
@@ -127,6 +128,7 @@ struct ImmixHeap {
     u8 block_size_shift;
     u8 line_size_shift;
     u8 object_alignment_shift;
+    u64 java_tracked; /* Java bytes included in pri_alloc, under heap->lock */
     u64 managed_capacity_bytes; /* usable block bytes + live LOS storage */
 
     ImmixStats stats;
@@ -157,10 +159,14 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
 static ImmixResult immix_block_mutator_initialize(ImmixMutator *mutator);
 static void immix_block_mutator_flush(ImmixMutator *mutator);
 static void immix_block_mutator_release(ImmixMutator *mutator);
+typedef enum {
+    IMMIX_FAST, IMMIX_SLOW_ASYNC, IMMIX_SLOW_SAFEPOINT
+} ImmixAllocMode;
+
 static void *immix_block_allocate(ImmixMutator *mutator,
                                   size_t size,
                                   ImmixObjectKind kind,
-                                  s32 slow_path);
+                                  ImmixAllocMode mode);
 static ImmixResult immix_block_mark_object(ImmixHeap *heap,
                                            MemoryBlock *object,
                                            size_t object_size);
@@ -990,7 +996,7 @@ void *immix_alloc(ImmixMutator *mutator,
     if (heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, kind);
     }
-    return immix_block_allocate(mutator, size, kind, 0);
+    return immix_block_allocate(mutator, size, kind, IMMIX_FAST);
 }
 
 void *immix_alloc_slow(ImmixMutator *mutator,
@@ -1002,7 +1008,14 @@ void *immix_alloc_slow(ImmixMutator *mutator,
     if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, kind);
     }
-    return immix_block_allocate(mutator, size, kind, 1);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_ASYNC);
+}
+
+void *immix_alloc_at_safepoint(ImmixMutator *mutator, size_t size, ImmixObjectKind kind) {
+    if (!mutator || !size || !immix_heap_is_valid(mutator->heap)) return NULL;
+    if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC)
+        return immix_malloc_allocate(mutator, size, kind);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_SAFEPOINT);
 }
 
 void *immix_alloc_large(ImmixMutator *mutator,
@@ -1014,7 +1027,7 @@ void *immix_alloc_large(ImmixMutator *mutator,
     if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, IMMIX_OBJECT_LARGE);
     }
-    return immix_block_allocate(mutator, size, kind, 1);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_ASYNC);
 }
 
 ImmixResult immix_release(ImmixHeap *heap, void *object, size_t size) {
@@ -1244,6 +1257,59 @@ ImmixResult immix_set_heap_limit(ImmixHeap *heap, size_t heap_limit) {
     heap->config.heap_limit = heap_limit;
     spin_unlock(&heap->lock);
     return IMMIX_OK;
+}
+
+/* All budget calculations and the two-part Java accounting update run
+ * under heap->lock. Native allocations can still change independently. */
+static u64 immix_budget_locked(ImmixHeap *heap) {
+    MiniJVM *jvm = heap->jvm;
+    if (!jvm || jvm->max_vm_memory <= 0) return heap->config.heap_limit;
+    u64 ceiling = (u64) jvm->max_vm_memory;
+#if __JVM_PRI_ALLOC__
+    u64 tracked = pri_alloc_get_live_bytes();
+    u64 native = tracked > heap->java_tracked ? tracked - heap->java_tracked : 0;
+    ceiling = native < ceiling ? ceiling - native : 0;
+#endif
+    return ceiling > SIZE_MAX ? SIZE_MAX : ceiling;
+}
+
+static void immix_publish_limit_locked(ImmixHeap *heap, u64 next) {
+    heap->config.heap_limit = (size_t) next;
+    heap->jvm->max_heap_size = (s64) next;
+#if __JVM_PRI_ALLOC__
+    pri_alloc_set_max_size((size_t) next);
+#endif
+}
+
+void immix_adjust_after_gc(ImmixHeap *heap, const ImmixStats *stats,
+                           ImmixCollectionReason reason, size_t requested) {
+    const u64 unit = 1024 * 1024;
+    u64 used = stats->live_bytes;
+    spin_lock(&heap->lock);
+#if __JVM_PRI_ALLOC__
+    if (used > heap->java_tracked)
+        pri_alloc_account_allocation((size_t) (used - heap->java_tracked));
+    else if (used < heap->java_tracked)
+        pri_alloc_account_free((size_t) (heap->java_tracked - used));
+    heap->java_tracked = used;
+#endif
+    u64 limit = heap->config.heap_limit;
+    u64 ceiling = immix_budget_locked(heap);
+    if (reason == IMMIX_GC_HEAP_LIMIT) {
+        if (used < heap->managed_capacity_bytes) used = heap->managed_capacity_bytes;
+        used = requested > UINT64_MAX - used ? UINT64_MAX : used + requested;
+    }
+    if (limit && limit < ceiling && used >= limit - limit / 20) {
+        /* Preserve the 95% trigger, 20% growth and 80% target occupancy. */
+        if (used > ceiling) used = ceiling;
+        u64 next = limit + (limit + 4) / 5;
+        u64 fit = used + (used + 3) / 4;
+        if (fit > next) next = fit;
+        next = (next + unit - 1) / unit * unit;
+        if (next > ceiling) next = ceiling;
+        immix_publish_limit_locked(heap, next);
+    }
+    spin_unlock(&heap->lock);
 }
 
 void immix_get_stats(const ImmixHeap *heap, ImmixStats *out_stats) {
@@ -1480,10 +1546,12 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
     /* Caller holds heap->lock (only the allocation slow path grows the heap). */
     if (heap->config.heap_limit != 0) {
         size_t allowed;
-        if (heap->managed_capacity_bytes >= (u64) heap->config.heap_limit) {
+        u64 budget = immix_budget_locked(heap);
+        if (budget > heap->config.heap_limit) budget = heap->config.heap_limit;
+        if (heap->managed_capacity_bytes >= budget) {
             return IMMIX_ERR_OUT_OF_MEMORY;
         }
-        allowed = (size_t) ((u64) heap->config.heap_limit -
+        allowed = (size_t) (budget -
                             heap->managed_capacity_bytes);
         allowed = allowed - (allowed % heap->config.block_size);
         if (allowed < heap->config.block_size) return IMMIX_ERR_OUT_OF_MEMORY;
@@ -1820,6 +1888,23 @@ static s32 immix_block_try_acquire(ImmixHeap *heap, ImmixMutator *mutator,
     return 1;
 }
 
+/* Caller holds heap->lock. Keep the GC's own emergency reserve intact. */
+static s32 immix_grow_soft_limit_locked(ImmixHeap *heap, size_t needed) {
+    u64 limit = heap->config.heap_limit;
+    u64 ceiling = immix_budget_locked(heap);
+    u64 required, next, increment;
+    if (!limit || limit >= ceiling) return 0;
+    if ((u64) needed > UINT64_MAX - heap->managed_capacity_bytes) return 0;
+    required = heap->managed_capacity_bytes + (u64) needed;
+    if (required <= limit || required > ceiling) return 0;
+    increment = heap->config.growth_chunk_size;
+    if (increment < heap->config.block_size) increment = heap->config.block_size;
+    next = increment > ceiling - limit ? ceiling : limit + increment;
+    if (next < required) next = required;
+    immix_publish_limit_locked(heap, next);
+    return 1;
+}
+
 static void *immix_block_allocate_large(ImmixMutator *mutator,
                                         size_t aligned_size,
                                         ImmixObjectKind kind) {
@@ -1828,6 +1913,7 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     void *address;
     uintptr_t aligned;
     size_t reserve_total;
+    s32 grew;
 
     if (aligned_size > SIZE_MAX - (heap->config.object_alignment - 1u)) {
         immix_stats_record_allocation_failure(heap);
@@ -1839,16 +1925,19 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     spin_lock(&heap->lock);
 
     immix_release_empty_chunks_for(heap, aligned_size);
-    if (heap->config.heap_limit != 0 &&
-        (heap->managed_capacity_bytes > (u64) heap->config.heap_limit ||
-         (u64) aligned_size > (u64) heap->config.heap_limit -
-                               heap->managed_capacity_bytes)) {
+    grew = immix_grow_soft_limit_locked(heap, aligned_size);
+    u64 budget = immix_budget_locked(heap);
+    if (budget > heap->config.heap_limit) budget = heap->config.heap_limit;
+    if (heap->config.heap_limit && (heap->managed_capacity_bytes > budget ||
+        aligned_size > budget - heap->managed_capacity_bytes)) {
         spin_unlock(&heap->lock);
+        if (grew) gc_request_explicit(heap->jvm);
         immix_stats_record_allocation_failure(heap);
         return NULL;
     }
     heap->managed_capacity_bytes += (u64) aligned_size;
     spin_unlock(&heap->lock);
+    if (grew) gc_request_explicit(heap->jvm);
 
     los = (ImmixLargeObject *) jvm_calloc((u32) sizeof(ImmixLargeObject));
     if (!los) {
@@ -1922,7 +2011,7 @@ static void *immix_block_bump(ImmixMutator *mutator, ImmixBlock *block,
     return cursor;
 }
 
-static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
+static ImmixResult immix_block_request_collection(ImmixMutator *mutator, ImmixAllocMode mode,
                                                   size_t requested_bytes) {
     ImmixHeap *heap = mutator->heap;
     ImmixCollectionReason reason;
@@ -1930,7 +2019,11 @@ static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
     u64 managed_capacity_bytes;
     u64 heap_limit;
 
-    if (!heap->vm_ops.request_collection) return IMMIX_ERR_OUT_OF_MEMORY;
+    /* A failing GC history/finalizer allocation must not schedule itself
+     * indefinitely when the emergency reserve is exhausted. */
+    if (!heap->vm_ops.request_collection ||
+        (mutator->thread_info && mutator->thread_info->type == THREAD_TYPE_GC))
+        return IMMIX_ERR_OUT_OF_MEMORY;
     spin_lock(&heap->lock);
     live_bytes = heap->stats.live_bytes;
     managed_capacity_bytes = heap->managed_capacity_bytes;
@@ -1945,14 +2038,14 @@ static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
         reason = IMMIX_GC_ALLOCATION_DEBT;
     }
     return heap->vm_ops.request_collection(heap->vm_ops.context,
-                                           mutator->thread_info, reason,
+                                           mode == IMMIX_SLOW_SAFEPOINT ? mutator->thread_info : NULL, reason,
                                            requested_bytes);
 }
 
 static void *immix_block_allocate(ImmixMutator *mutator,
                                   size_t size,
                                   ImmixObjectKind kind,
-                                  s32 slow_path) {
+                                  ImmixAllocMode mode) {
     ImmixHeap *heap = mutator->heap;
     size_t aligned_size;
     s32 gc_retried = 0;
@@ -1966,8 +2059,8 @@ static void *immix_block_allocate(ImmixMutator *mutator,
             mutator->thread_info->type == THREAD_TYPE_GC) ||
           aligned_size >= heap->config.block_size))) {
         void *large = immix_block_allocate_large(mutator, aligned_size, kind);
-        if (!large && slow_path &&
-            immix_block_request_collection(mutator, aligned_size) == IMMIX_OK) {
+        if (!large && mode != IMMIX_FAST &&
+            immix_block_request_collection(mutator, mode, aligned_size) == IMMIX_OK) {
             large = immix_block_allocate_large(mutator, aligned_size, kind);
         }
         return large;
@@ -1978,12 +2071,13 @@ static void *immix_block_allocate(ImmixMutator *mutator,
         mutator->cursor + aligned_size <= mutator->limit) {
         return immix_block_bump(mutator, mutator->block, aligned_size);
     }
-    if (!slow_path) return NULL;
+    if (mode == IMMIX_FAST) return NULL;
 
     immix_publish_mutator_stats(heap, mutator);
 
     for (;;) {
         u32 first_line = 0, last_line = 0;
+        s32 grew;
 
         spin_lock(&heap->lock);
 
@@ -2012,27 +2106,36 @@ static void *immix_block_allocate(ImmixMutator *mutator,
             return immix_block_bump(mutator, mutator->block, aligned_size);
         }
 
+        /* Raise the soft limit before creating a block, within the VM budget. */
+        grew = immix_grow_soft_limit_locked(heap, heap->config.block_size);
         /* Grow by one bounded chunk. */
         if (immix_chunk_create(heap, heap->config.growth_chunk_size, 0) == IMMIX_OK &&
             immix_block_try_acquire(heap, mutator, aligned_size)) {
             spin_unlock(&heap->lock);
+            if (grew) gc_request_explicit(heap->jvm);
             return immix_block_bump(mutator, mutator->block, aligned_size);
         }
 
         spin_unlock(&heap->lock);
+        if (grew) gc_request_explicit(heap->jvm);
 
         /* Ask the VM for a collection, then retry exactly once. */
         if (!gc_retried) {
-            gc_retried = 1;
-            if (immix_block_request_collection(mutator, aligned_size) == IMMIX_OK) {
+            size_t needed = heap->config.block_size;
+            if (immix_block_request_collection(mutator, mode, needed) == IMMIX_OK) {
+                gc_retried = 1;
                 continue;
             }
         }
-        jvm_printf("[IMMIX] alloc failed size=%llu live=%llu committed=%llu limit=%llu\n",
-                   (unsigned long long) aligned_size,
-                   (unsigned long long) heap->stats.live_bytes,
-                   (unsigned long long) heap->stats.committed_bytes,
-                   (unsigned long long) heap->config.heap_limit);
+        spin_lock(&heap->lock);
+        u64 live = heap->stats.live_bytes, committed = heap->stats.committed_bytes;
+        u64 capacity = heap->managed_capacity_bytes, limit = heap->config.heap_limit;
+        u64 budget = immix_budget_locked(heap);
+        spin_unlock(&heap->lock);
+        jvm_printf("[IMMIX] alloc failed size=%llu live=%llu committed=%llu limit=%llu capacity=%llu budget=%llu retried=%d\n",
+                   (unsigned long long) aligned_size, (unsigned long long) live,
+                   (unsigned long long) committed, (unsigned long long) limit,
+                   (unsigned long long) capacity, (unsigned long long) budget, gc_retried);
         immix_stats_record_allocation_failure(heap);
         return NULL;
     }

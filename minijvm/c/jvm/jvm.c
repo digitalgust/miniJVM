@@ -937,7 +937,11 @@ s32 jvm_init(MiniJVM *jvm, c8 *p_bootclasspath, c8 *p_classpath) {
 
     signal(SIGABRT, _on_jvm_sig);
     signal(SIGFPE, _on_jvm_sig);
+#if !(__JVM_OS_MAC__ && defined(DEBUG) && DEBUG)
+    /* In macOS Debug, let LLDB/CrashReporter retain the faulting PC and
+     * native stack instead of converting a segmentation fault to exit(11). */
     signal(SIGSEGV, _on_jvm_sig);
+#endif
     signal(SIGTERM, _on_jvm_sig);
 #ifdef SIGPIPE
     signal(SIGPIPE, _on_jvm_sig_print); //not exit when network sigpipe

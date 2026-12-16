@@ -3144,17 +3144,14 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     s32 kind = dispatch_kind_load(r->cmr);
                                     if (kind == DISP_UNRESOLVED) {
                                         /* first execution: resolve (may load) */
-                                        spin_lock(&r->jvm->lock_cloader);
                                         {
                                             s32 derr = resolve_dispatch_plan(r, r->cmr, op_invokevirtual);
                                             if (derr) {
-                                                spin_unlock(&r->jvm->lock_cloader);
                                                 stack->sp = sp;
                                                 push_ref(stack, exception_create_dispatch(derr, r));
                                                 goto label_exception_handle;
                                             }
                                         }
-                                        spin_unlock(&r->jvm->lock_cloader);
                                         kind = dispatch_kind_load(r->cmr);
                                     }
                                     if (kind == DISP_VTABLE) {
@@ -3317,7 +3314,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     ret = class_clinit(r->other, r);
                                     if (ret) goto label_exception_handle;
                                 }
-                                r->ins = instance_create(r, r->other);
+                                r->ins = instance_create_at_safepoint(r, r->other);
                             }
                             sp = stack->sp;
 
@@ -3354,7 +3351,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             }
 
                             stack->sp = sp;
-                            r->ins = jarray_create_by_type_index(r, r->count, r->idx);
+                            r->ins = jarray_create_by_type_index_at_safepoint(r, r->count, r->idx);
                             sp = stack->sp;
                             if (!r->ins) {
                                 goto label_outofmemory_throw;
@@ -3388,7 +3385,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 }
                                 spin_unlock(&r->jvm->lock_cloader);
                             }
-                            r->ins = jarray_create_by_class(r, r->count, r->other);
+                            r->ins = jarray_create_by_class_at_safepoint(r, r->count, r->other);
                             sp = stack->sp;
 
                             if (!r->ins) {

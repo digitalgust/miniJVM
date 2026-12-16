@@ -5,6 +5,8 @@
 #include "jdwp.h"
 #include "heapdump_hprof.h"
 
+#define GC_PAUSE_CANCELLED_BEFORE_STOP (-2)
+
 #if __JVM_PRI_ALLOC__
 
 
@@ -58,13 +60,8 @@ static void _gc_request_collection_async(MiniJVM *jvm,
                                          ImmixCollectionReason reason,
                                          size_t requested_bytes);
 
-static void _gc_immix_adjust_soft_limit(GcCollector *collector,
-                                        const ImmixStats *stats,
-                                        ImmixCollectionReason reason,
-                                        size_t requested_bytes);
-
 #if __JVM_PRI_ALLOC__
-static void _gc_malloc_adjust_soft_limit(GcCollector *collector);
+static void _gc_malloc_adjust_soft_limit(GcCollector *collector, ImmixCollectionReason reason, u64 requested);
 #endif
 
 static struct ImmixMutator *_gc_immix_mutator_get(Runtime *runtime);
@@ -255,6 +252,7 @@ s32 gc_create(MiniJVM *jvm) {
     collector->gc_request_reason = IMMIX_GC_EXPLICIT;
     collector->gc_requested_bytes = 0;
     collector->gc_gen = 0;
+    collector->gc_draining = 0;
 
     /*
      * Java object storage backend. Default is the non-moving Immix block
@@ -400,7 +398,8 @@ static struct ImmixMutator *_gc_immix_mutator_get(Runtime *runtime) {
     return (struct ImmixMutator *) ti->immix_mutator;
 }
 
-void *gc_obj_alloc(Runtime *runtime, s32 insSize, ImmixObjectKind kind) {
+static inline void *gc_allocate(Runtime *runtime, s32 insSize, ImmixObjectKind kind,
+                                JClass *safepoint_class) {
     GcCollector *collector = runtime->jvm->collector;
 
     if (insSize <= 0) return NULL;
@@ -416,7 +415,11 @@ void *gc_obj_alloc(Runtime *runtime, s32 insSize, ImmixObjectKind kind) {
         if (!mutator) return NULL;
         mem = immix_alloc((ImmixMutator *) mutator, (size_t) insSize,
                           kind);
-        if (!mem) {
+        if (!mem && safepoint_class) {
+            instance_hold_to_thread((Instance *) safepoint_class, runtime);
+            mem = immix_alloc_at_safepoint(mutator, (size_t) insSize, kind);
+            instance_release_from_thread((Instance *) safepoint_class, runtime);
+        } else if (!mem) {
             mem = immix_alloc_slow((ImmixMutator *) mutator, (size_t) insSize,
                                    kind);
         }
@@ -457,6 +460,18 @@ void gc_notify_memory_pressure(MiniJVM *jvm, s32 pressure_level) {
     }
 }
 
+void *gc_obj_alloc(Runtime *runtime, s32 size, ImmixObjectKind kind) {
+    return gc_allocate(runtime, size, kind, NULL);
+}
+
+void *gc_alloc_instance_at_safepoint(Runtime *runtime, s32 size, JClass *clazz) {
+    return gc_allocate(runtime, size, IMMIX_OBJECT_INSTANCE, clazz);
+}
+
+void *gc_alloc_array_at_safepoint(Runtime *runtime, s32 size, JClass *clazz) {
+    return gc_allocate(runtime, size, IMMIX_OBJECT_ARRAY, clazz);
+}
+
 static s32 _gc_immix_is_live(void *context, MemoryBlock *object) {
     GcCollector *collector = (GcCollector *) context;
     return object->garbage_mark == collector->mark_cnt && object->clazz != NULL;
@@ -468,22 +483,13 @@ static void _gc_immix_before_reclaim(void *context, MemoryBlock *object) {
     object->thread_lock = NULL;
 }
 
-/*
- * Unified allocator slow path: ask the GC thread for a collection and block
- * (as a "blocking" thread) until a cycle completed.
- */
-/* Arms the GC thread without waiting. Cheap enough for the allocation
- * soft-trigger path (flags only, one short lock). */
-static void _gc_request_collection_async(MiniJVM *jvm,
-                                         ImmixCollectionReason reason,
-                                         size_t requested_bytes) {
-    GcCollector *collector = jvm ? jvm->collector : NULL;
-    if (!collector) return;
+/* Merge even when a wakeup is already pending. Return the generation
+ * that will consume this request, not an older cycle finishing its drain. */
+static s64 _gc_queue_request(GcCollector *collector, ImmixCollectionReason reason,
+                             size_t requested_bytes) {
     spin_lock(&collector->lock);
-    if (collector->gc_request) {
-        spin_unlock(&collector->lock);
-        return;
-    }
+    s32 wake = !collector->gc_request;
+    s64 target = collector->gc_gen + 1 + collector->gc_draining;
     collector->gc_request = 1;
     if (reason == IMMIX_GC_HEAP_LIMIT ||
         collector->gc_request_reason != IMMIX_GC_HEAP_LIMIT) {
@@ -495,7 +501,14 @@ static void _gc_request_collection_async(MiniJVM *jvm,
     spin_unlock(&collector->lock);
     //Retain the wakeup even if the GC has not entered its idle wait yet.
     //The collector lock is released before taking the independent wake lock.
-    gc_wakeup_notify(&collector->wakeup);
+    if (wake) gc_wakeup_notify(&collector->wakeup);
+    return target;
+}
+
+static void _gc_request_collection_async(MiniJVM *jvm,
+                                         ImmixCollectionReason reason,
+                                         size_t requested_bytes) {
+    if (jvm && jvm->collector) _gc_queue_request(jvm->collector, reason, requested_bytes);
 }
 
 /* Both collectors consume gc_request and signal a completed cycle. Keep
@@ -512,41 +525,56 @@ static ImmixResult _gc_request_collection(void *context,
                                           size_t requested_bytes) {
     MiniJVM *jvm = (MiniJVM *) context;
     GcCollector *collector = jvm->collector;
-    s64 gen_before;
-    s64 deadline;
-
     if (!collector) return IMMIX_ERR_INVALID_STATE;
-
-    spin_lock(&collector->lock);
-    gen_before = collector->gc_gen;
-    spin_unlock(&collector->lock);
-    _gc_request_collection_async(jvm, reason, requested_bytes);
-
-    if (!requesting_thread || requesting_thread->type == THREAD_TYPE_GC) {
-        // The GC thread itself must not wait for its own cycle.
-        return IMMIX_OK;
+    s64 target = _gc_queue_request(collector, reason, requested_bytes);
+    JavaThreadInfo *ti = requesting_thread;
+    /* NULL denotes a native allocation with unpublished C temporaries. */
+    if (!ti || ti->type != THREAD_TYPE_NORMAL || ti->no_pause || ti->is_blocking ||
+        ti->is_stop || ti->thread_status != THREAD_STATUS_RUNNING ||
+        collector->_garbage_thread_status != GARBAGE_THREAD_NORMAL) {
+        return IMMIX_ERR_OUT_OF_MEMORY;
     }
 
-    deadline = currentTimeMillis() + 5000;
-    requesting_thread->is_blocking = 1; // counted as paused by STW
-    while (currentTimeMillis() < deadline) {
-        s32 completed;
+    vm_share_lock(jvm);
+    /* Never release an outer VM transaction to wait for memory. */
+    if (jvm->vm_share_depth != 1) {
+        vm_share_unlock(jvm);
+        return IMMIX_ERR_OUT_OF_MEMORY;
+    }
+    s64 deadline = nanoTime() + 5000000000LL;
+    ImmixResult result = IMMIX_ERR_OUT_OF_MEMORY;
+    ti->is_blocking = 1;
+    vm_share_notifyall(jvm);
+    for (;;) {
         spin_lock(&collector->lock);
-        completed = collector->gc_gen != gen_before;
+        s32 completed = collector->gc_gen >= target;
         spin_unlock(&collector->lock);
         if (completed) {
-            requesting_thread->is_blocking = 0;
-            return IMMIX_OK;
+            result = IMMIX_OK;
+            break;
         }
-        if (collector->_garbage_thread_status != GARBAGE_THREAD_NORMAL) {
-            // shutting down: do not stall the mutator forever
-            requesting_thread->is_blocking = 0;
-            return IMMIX_ERR_OUT_OF_MEMORY;
-        }
-        threadSleep(2);
+        if (collector->exit_flag || ti->is_stop || nanoTime() >= deadline ||
+            collector->_garbage_thread_status != GARBAGE_THREAD_NORMAL) break;
+        vm_share_timedwait(jvm, 20);
     }
-    requesting_thread->is_blocking = 0;
-    return IMMIX_ERR_OUT_OF_MEMORY;
+    /* Reacquiring vm_share excludes the STW snapshot even on timeout. */
+    ti->is_blocking = 0;
+    vm_share_unlock(jvm);
+    return result;
+}
+
+/* While stopped, transfer pending requests to this cycle. Once Java
+ * resumes, any new request must survive completion of the current drain. */
+static void _gc_consume_request(GcCollector *collector, ImmixCollectionReason *reason,
+                                size_t *requested) {
+    spin_lock(&collector->lock);
+    if (collector->gc_request) *reason = collector->gc_request_reason;
+    *requested = collector->gc_requested_bytes;
+    collector->gc_request = 0;
+    collector->gc_request_reason = IMMIX_GC_EXPLICIT;
+    collector->gc_requested_bytes = 0;
+    collector->gc_draining = 1;
+    spin_unlock(&collector->lock);
 }
 
 static void _gc_signal_completed_cycle(GcCollector *collector) {
@@ -555,89 +583,13 @@ static void _gc_signal_completed_cycle(GcCollector *collector) {
 #endif
     spin_lock(&collector->lock);
     collector->gc_gen++;
-    collector->gc_request = 0;
-    collector->gc_request_reason = IMMIX_GC_EXPLICIT;
-    collector->gc_requested_bytes = 0;
+    collector->gc_draining = 0;
     spin_unlock(&collector->lock);
-}
-
-static void _gc_immix_adjust_soft_limit(GcCollector *collector,
-                                        const ImmixStats *stats,
-                                        ImmixCollectionReason reason,
-                                        size_t requested_bytes) {
-    const u64 round_unit = 1024ULL * 1024ULL;
-    MiniJVM *jvm = collector->jvm;
-    ImmixHeap *heap = (ImmixHeap *) collector->immix_heap;
-    const ImmixConfig *config = immix_heap_config(heap);
-    u64 limit = config ? (u64) config->heap_limit : 0;
-    u64 ceiling = jvm->max_vm_memory > 0 ? (u64) jvm->max_vm_memory : limit;
-    u64 used;
-    u64 native_bytes = 0;
-    u64 requested = (u64) requested_bytes;
-    u64 capacity_needed;
-    u64 reserve_threshold;
-    u64 grow_20_percent;
-    u64 fit_at_80_percent;
-    u64 next;
-
-#if __JVM_PRI_ALLOC__
-    used = pri_alloc_get_live_bytes();
-    if (used > stats->live_bytes) native_bytes = used - stats->live_bytes;
-#else
-    used = stats->live_bytes;
-#endif
-
-    if (limit == 0 || limit >= ceiling) return;
-    if (requested > UINT64_MAX - used) requested = UINT64_MAX - used;
-
-    /* Match malloc mode's adaptive Xmx behavior. Normal collections grow only
-     * for a dense live heap; a failed limit allocation also includes the
-     * request that must fit when the waiting mutator retries. */
-    if (reason == IMMIX_GC_HEAP_LIMIT) {
-        used += requested;
-        capacity_needed = stats->managed_capacity_bytes;
-        if (native_bytes > UINT64_MAX - capacity_needed) {
-            capacity_needed = UINT64_MAX;
-        } else {
-            capacity_needed += native_bytes;
-        }
-        if (requested > UINT64_MAX - capacity_needed) {
-            capacity_needed = UINT64_MAX;
-        } else {
-            capacity_needed += requested;
-        }
-        if (capacity_needed > used) used = capacity_needed;
-    }
-    reserve_threshold = limit - limit / 20;
-    if (used < reserve_threshold) return;
-
-    grow_20_percent = limit + (limit + 4) / 5;
-    fit_at_80_percent = used + (used + 3) / 4;
-    next = grow_20_percent > fit_at_80_percent
-               ? grow_20_percent
-               : fit_at_80_percent;
-    if (next < ceiling && next <= UINT64_MAX - (round_unit - 1)) {
-        next = (next + round_unit - 1) / round_unit * round_unit;
-    }
-    if (next > ceiling) next = ceiling;
-    if (next > limit && immix_set_heap_limit(heap, (size_t) next) == IMMIX_OK) {
-#if __JVM_PRI_ALLOC__
-        pri_alloc_set_max_size((size_t) next);
-#endif
-        jvm->max_heap_size = (s64) next;
-        jvm_printf("[INFO] immix memory soft limit: %llu -> %llu bytes, "
-                   "post_gc_live=%llu, requested=%llu, capacity=%llu, max=%llu\n",
-                   (unsigned long long) limit,
-                   (unsigned long long) next,
-                   (unsigned long long) stats->live_bytes,
-                   (unsigned long long) requested,
-                   (unsigned long long) stats->managed_capacity_bytes,
-                   (unsigned long long) ceiling);
-    }
+    vm_share_notifyall(collector->jvm);
 }
 
 #if __JVM_PRI_ALLOC__
-static void _gc_malloc_adjust_soft_limit(GcCollector *collector) {
+static void _gc_malloc_adjust_soft_limit(GcCollector *collector, ImmixCollectionReason reason, u64 requested) {
     const u64 round_unit = 1024ULL * 1024ULL;
     MiniJVM *jvm = collector->jvm;
     u64 used = pri_alloc_get_live_bytes();
@@ -645,8 +597,6 @@ static void _gc_malloc_adjust_soft_limit(GcCollector *collector) {
     u64 ceiling = pri_alloc_get_max_ceiling();
     u64 reserve_threshold;
     u64 grow_20_percent;
-    u64 requested;
-    ImmixCollectionReason reason;
     u64 fit_at_80_percent;
     u64 next;
 
@@ -656,10 +606,6 @@ static void _gc_malloc_adjust_soft_limit(GcCollector *collector) {
     }
     if (ceiling == 0 || ceiling < limit) ceiling = limit;
 
-    spin_lock(&collector->lock);
-    reason = collector->gc_request_reason;
-    requested = (u64) collector->gc_requested_bytes;
-    spin_unlock(&collector->lock);
     if (reason == IMMIX_GC_HEAP_LIMIT) {
         used = requested > UINT64_MAX - used ? UINT64_MAX : used + requested;
     }
@@ -1069,6 +1015,18 @@ s32 _gc_thread_run(void *para) {
 
 //===============================   immix collect  ==================================
 
+/* Decide before re-marking finalizable objects. Clear dead targets even
+ * when the reference itself could later be revived by a finalizer. Only a
+ * reachable Reference may be enqueued: otherwise a live ReferenceQueue
+ * resurrects detached WeakHashMap entries and their strong values. */
+static s32 _gc_clear_weak_target(GcCollector *collector, MemoryBlock *mb) {
+    c8 *slot = getInstanceFieldPtr((Instance *) mb, collector->jvm->shortcut.reference_target);
+    Instance *target = getFieldRefer(slot);
+    if (!target || target->mb.garbage_mark == collector->mark_cnt) return 0;
+    setFieldRefer(slot, NULL);
+    return mb->garbage_mark == collector->mark_cnt;
+}
+
 typedef struct _ImmixPendingData {
     GcCollector *collector;
     s32 finalized;
@@ -1187,6 +1145,7 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
     ImmixPendingData pending;
     ImmixResult immix_rc;
     s64 del = 0;
+    s32 pause_result;
     s64 class_total = 0, class_free = 0, class_count = 0, class_del = 0;
 #if _JVM_DEBUG_LOG_LEVEL > 1
     s64 t_pause_ns = 0, t_begin_ns = 0, t_mark_ns = 0, t_threaddump_ns = 0;
@@ -1209,8 +1168,11 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
     vm_share_lock(jvm);
     {
         *stw_start_ns = nanoTime();
-        if (_gc_pause_the_world(jvm) != 0) {
-            _gc_resume_the_world(jvm);
+        pause_result = _gc_pause_the_world(jvm);
+        if (pause_result != 0) {
+            if (pause_result != GC_PAUSE_CANCELLED_BEFORE_STOP) {
+                _gc_resume_the_world(jvm);
+            }
             vm_share_unlock(jvm);
             jvm_printf("[WARN] GC canceled - failed to pause the world\n");
             return -1;
@@ -1314,28 +1276,17 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
             len = collector->side_weakrefs->length;
             for (i = 0; i < len; i++) {
                 MemoryBlock *mb = arraylist_get_value(collector->side_weakrefs, i);
-                Instance *target = getFieldRefer(getInstanceFieldPtr(
-                    (Instance *) mb, collector->jvm->shortcut.reference_target));
-                if (target) {
-                }
-                if (target && target->mb.garbage_mark != collector->mark_cnt) {
+                if (_gc_clear_weak_target(collector, mb)) {
                     if (!arraylist_push_back_unsafe(collector->immix_pending_enqueue, mb)) {
                         jvm_fatal_oom("gc-pending-weak", 0);
                     }
-                    setFieldRefer(getInstanceFieldPtr(
-                                      (Instance *) mb, collector->jvm->shortcut.reference_target), NULL);
                     pending.enqueued++;
                 }
             }
-            //re-mark pending so they survive this sweep
+            // Pending weak references are already marked. Keep finalizers alive.
             len = collector->immix_pending_finalize->length;
             for (i = 0; i < len; i++) {
                 _gc_mark_object(collector, arraylist_get_value(collector->immix_pending_finalize, i),
-                                collector->mark_cnt);
-            }
-            len = collector->immix_pending_enqueue->length;
-            for (i = 0; i < len; i++) {
-                _gc_mark_object(collector, arraylist_get_value(collector->immix_pending_enqueue, i),
                                 collector->mark_cnt);
             }
         }
@@ -1465,17 +1416,7 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
             }
         }
 
-        /* Snapshot the request parameters while still under STW:
-         * _gc_signal_completed_cycle resets them, and the soft-limit/Xmx
-         * extension decision must see what actually triggered this cycle
-         * (including requests that arrived during the mark/sweep window). */
-        spin_lock(&collector->lock);
-        report_reason = collector->gc_request
-                            ? collector->gc_request_reason
-                            : reason;
-        report_requested_bytes = collector->gc_requested_bytes;
-        spin_unlock(&collector->lock);
-
+        _gc_consume_request(collector, &report_reason, &report_requested_bytes);
         collector->isworldstoped = 0;
 #if _JVM_DEBUG_LOG_LEVEL > 1
         t_resume_ns = nanoTime();
@@ -1506,8 +1447,7 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
      * here turns those estimates into exact counts at zero extra cost. */
     immix_get_stats(heap, &stats_after);
 
-    _gc_immix_adjust_soft_limit(collector, &stats_after, report_reason,
-                                report_requested_bytes);
+    immix_adjust_after_gc(heap, &stats_after, report_reason, report_requested_bytes);
 
     /* Return fully-free blocks to the OS when committed runs far past the
      * live set: trigger at 2x live, trim toward 1.5x live, at most once per
@@ -1600,22 +1540,6 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
     collector->obj_heap_size = (s64) stats_after.live_bytes + class_total;
     spin_unlock(&collector->lock);
 
-#if __JVM_PRI_ALLOC__
-    /* Reconcile the java-heap share of the tracked total once per cycle
-     * (allocation accounting was removed from the fast path).  live_bytes
-     * covers blocks and LOS; classes stay accounted by jvm_calloc. */
-    {
-        s64 java_now = (s64) stats_after.live_bytes;
-        s64 java_prev = collector->immix_java_tracked;
-        if (java_now > java_prev) {
-            pri_alloc_account_allocation((size_t) (java_now - java_prev));
-        } else if (java_now < java_prev) {
-            pri_alloc_account_free((size_t) (java_prev - java_now));
-        }
-        collector->immix_java_tracked = java_now;
-    }
-#endif
-
 #if _JVM_DEBUG_LOG_LEVEL > 1
     jvm_printf("[INFO]immix gc: reason=%d del=%lld live=%llu objs=%llu committed=%llu blocks(f=%u,r=%u,full=%u) chunks=%u stw=%lldms drain+fin=%.0fms pending(f=%d,w=%d)\n",
                report_reason, del,
@@ -1658,12 +1582,15 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
  */
 
 s64 _garbage_collect(GcCollector *collector) {
+    ImmixCollectionReason classic_reason = IMMIX_GC_EXPLICIT;
+    size_t classic_requested = 0;
     collector->isgc = 1;
     s64 mem_total = 0, mem_free = 0;
     s64 del = 0;
     s64 time, start;
     s64 stw_start_ns = 0;
     s64 immix_stw_ms = 0;
+    s32 pause_result;
     Utf8String *threads_dump = NULL;
     MiniJVM *jvm = collector->jvm;
 
@@ -1681,8 +1608,11 @@ s64 _garbage_collect(GcCollector *collector) {
         vm_share_lock(jvm);
         {
             stw_start_ns = nanoTime();
-            if (_gc_pause_the_world(jvm) != 0) {
-                _gc_resume_the_world(jvm);
+            pause_result = _gc_pause_the_world(jvm);
+            if (pause_result != 0) {
+                if (pause_result != GC_PAUSE_CANCELLED_BEFORE_STOP) {
+                    _gc_resume_the_world(jvm);
+                }
                 vm_share_unlock(jvm);
                 jvm_printf("[WARN] GC canceled - failed to pause the world\n");
                 collector->isgc = 0;
@@ -1733,6 +1663,7 @@ s64 _garbage_collect(GcCollector *collector) {
             _gc_print_obj_list(collector);
 #endif
 
+            _gc_consume_request(collector, &classic_reason, &classic_requested);
             collector->isworldstoped = 0;
             _gc_resume_the_world(jvm);
             if (stw_start_ns > 0) {
@@ -1750,8 +1681,7 @@ s64 _garbage_collect(GcCollector *collector) {
 #endif
 
         //finalize
-        //pending re-mark queue: finalizable objects and weak references that
-        //were processed this cycle must survive the sweep below
+        // Finalizable objects must survive the sweep below.
         arraylist_clear(collector->classic_pending);
 
         ArrayList *objs = collector->objs_array;
@@ -1771,15 +1701,9 @@ s64 _garbage_collect(GcCollector *collector) {
                             keep_alive = 1;
                         }
                     }
-                    //process weakreference
-                    if (GCFLAG_WEAKREFERENCE_GET(curmb->gcflag)) {
-                        //is weakreference
-                        Instance *target = getFieldRefer(getInstanceFieldPtr((Instance *) curmb, jvm->shortcut.reference_target));
-                        //jvm_printf("weak reference : %llx %s, %d\n", (s64) (intptr_t) curmb, utf8_cstr(target->mb.clazz->name), curmb->garbage_mark);
-                        if (target && target->mb.garbage_mark != collector->mark_cnt) {
-                            instance_of_reference_enqueue((Instance *) curmb, collector->runtime);
-                            keep_alive = 1;
-                        }
+                    if (GCFLAG_WEAKREFERENCE_GET(curmb->gcflag) &&
+                        _gc_clear_weak_target(collector, curmb)) {
+                        instance_of_reference_enqueue((Instance *) curmb, collector->runtime);
                     }
                     if (keep_alive &&
                         !arraylist_push_back_unsafe(collector->classic_pending, curmb)) {
@@ -1867,7 +1791,7 @@ s64 _garbage_collect(GcCollector *collector) {
 #if __JVM_PRI_ALLOC__
     mi_collect(true);
     if (!collector->immix_heap) {
-        _gc_malloc_adjust_soft_limit(collector);
+        _gc_malloc_adjust_soft_limit(collector, classic_reason, classic_requested);
     }
 #endif
     if (!collector->immix_heap) {
@@ -1941,6 +1865,10 @@ s32 _gc_pause_the_world(MiniJVM *jvm) {
     ArrayList *thread_list = jvm->thread_list;
     s32 i;
     //jvm_printf("thread size:%d\n", thread_list->length);
+    /* Java loader callbacks are ordinary mutators. Their classes and
+     * loaders are rooted, so overlapping callbacks need not drain first. */
+    if (collector->exit_flag) return GC_PAUSE_CANCELLED_BEFORE_STOP;
+    jvm->gc_class_gate = 1;
     arraylist_iter_safe(thread_list, _list_iter_thread_pause, NULL);
 
     s32 all_thread_paused = 1;
@@ -1958,7 +1886,6 @@ s32 _gc_pause_the_world(MiniJVM *jvm) {
          * would hang the whole process. Abandon the cycle instead: the
          * caller unwinds and re-arms. */
         if (collector->exit_flag) {
-            _gc_resume_the_world(jvm); //undo the suspend requests we armed
             return -1;
         }
     }
@@ -1992,6 +1919,11 @@ s32 _gc_resume_the_world(MiniJVM *jvm) {
     GcCollector *collector = jvm->collector;
     ArrayList *thread_list = jvm->thread_list;
     s32 i;
+    /* Every caller resumes while holding vm_share_lock(). Clear the class
+     * gate before broadcasting so parked class operations can continue after
+     * the world has resumed. */
+    jvm->gc_class_gate = 0;
+    vm_share_notifyall(jvm);
     for (i = 0; i < thread_list->length; i++) {
         Runtime *runtime = arraylist_get_value(thread_list, i);
         if (runtime) {
@@ -2060,6 +1992,25 @@ s32 _gc_big_search(GcCollector *collector) {
     return 0;
 }
 
+/* Count and copy the same monitor roots once per thread, even when
+ * there are no JNI temporary roots. The world is stopped for both passes. */
+static size_t _gc_monitor_roots(JavaThreadInfo *thread, ArrayList *roots) {
+    size_t count = 0;
+    for (ThreadLock *lock = thread->owned_lock_head; lock; lock = lock->owner_next) {
+        if (roots) arraylist_push_back_unsafe(roots, lock->object);
+        count++;
+    }
+    if (thread->waiting_lock) {
+        if (roots) arraylist_push_back_unsafe(roots, thread->waiting_lock->object);
+        count++;
+    }
+    if (thread->entering_lock) {
+        if (roots) arraylist_push_back_unsafe(roots, thread->entering_lock->object);
+        count++;
+    }
+    return count;
+}
+
 static s32 _gc_count_thread_roots(Runtime *runtime, size_t *count) {
     s32 i, imax;
     RuntimeStack *stack;
@@ -2079,6 +2030,9 @@ static s32 _gc_count_thread_roots(Runtime *runtime, size_t *count) {
     temp_roots = &runtime->thrd_info->temp_roots;
     if (temp_roots->count < 0 || (size_t) temp_roots->count > SIZE_MAX - *count) return -1;
     *count += (size_t) temp_roots->count;
+    size_t monitors = _gc_monitor_roots(runtime->thrd_info, NULL);
+    if (monitors > SIZE_MAX - *count) return -1;
+    *count += monitors;
     return 0;
 }
 
@@ -2191,25 +2145,8 @@ s32 _gc_copy_objs_from_thread(Runtime *pruntime) {
     GcTempRootTable *temp_roots = &runtime->thrd_info->temp_roots;
     for (i = 0; i < temp_roots->count; i++) {
         arraylist_push_back_unsafe(collector->runtime_refer_copy, temp_roots->entries[i].object);
-        /* monitor roots: objects held (owned chain), waited on, or
-         * being contended (entering) must survive without a
-         * Java-stack reference */
-        {
-            ThreadLock *tl = runtime->thrd_info->owned_lock_head;
-            while (tl) {
-                arraylist_push_back_unsafe(collector->runtime_refer_copy, tl->object);
-                tl = tl->owner_next;
-            }
-            if (runtime->thrd_info->waiting_lock) {
-                arraylist_push_back_unsafe(collector->runtime_refer_copy,
-                                           runtime->thrd_info->waiting_lock->object);
-            }
-            if (runtime->thrd_info->entering_lock) {
-                arraylist_push_back_unsafe(collector->runtime_refer_copy,
-                                           runtime->thrd_info->entering_lock->object);
-            }
-        }
     }
+    _gc_monitor_roots(runtime->thrd_info, collector->runtime_refer_copy);
 
     //jvm_printf("[%llx] notified\n", (s64) (intptr_t) pruntime->threadInfo->jthread);
     return 0;

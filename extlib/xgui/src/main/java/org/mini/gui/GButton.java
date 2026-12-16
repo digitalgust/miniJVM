@@ -27,7 +27,13 @@ public class GButton extends GObject {
     protected boolean touched = false;
     private int badgeCount;
 
-    public void setBadgeCount(int count) { badgeCount = Math.max(0, count); }
+    public void setBadgeCount(int count) {
+        count = Math.max(0, count);
+        if (badgeCount != count) {
+            badgeCount = count;
+            GForm.flush();
+        }
+    }
     float oldX, oldY;
     float lineh;
     float iconWidth, textWidth;

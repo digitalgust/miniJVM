@@ -402,24 +402,6 @@ static int hprof_flush_segment(FILE *fp, ByteBuf *seg) {
     return rc;
 }
 
-typedef struct _HprofThreadScan {
-    ByteBuf *seg;
-    u32 id_size;
-    u32 thread_serial;
-    u8 mark_cnt;
-} HprofThreadScan;
-
-static s32 hprof_thread_root_iter(MemoryBlock *mb, void *data) {
-    HprofThreadScan *scan = (HprofThreadScan *) data;
-    if (mb->garbage_mark == scan->mark_cnt &&
-        mb->type == MEM_TYPE_INS &&
-        GCFLAG_JTHREAD_GET(mb->gcflag)) {
-        hprof_heap_bb_write_root_thread_obj(scan->seg, scan->id_size,
-                                            (u64) (uintptr_t) mb, scan->thread_serial++);
-    }
-    return 0;
-}
-
 typedef struct _HprofDumpScan {
     FILE *file;
     ByteBuf *seg;
@@ -525,14 +507,16 @@ int hprof_write_heap(GcCollector *collector, const char *path) {
      * preventing a loader from unloading.  Their CLASS_DUMP records are still
      * emitted below. */
     
-    // Thread objects as ROOT_THREAD_OBJ
-    {
-        HprofThreadScan thread_scan;
-        thread_scan.seg = seg;
-        thread_scan.id_size = id_size;
-        thread_scan.thread_serial = 1;
-        thread_scan.mark_cnt = collector->mark_cnt;
-        gc_iterate_heap_objects(collector, hprof_thread_root_iter, &thread_scan);
+    // Match _gc_copy_objs. A reachable terminated Thread is an ordinary
+    // object, not a root that can independently retain an application.
+    u32 thread_serial = 1;
+    for (s32 i = 0; i < collector->jvm->thread_list->length; i++) {
+        Runtime *rt = threadlist_get(collector->jvm, i);
+        if (!rt || !rt->thrd_info || rt->thrd_info->thread_status == THREAD_STATUS_ZOMBIE) continue;
+        Instance *thread = rt->thrd_info->jthread;
+        if (thread && thread->mb.garbage_mark == collector->mark_cnt) {
+            hprof_heap_bb_write_root_thread_obj(seg, id_size, (u64) (uintptr_t) thread, thread_serial++);
+        }
     }
 
     hashset_iterate(classes, &ci);

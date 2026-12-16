@@ -38,6 +38,9 @@
 		4581C6FE226DBEE100E88538 /* libex in CopyFiles */ = {isa = PBXBuildFile; fileRef = 4581C6FD226DBE5E00E88538 /* libex */; };
 		459A79C323A32B19007C85C6 /* jit.c in Sources */ = {isa = PBXBuildFile; fileRef = 459A79C123A32B18007C85C6 /* jit.c */; };
 		459A79EA23A32B29007C85C6 /* sljitLir.c in Sources */ = {isa = PBXBuildFile; fileRef = 459A79D523A32B29007C85C6 /* sljitLir.c */; };
+		45CE247530D1921B00A45C56 /* immix.c in Sources */ = {isa = PBXBuildFile; fileRef = 45CE247430D1921B00A45C56 /* immix.c */; };
+		45CE247630D1921B00A45C56 /* heapdump_hprof.c in Sources */ = {isa = PBXBuildFile; fileRef = 45CE247230D1921B00A45C56 /* heapdump_hprof.c */; };
+		45CE24CE30D1933000A45C56 /* static.c in Sources */ = {isa = PBXBuildFile; fileRef = 45CE24CD30D1933000A45C56 /* static.c */; };
 		45EAB02820DCDC2300896201 /* pcallstack.m in Sources */ = {isa = PBXBuildFile; fileRef = 45EAB02720DCDC2300896201 /* pcallstack.m */; };
 		45F99794253B6AAE0053E7A0 /* version_features.c in Sources */ = {isa = PBXBuildFile; fileRef = 45F9974D253B6AAB0053E7A0 /* version_features.c */; };
 		45F99795253B6AAE0053E7A0 /* x509write_csr.c in Sources */ = {isa = PBXBuildFile; fileRef = 45F9974E253B6AAB0053E7A0 /* x509write_csr.c */; };
@@ -111,18 +114,16 @@
 		45F997D9253B6AAE0053E7A0 /* md2.c in Sources */ = {isa = PBXBuildFile; fileRef = 45F99792253B6AAE0053E7A0 /* md2.c */; };
 		45F997DA253B6AAE0053E7A0 /* ssl_cache.c in Sources */ = {isa = PBXBuildFile; fileRef = 45F99793253B6AAE0053E7A0 /* ssl_cache.c */; };
 		45F9982A253D2B360053E7A0 /* ssl_client.c in Sources */ = {isa = PBXBuildFile; fileRef = 45F99829253D2B360053E7A0 /* ssl_client.c */; };
-		5907F3732B17B0D5007C7B0D /* libgui.dylib in CopyFiles */ = {isa = PBXBuildFile; fileRef = 5907F3712B17AFC4007C7B0D /* libgui.dylib */; };
 		84D87F4A2C83F1E30041F404 /* os_posix.c in Sources */ = {isa = PBXBuildFile; fileRef = 84D87F492C83F1E30041F404 /* os_posix.c */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
 		457248DC2020AAC600349683 /* CopyFiles */ = {
 			isa = PBXCopyFilesBuildPhase;
-			buildActionMask = 12;
+			buildActionMask = 2147483647;
 			dstPath = "";
 			dstSubfolderSpec = 16;
 			files = (
-				5907F3732B17B0D5007C7B0D /* libgui.dylib in CopyFiles */,
 				4581C6FE226DBEE100E88538 /* libex in CopyFiles */,
 				4523723C20C94B9300156C58 /* lib in CopyFiles */,
 				4523723B20C94B8B00156C58 /* res in CopyFiles */,
@@ -139,6 +140,7 @@
 		4523723A20C8ECA500156C58 /* res */ = {isa = PBXFileReference; lastKnownFileType = folder; name = res; path = ../../binary/res; sourceTree = "<group>"; };
 		457248DE2020AAC600349683 /* jvm_macos */ = {isa = PBXFileReference; explicitFileType = "compiled.mach-o.executable"; includeInIndex = 0; path = jvm_macos; sourceTree = BUILT_PRODUCTS_DIR; };
 		457248E12020AAC600349683 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		A10000000000000100000001 /* build_glfw_gui.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = build_glfw_gui.sh; sourceTree = "<group>"; };
 		457248E82020ABE100349683 /* jvm_macos-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "jvm_macos-Bridging-Header.h"; sourceTree = "<group>"; };
 		457248EA2020ABE200349683 /* invoke.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = invoke.c; sourceTree = "<group>"; };
 		457249332020AFAA00349683 /* libc.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libc.tbd; path = usr/lib/libc.tbd; sourceTree = SDKROOT; };
@@ -184,6 +186,22 @@
 		459A79C223A32B18007C85C6 /* jit.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = jit.h; sourceTree = "<group>"; };
 		459A79CC23A32B29007C85C6 /* sljitLir.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = sljitLir.h; sourceTree = "<group>"; };
 		459A79D523A32B29007C85C6 /* sljitLir.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = sljitLir.c; sourceTree = "<group>"; };
+		45CE247130D1921B00A45C56 /* heapdump_hprof.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = heapdump_hprof.h; sourceTree = "<group>"; };
+		45CE247230D1921B00A45C56 /* heapdump_hprof.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = heapdump_hprof.c; sourceTree = "<group>"; };
+		45CE247330D1921B00A45C56 /* immix.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = immix.h; sourceTree = "<group>"; };
+		45CE247430D1921B00A45C56 /* immix.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = immix.c; sourceTree = "<group>"; };
+		45CE247830D192BE00A45C56 /* atomic.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = atomic.h; sourceTree = "<group>"; };
+		45CE247930D192BE00A45C56 /* bits.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bits.h; sourceTree = "<group>"; };
+		45CE247A30D192BE00A45C56 /* internal.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = internal.h; sourceTree = "<group>"; };
+		45CE247B30D192BE00A45C56 /* prim.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = prim.h; sourceTree = "<group>"; };
+		45CE247C30D192BE00A45C56 /* prim-tls.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "prim-tls.h"; sourceTree = "<group>"; };
+		45CE247D30D192BE00A45C56 /* track.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = track.h; sourceTree = "<group>"; };
+		45CE247E30D192BE00A45C56 /* types.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = types.h; sourceTree = "<group>"; };
+		45CE248030D192BE00A45C56 /* mimalloc.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = mimalloc.h; sourceTree = "<group>"; };
+		45CE248130D192BE00A45C56 /* mimalloc-new-delete.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "mimalloc-new-delete.h"; sourceTree = "<group>"; };
+		45CE248230D192BE00A45C56 /* mimalloc-override.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "mimalloc-override.h"; sourceTree = "<group>"; };
+		45CE248330D192BE00A45C56 /* mimalloc-stats.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "mimalloc-stats.h"; sourceTree = "<group>"; };
+		45CE24CD30D1933000A45C56 /* static.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = static.c; sourceTree = "<group>"; };
 		45EAB02720DCDC2300896201 /* pcallstack.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = pcallstack.m; sourceTree = "<group>"; };
 		45F99748253B6A9E0053E7A0 /* ca_cert.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ca_cert.h; path = https/ca_cert.h; sourceTree = "<group>"; };
 		45F9974D253B6AAB0053E7A0 /* version_features.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = version_features.c; path = https/mbedtls/library/version_features.c; sourceTree = "<group>"; };
@@ -328,7 +346,6 @@
 		45F99820253B6ABE0053E7A0 /* pkcs5.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = pkcs5.h; path = https/mbedtls/include/mbedtls/pkcs5.h; sourceTree = "<group>"; };
 		45F99828253D2B360053E7A0 /* ssl_client.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; name = ssl_client.h; path = https/ssl_client.h; sourceTree = "<group>"; };
 		45F99829253D2B360053E7A0 /* ssl_client.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; name = ssl_client.c; path = https/ssl_client.c; sourceTree = "<group>"; };
-		5907F3712B17AFC4007C7B0D /* libgui.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libgui.dylib; path = ../../binary/mac_x64/libgui.dylib; sourceTree = "<group>"; };
 		84D87F492C83F1E30041F404 /* os_posix.c */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.c; path = os_posix.c; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -348,11 +365,11 @@
 		457248D52020AAC600349683 = {
 			isa = PBXGroup;
 			children = (
+				A10000000000000100000001 /* build_glfw_gui.sh */,
 				4581C6FD226DBE5E00E88538 /* libex */,
 				4581C5D6226DAA3500E88538 /* c */,
 				4523723A20C8ECA500156C58 /* res */,
 				4523723920C8EC8C00156C58 /* lib */,
-				5907F3712B17AFC4007C7B0D /* libgui.dylib */,
 				457248E02020AAC600349683 /* jvm_macos */,
 				457248DF2020AAC600349683 /* Products */,
 				457249322020AFAA00349683 /* Frameworks */,
@@ -400,6 +417,10 @@
 		4581C62A226DAA3500E88538 /* jvm */ = {
 			isa = PBXGroup;
 			children = (
+				45CE247130D1921B00A45C56 /* heapdump_hprof.h */,
+				45CE247230D1921B00A45C56 /* heapdump_hprof.c */,
+				45CE247330D1921B00A45C56 /* immix.h */,
+				45CE247430D1921B00A45C56 /* immix.c */,
 				84D87F492C83F1E30041F404 /* os_posix.c */,
 				4517C546254C608E00F03459 /* jni_io.c */,
 				4517C545254C608E00F03459 /* jni_reflect.c */,
@@ -426,6 +447,7 @@
 		4581C63E226DAA3500E88538 /* utils */ = {
 			isa = PBXGroup;
 			children = (
+				45CE24AF30D192BE00A45C56 /* mimalloc */,
 				45F99743253B6A660053E7A0 /* https */,
 				459A79C423A32B29007C85C6 /* sljit */,
 				4581C63F226DAA3500E88538 /* dirent_win.h */,
@@ -462,6 +484,49 @@
 				459A79D523A32B29007C85C6 /* sljitLir.c */,
 			);
 			path = sljit;
+			sourceTree = "<group>";
+		};
+		45CE247F30D192BE00A45C56 /* mimalloc */ = {
+			isa = PBXGroup;
+			children = (
+				45CE247830D192BE00A45C56 /* atomic.h */,
+				45CE247930D192BE00A45C56 /* bits.h */,
+				45CE247A30D192BE00A45C56 /* internal.h */,
+				45CE247B30D192BE00A45C56 /* prim.h */,
+				45CE247C30D192BE00A45C56 /* prim-tls.h */,
+				45CE247D30D192BE00A45C56 /* track.h */,
+				45CE247E30D192BE00A45C56 /* types.h */,
+			);
+			path = mimalloc;
+			sourceTree = "<group>";
+		};
+		45CE248430D192BE00A45C56 /* include */ = {
+			isa = PBXGroup;
+			children = (
+				45CE247F30D192BE00A45C56 /* mimalloc */,
+				45CE248030D192BE00A45C56 /* mimalloc.h */,
+				45CE248130D192BE00A45C56 /* mimalloc-new-delete.h */,
+				45CE248230D192BE00A45C56 /* mimalloc-override.h */,
+				45CE248330D192BE00A45C56 /* mimalloc-stats.h */,
+			);
+			path = include;
+			sourceTree = "<group>";
+		};
+		45CE24AE30D192BE00A45C56 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				45CE24CD30D1933000A45C56 /* static.c */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		45CE24AF30D192BE00A45C56 /* mimalloc */ = {
+			isa = PBXGroup;
+			children = (
+				45CE248430D192BE00A45C56 /* include */,
+				45CE24AE30D192BE00A45C56 /* src */,
+			);
+			path = mimalloc;
 			sourceTree = "<group>";
 		};
 		45F99743253B6A660053E7A0 /* https */ = {
@@ -653,6 +718,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 457248E52020AAC600349683 /* Build configuration list for PBXNativeTarget "jvm_macos" */;
 			buildPhases = (
+				A10000000000000100000002 /* Build GLFW GUI JNI library */,
 				457248DA2020AAC600349683 /* Sources */,
 				457248DB2020AAC600349683 /* Frameworks */,
 				457248DC2020AAC600349683 /* CopyFiles */,
@@ -667,6 +733,24 @@
 			productType = "com.apple.product-type.tool";
 		};
 /* End PBXNativeTarget section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		A10000000000000100000002 /* Build GLFW GUI JNI library */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Build GLFW GUI JNI library";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/build_glfw_gui.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXProject section */
 		457248D62020AAC600349683 /* Project object */ = {
@@ -708,6 +792,7 @@
 				45F997B8253B6AAE0053E7A0 /* pem.c in Sources */,
 				45F997D7253B6AAE0053E7A0 /* padlock.c in Sources */,
 				45F99797253B6AAE0053E7A0 /* gcm.c in Sources */,
+				45CE24CE30D1933000A45C56 /* static.c in Sources */,
 				4581C6DB226DAA3600E88538 /* d_type.c in Sources */,
 				45F997AE253B6AAE0053E7A0 /* memory_buffer_alloc.c in Sources */,
 				4581C6D1226DAA3600E88538 /* interpreter.c in Sources */,
@@ -788,6 +873,8 @@
 				4581C6CD226DAA3600E88538 /* jvm_util.c in Sources */,
 				457248EB2020ABE200349683 /* invoke.c in Sources */,
 				4517C549254C608E00F03459 /* jni_io.c in Sources */,
+				45CE247530D1921B00A45C56 /* immix.c in Sources */,
+				45CE247630D1921B00A45C56 /* heapdump_hprof.c in Sources */,
 				45F997AF253B6AAE0053E7A0 /* ccm.c in Sources */,
 				4581C6CF226DAA3600E88538 /* class_load.c in Sources */,
 				45F9979F253B6AAE0053E7A0 /* sha256.c in Sources */,
@@ -922,8 +1009,14 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
+				CONFIGURATION_BUILD_DIR = "$(PROJECT_DIR)/../../binary/mac_arm64";
 				HEADER_SEARCH_PATHS = "../../minijvm/c/**";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @loader_path/../Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "jvm_macos/jvm_macos-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -938,8 +1031,14 @@
 			buildSettings = {
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
+				CONFIGURATION_BUILD_DIR = "$(PROJECT_DIR)/../../binary/mac_arm64";
 				HEADER_SEARCH_PATHS = "../../minijvm/c/**";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks @loader_path/../Frameworks";
+				LIBRARY_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.6;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_OBJC_BRIDGING_HEADER = "jvm_macos/jvm_macos-Bridging-Header.h";
 				SWIFT_VERSION = 4.0;
