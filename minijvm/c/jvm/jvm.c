@@ -10,16 +10,34 @@
 
 
 void thread_boundle(Runtime *runtime) {
-    JClass *thread_clazz = classes_load_get_with_clinit_c(NULL, STR_CLASS_JAVA_LANG_THREAD, runtime);
-    //create jthread for main thread
+    MiniJVM *jvm = runtime->jvm;
+    JavaThreadInfo *ti = runtime->thrd_info;
+    // java.lang.Thread is bootstrapped by jvm_init before GC starts. Publish
+    // the native runtime and its Thread together, before running any Java.
+    // A new entrant must not join halfway through a GC suspend handshake.
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    JClass *thread_clazz = jvm->shortcut.thread_stackFrame->_this_class;
     Instance *t = instance_create(runtime, thread_clazz);
-    if (!t || instance_hold_to_thread(t, runtime) != 0) {
+    if (!t) {
+        runtime_detach_mutator(runtime);
+        vm_share_unlock(jvm);
         exception_throw_out_of_memory(runtime);
         return;
     }
-    runtime->thrd_info->jthread = t; //Thread.init currentThread() need this
-    //runtime->clazz = thread_clazz;
-    instance_init(t, runtime);
+    runtime->clazz = thread_clazz;
+    ti->jthread = t;
+    ti->thread_status = THREAD_STATUS_RUNNING;
+    // The native owner calls thread_unboundle and runtime_destroy. Do not
+    // register this pointer for GC destruction like a Java-started thread.
+    setFieldLong(getInstanceFieldPtr(t, jvm->shortcut.thread_stackFrame), (s64) (intptr_t) runtime);
+    threadlist_add(runtime);
+    vm_share_unlock(jvm);
+
+    if (instance_init_with_para(t, runtime, "()V", NULL) != RUNTIME_STATUS_NORMAL) {
+        thread_unboundle(runtime);
+        return;
+    }
     //name the bootstrap thread 'main' so debuggers can address it (jdb: thread main)
     {
         Instance *nameArr = jarray_create_by_type_index(runtime, 4, DATATYPE_JCHAR);
@@ -32,26 +50,22 @@ void thread_boundle(Runtime *runtime) {
             setFieldRefer(namePtr, nameArr);
         }
     }
-    //destroy old runtime
-    Runtime *r = jthread_get_stackframe_value(runtime->jvm, t);
-    if (r) {
-        gc_move_objs_thread_2_gc(r);
-        runtime_destroy(r);
-        jthread_set_stackframe_value(runtime->jvm, t, NULL);
-    }
-    //bind new runtime
-    jthread_set_stackframe_value(runtime->jvm, t, runtime);
-    jthread_init(runtime->jvm, t);
-    instance_release_from_thread(t, runtime);
-
-    runtime->thrd_info->thread_status = THREAD_STATUS_RUNNING;
 }
 
 void thread_unboundle(Runtime *runtime) {
-    runtime->thrd_info->is_suspend = 1;
+    MiniJVM *jvm = runtime->jvm;
+    // Idle callbacks are marked blocking. Serialize unlink and Immix
+    // detachment with the root snapshot and the STW mutator walk.
+    vm_share_lock(jvm);
     Instance *t = runtime->thrd_info->jthread;
-    //main thread object dispose
-    jthread_dispose(t, runtime);
+    if (t) {
+        runtime->thrd_info->is_suspend = 1;
+        jthread_dispose(t, runtime);
+        runtime->thrd_info->jthread = NULL;
+        runtime_detach_mutator(runtime);
+        vm_share_notifyall(jvm);
+    }
+    vm_share_unlock(jvm);
 }
 
 void print_exception(Runtime *runtime) {
@@ -937,7 +951,11 @@ s32 jvm_init(MiniJVM *jvm, c8 *p_bootclasspath, c8 *p_classpath) {
 
     signal(SIGABRT, _on_jvm_sig);
     signal(SIGFPE, _on_jvm_sig);
+#if !(__JVM_OS_MAC__ && defined(DEBUG) && DEBUG)
+    /* In macOS Debug, let LLDB/CrashReporter retain the faulting PC and
+     * native stack instead of converting a segmentation fault to exit(11). */
     signal(SIGSEGV, _on_jvm_sig);
+#endif
     signal(SIGTERM, _on_jvm_sig);
 #ifdef SIGPIPE
     signal(SIGPIPE, _on_jvm_sig_print); //not exit when network sigpipe
@@ -1157,6 +1175,10 @@ s32 call_main(MiniJVM *jvm, c8 *p_mainclass, ArrayList *java_para) {
     Runtime *runtime = runtime_create(jvm);
     runtime->thrd_info->type = THREAD_TYPE_NORMAL;
     thread_boundle(runtime);
+    if (!runtime->thrd_info->jthread) {
+        runtime_destroy(runtime);
+        return 1;
+    }
 
     //准备参数
     s32 count = java_para ? java_para->length : 0;
@@ -1164,11 +1186,13 @@ s32 call_main(MiniJVM *jvm, c8 *p_mainclass, ArrayList *java_para) {
     Instance *arr = jarray_create_by_type_name(runtime, count, ustr, NULL);
     if (!arr) {
         utf8_destroy(ustr);
+        thread_unboundle(runtime);
         runtime_destroy(runtime);
         return 1;
     }
     if (instance_hold_to_thread(arr, runtime) != 0) {
         utf8_destroy(ustr);
+        thread_unboundle(runtime);
         runtime_destroy(runtime);
         return 1;
     }
@@ -1208,6 +1232,10 @@ s32 call_method(MiniJVM *jvm, c8 *p_classname, c8 *p_methodname, c8 *p_methoddes
         runtime = runtime_create(jvm);
         runtime->thrd_info->type = THREAD_TYPE_NORMAL;
         thread_boundle(runtime);
+        if (!runtime->thrd_info->jthread) {
+            runtime_destroy(runtime);
+            return RUNTIME_STATUS_ERROR;
+        }
     }
 
     //开始装载类
@@ -1226,8 +1254,8 @@ s32 call_method(MiniJVM *jvm, c8 *p_classname, c8 *p_methodname, c8 *p_methoddes
         }
     }
     //装入主类
-    JClass *clazz = classes_load_get_with_clinit(jloader, str_mainClsName, runtime);
-
+    /* execute_method_impl propagates initializer failures at method entry. */
+    JClass *clazz = classes_load_get_with_resolve(jloader, str_mainClsName, runtime);
 
     ret = 0;
     if (clazz) {

@@ -107,6 +107,11 @@ NSLog(@"OpenGL error 0x%04x at glfm_platform_ios.m:%i", error, __LINE__); } whil
 
 @end
 
+API_AVAILABLE(ios(13.0), tvos(13.0))
+@interface GLFMSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@end
+
 static NSDictionary *glfmThirdPartyAuthResult;
 static BOOL glfmThirdPartyAuthCompleted;
 static NSString *glfmThirdPartyAuthProvider;
@@ -1156,6 +1161,7 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
     if (_glfmDisplay->surfaceDestroyedFunc) {
         _glfmDisplay->surfaceDestroyedFunc(_glfmDisplay);
     }
+    glfmDetach(_glfmDisplay);
     free(_glfmDisplay);
     self.glfmView.preRenderCallback = nil;
 #if !__has_feature(objc_arc)
@@ -2234,6 +2240,50 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 
 @end
 
+// Copy shared documents before returning to the sender. Java scans this directory
+// after startup, so importing does not depend on a live VM or callback.
+static BOOL glfmImportSharedJar(NSURL *sourceURL) {
+    if (!sourceURL.isFileURL || ![[sourceURL.pathExtension lowercaseString] isEqualToString:@"jar"]) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = [NSString stringWithUTF8String:glfmGetSaveRoot()];
+    NSString *directory = [root stringByAppendingPathComponent:@"share"];
+    NSError *error = nil;
+    if (![fm createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:&error]) {
+        NSLog(@"Cannot create share directory: %@", error);
+        return NO;
+    }
+    NSString *name = sourceURL.lastPathComponent.lastPathComponent;
+    NSString *base = [name stringByDeletingPathExtension];
+    if (base.length == 0) base = @"shared";
+    name = [base stringByAppendingPathExtension:@"jar"];
+    NSString *temp = [directory stringByAppendingPathComponent:[NSString stringWithFormat:@".%@.part", NSUUID.UUID.UUIDString]];
+    BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
+    __block BOOL copied = NO;
+    __block NSError *copyError = nil;
+    NSFileCoordinator *coordinator = GLFM_AUTORELEASE([[NSFileCoordinator alloc] initWithFilePresenter:nil]);
+    [coordinator coordinateReadingItemAtURL:sourceURL options:0 error:&error byAccessor:^(NSURL *url) {
+        copied = [fm copyItemAtURL:url toURL:[NSURL fileURLWithPath:temp] error:&copyError];
+    }];
+    if (scoped) [sourceURL stopAccessingSecurityScopedResource];
+    if (!copied) {
+        NSLog(@"Cannot copy shared JAR: %@", error ?: copyError);
+        [fm removeItemAtPath:temp error:nil];
+        return NO;
+    }
+    // Imported copies are new arrivals even when the source preserves an old mtime.
+    [fm setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:temp error:nil];
+    NSString *destination = [directory stringByAppendingPathComponent:name];
+    for (NSUInteger i = 1; [fm fileExistsAtPath:destination]; i++) {
+        destination = [directory stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ (%lu).jar", base, (unsigned long)i]];
+    }
+    if (![fm moveItemAtPath:temp toPath:destination error:&error]) {
+        NSLog(@"Cannot save shared JAR: %@", error);
+        [fm removeItemAtPath:temp error:nil];
+        return NO;
+    }
+    return YES;
+}
+
 #pragma mark - Application Delegate
 
 @implementation GLFMAppDelegate
@@ -2241,15 +2291,19 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary<UIApplicationLaunchOptionsKey, id> *)launchOptions {
     _active = YES;
-    self.window = GLFM_AUTORELEASE([[UIWindow alloc] init]);
-    if (self.window.bounds.size.width <= 0.0 || self.window.bounds.size.height <= 0.0) {
-        // Set UIWindow frame for iOS 8.
-        // On iOS 9, the UIWindow frame may be different than the UIScreen bounds for iPad's
-        // Split View or Slide Over.
-        self.window.frame = [[UIScreen mainScreen] bounds];
+    if (![[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIApplicationSceneManifest"]) {
+        self.window = GLFM_AUTORELEASE([[UIWindow alloc] init]);
+        if (self.window.bounds.size.width <= 0.0 || self.window.bounds.size.height <= 0.0) {
+            // Set UIWindow frame for iOS 8.
+            // On iOS 9, the UIWindow frame may be different than the UIScreen bounds for iPad's
+            // Split View or Slide Over.
+            self.window.frame = [[UIScreen mainScreen] bounds];
+        }
+        self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
+        [self.window makeKeyAndVisible];
+    } else {
+        _active = NO;
     }
-    self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
-    [self.window makeKeyAndVisible];
 
 
     if (@available(iOS 10.0, *)) {
@@ -2293,6 +2347,7 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 - (BOOL)application:(UIApplication *)application
             openURL:(NSURL *)url
             options:(NSDictionary<UIApplicationOpenURLOptionsKey,id> *)options {
+    if (url.isFileURL) return glfmImportSharedJar(url);
 #if MINIJVM_HAS_WECHAT_SDK
     if ([WXApi handleOpenURL:url delegate:self]) {
         return YES;
@@ -2529,6 +2584,64 @@ fetchCompletionHandler:
 
 - (void)applicationWillTerminate:(UIApplication *)application {
     self.active = NO;
+    GLFMViewController *vc = (GLFMViewController *)[self.window rootViewController];
+    glfmDetach(vc.glfmDisplay);
+}
+
+- (void)dealloc {
+#if !__has_feature(objc_arc)
+    self.window = nil;
+    [super dealloc];
+#endif
+}
+
+@end
+
+@implementation GLFMSceneDelegate
+
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+       options:(UISceneConnectionOptions *)connectionOptions {
+    if (![scene isKindOfClass:[UIWindowScene class]]) {
+        return;
+    }
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    self.window = GLFM_AUTORELEASE([[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene]);
+    delegate.window = self.window;
+    self.window.rootViewController = GLFM_AUTORELEASE([[GLFMViewController alloc] init]);
+    [self.window makeKeyAndVisible];
+    [self scene:scene openURLContexts:connectionOptions.URLContexts];
+    for (NSUserActivity *activity in connectionOptions.userActivities) {
+        [self scene:scene continueUserActivity:activity];
+    }
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    for (UIOpenURLContext *context in URLContexts) {
+        [delegate application:UIApplication.sharedApplication openURL:context.URL options:@{}];
+    }
+}
+
+- (void)scene:(UIScene *)scene continueUserActivity:(NSUserActivity *)userActivity {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    [delegate application:UIApplication.sharedApplication continueUserActivity:userActivity restorationHandler:^(NSArray *objects) {}];
+}
+
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    ((GLFMAppDelegate *)UIApplication.sharedApplication.delegate).active = YES;
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    ((GLFMAppDelegate *)UIApplication.sharedApplication.delegate).active = NO;
+}
+
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+    delegate.active = NO;
+    if (delegate.window == self.window) {
+        delegate.window = nil;
+    }
+    self.window = nil;
 }
 
 - (void)dealloc {
@@ -3132,6 +3245,41 @@ int openOtherApp(const char *curl, const char *more, int detectAppInstalled){
     }
 }
 
+// Only exported copies are available to the platform sharing interface.
+static BOOL glfmShareExportedFile(NSString *path) {
+    if (![path isKindOfClass:[NSString class]] || path.length == 0) return NO;
+    NSString *root = [NSString stringWithUTF8String:glfmGetSaveRoot()];
+    NSString *canonicalRoot = [[root stringByStandardizingPath] stringByResolvingSymlinksInPath];
+    NSString *directory = [[canonicalRoot stringByAppendingPathComponent:@"share/outgoing"] stringByStandardizingPath];
+    if (![directory isEqualToString:[directory stringByResolvingSymlinksInPath]]) return NO;
+    NSString *file = [[path stringByStandardizingPath] stringByResolvingSymlinksInPath];
+    BOOL isDirectory = NO;
+    if (![[file stringByDeletingLastPathComponent] isEqualToString:directory]
+        || ![[NSFileManager defaultManager] fileExistsAtPath:file isDirectory:&isDirectory]
+        || isDirectory) return NO;
+    NSURL *url = [NSURL fileURLWithPath:file];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        GLFMAppDelegate *delegate = (GLFMAppDelegate *)UIApplication.sharedApplication.delegate;
+        UIViewController *presenter = delegate.window.rootViewController;
+        while (presenter.presentedViewController) presenter = presenter.presentedViewController;
+        if (!presenter || !presenter.view.window) {
+            NSLog(@"Cannot present file sharing: no active window");
+            return;
+        }
+        UIActivityViewController *sheet = GLFM_AUTORELEASE([[UIActivityViewController alloc]
+                initWithActivityItems:@[url] applicationActivities:nil]);
+        UIPopoverPresentationController *popover = sheet.popoverPresentationController;
+        if (popover) {
+            popover.sourceView = presenter.view;
+            CGRect bounds = presenter.view.bounds;
+            popover.sourceRect = CGRectMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds), 1, 1);
+            popover.permittedArrowDirections = 0;
+        }
+        [presenter presentViewController:sheet animated:YES completion:nil];
+    });
+    return YES;
+}
+
 void remoteMethodCall(const char *inJsonStr, Utf8String *outJsonStr){
     @autoreleasepool {
         NSDictionary *failure = @{@"errCode": @"-12", @"errStr": @"Invalid authorization request"};
@@ -3142,8 +3290,39 @@ void remoteMethodCall(const char *inJsonStr, Utf8String *outJsonStr){
             NSDictionary *descriptor = [NSJSONSerialization JSONObjectWithData:descriptorData
                                                                         options:0 error:nil];
             NSString *method = descriptor[@"methodDesc"];
-            if ([method hasPrefix:@"thirdPartyAuthResult("]) {
+            if ([method hasPrefix:@"shareExportedFile("]) {
+                NSString *paraJson = descriptor[@"paraJson"];
+                id parameters = [paraJson isKindOfClass:[NSString class]]
+                    ? [NSJSONSerialization JSONObjectWithData:[paraJson dataUsingEncoding:NSUTF8StringEncoding]
+                                                      options:0 error:nil] : nil;
+                id path = [parameters isKindOfClass:[NSArray class]] && [parameters count] > 0
+                    ? parameters[0] : nil;
+                result = @{@"ok": glfmShareExportedFile(path) ? @"1" : @"0"};
+            } else if ([method hasPrefix:@"thirdPartyAuthResult("]) {
                 result = glfmTakeThirdPartyAuthResult();
+            } else if ([method hasPrefix:@"installedApps("]) {
+                NSString *paraJson = descriptor[@"paraJson"];
+                id parameters = [paraJson isKindOfClass:[NSString class]]
+                    ? [NSJSONSerialization JSONObjectWithData:[paraJson dataUsingEncoding:NSUTF8StringEncoding]
+                                                      options:0 error:nil] : nil;
+                id schemes = [parameters isKindOfClass:[NSArray class]] && [parameters count] > 0
+                    ? parameters[0] : nil;
+                if ([schemes isKindOfClass:[NSArray class]]) {
+                    NSMutableDictionary *installed = [NSMutableDictionary dictionary];
+                    dispatch_block_t check = ^{
+                        for (id value in schemes) {
+                            if (![value isKindOfClass:[NSString class]]) continue;
+                            NSString *scheme = (NSString *)value;
+                            NSURL *url = [NSURL URLWithString:[scheme stringByAppendingString:@"://"]];
+                            if (url && url.scheme.length > 0) {
+                                installed[scheme] = [[UIApplication sharedApplication] canOpenURL:url] ? @"1" : @"0";
+                            }
+                        }
+                    };
+                    if ([NSThread isMainThread]) check();
+                    else dispatch_sync(dispatch_get_main_queue(), check);
+                    result = installed;
+                }
             } else if (![method hasPrefix:@"thirdPartyAuth("]) {
                 NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@{}
                                                                    options:0 error:nil];

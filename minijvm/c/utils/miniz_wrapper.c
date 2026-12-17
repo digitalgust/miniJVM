@@ -1,158 +1,147 @@
 #include "miniz.h"
 #include "miniz_wrapper.h"
+#include "spinlock.h"
 
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 
-s32 zip_loadfile(char const *jarpath, char const *filename, ByteBuf *buf) {
-    int file_index = 0;
-    mz_zip_archive zipArchive = {0};
+/* Keep the file handle scoped to one operation. Even a read-only FILE can
+ * prevent reopening a Windows archive for update through a different link. */
+static spinlock_t zip_gate = {0};
+
+void zip_file_lock(void) { spin_lock_adaptive(&zip_gate); }
+void zip_file_unlock(void) { spin_unlock(&zip_gate); }
+
+static int zip_reader_open(mz_zip_archive *archive, const char *path) {
+    zip_file_lock();
+    if (mz_zip_reader_init_file(archive, path, MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)) {
+        return 1;
+    }
+    zip_file_unlock();
+    return 0;
+}
+
+static void zip_reader_close(mz_zip_archive *archive) {
+    mz_zip_reader_end(archive);
+    zip_file_unlock();
+}
+
+static s32 zip_find_file(mz_zip_archive *zipArchive, const char *filename,
+                         mz_zip_archive_file_stat *file_stat) {
+    int file_index;
+    if (filename && filename[0] == '/') filename++;
+    file_index = mz_zip_reader_locate_file(zipArchive, filename, NULL,
+                                           MZ_ZIP_FLAG_CASE_SENSITIVE);
+    if (file_index < 0 || !mz_zip_reader_file_stat(zipArchive, file_index, file_stat)) {
+        return -1;
+    }
+    return file_index;
+}
+
+static s32 zip_loadfile_from_archive(mz_zip_archive *zipArchive,
+                                    char const *filename, ByteBuf *buf) {
+    s32 file_index;
     mz_zip_archive_file_stat file_stat = {0};
 
-    //skit the first '/'
-    if (filename && filename[0] == '/') {
-        filename += 1;
+    /* ZIP/JAR entry names are case-sensitive, including Java class names. */
+    file_index = zip_find_file(zipArchive, filename, &file_stat);
+    if (file_index < 0 || file_stat.m_uncomp_size > INT_MAX) {
+        return -1;
     }
-
-    int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-        ret = -1;
-    } else {
-
-        /* ZIP/JAR entry names are case-sensitive, including Java class names. */
-        file_index = mz_zip_reader_locate_file(&zipArchive, filename, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
-        if (!mz_zip_reader_file_stat(&zipArchive, file_index, &file_stat)) {
-            ret = -1;
-        } else {
-            size_t uncompressed_size = (size_t) file_stat.m_uncomp_size;
-            bytebuf_expand(buf, uncompressed_size);
-            mz_bool p = mz_zip_reader_extract_file_to_mem(&zipArchive, file_stat.m_filename, buf->buf, uncompressed_size, MZ_ZIP_FLAG_CASE_SENSITIVE);
-            if (p == MZ_FALSE) {
-                ret = -1;
-            } else {
-                buf->wp = uncompressed_size;
-            }
+    {
+        size_t uncompressed_size = (size_t) file_stat.m_uncomp_size;
+        bytebuf_expand(buf, (s32) uncompressed_size);
+        /* The exact case-sensitive lookup above already found the index. */
+        if (mz_zip_reader_extract_to_mem(zipArchive, (mz_uint) file_index,
+                                         buf->buf, uncompressed_size,
+                                         MZ_ZIP_FLAG_CASE_SENSITIVE) == MZ_FALSE) {
+            return -1;
         }
-        mz_zip_reader_end(&zipArchive);
+        buf->wp = (s32) uncompressed_size;
     }
+    return 0;
+}
+
+s32 zip_loadfile(char const *jarpath, char const *filename, ByteBuf *buf) {
+    mz_zip_archive zipArchive = {0};
+    s32 ret;
+    if (!zip_reader_open(&zipArchive, jarpath)) {
+        return -1;
+    }
+    ret = zip_loadfile_from_archive(&zipArchive, filename, buf);
+    zip_reader_close(&zipArchive);
     return ret;
 }
 
-
 s32 zip_loadfile_to_mem(char const *jarpath, char const *filename, c8 *buf, s64 bufsize) {
-    int file_index = 0;
-    mz_zip_archive zipArchive = {0};
+    mz_zip_archive archive = {0};
+    s32 file_index;
+    s32 ret = -1;
     mz_zip_archive_file_stat file_stat = {0};
-
-    //skit the first '/'
-    if (filename && filename[0] == '/') {
-        filename += 1;
+    if (bufsize < 0 || (u64) bufsize > SIZE_MAX) return -1;
+    if (!zip_reader_open(&archive, jarpath)) return -1;
+    file_index = zip_find_file(&archive, filename, &file_stat);
+    if (file_index >= 0 && file_stat.m_uncomp_size == (mz_uint64) bufsize &&
+        mz_zip_reader_extract_to_mem(&archive, (mz_uint) file_index,
+                                     buf, (size_t) bufsize,
+                                     MZ_ZIP_FLAG_CASE_SENSITIVE) != MZ_FALSE) {
+        ret = 0;
     }
-
-//    if (filename[0] == '0' && filename[1] == '\0') {
-//        s32 debug = 1;
-//    }
-    int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-        ret = -1;
-    } else {
-
-        file_index = mz_zip_reader_locate_file(&zipArchive, filename, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
-        if (!mz_zip_reader_file_stat(&zipArchive, file_index, &file_stat)) {
-            ret = -1;
-        } else {
-            size_t uncompressed_size = (size_t) file_stat.m_uncomp_size;
-            mz_bool op = mz_zip_reader_extract_file_to_mem(&zipArchive, file_stat.m_filename, buf, bufsize, MZ_ZIP_FLAG_CASE_SENSITIVE);
-            if (!op) {
-                ret = -1;
-            }
-        }
-        mz_zip_reader_end(&zipArchive);
-    }
+    zip_reader_close(&archive);
     return ret;
 }
 
 s64 zip_get_file_unzip_size(char const *jarpath, char const *filename) {
-    int file_index = 0;
-    mz_zip_archive zipArchive = {0};
+    mz_zip_archive archive = {0};
+    s32 file_index;
+    s64 ret = -1;
     mz_zip_archive_file_stat file_stat = {0};
 
-    //skit the first '/'
-    if (filename && filename[0] == '/') {
-        filename += 1;
+    if (!zip_reader_open(&archive, jarpath)) return -1;
+    file_index = zip_find_file(&archive, filename, &file_stat);
+    if (file_index >= 0 && file_stat.m_uncomp_size <= LLONG_MAX) {
+        ret = (s64) file_stat.m_uncomp_size;
     }
-
-    s64 ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-        ret = -1;
-    } else {
-
-        file_index = mz_zip_reader_locate_file(&zipArchive, filename, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
-        if (!mz_zip_reader_file_stat(&zipArchive, file_index, &file_stat)) {
-            ret = -1;
-        } else {
-            size_t uncompressed_size = (size_t) file_stat.m_uncomp_size;
-            ret = uncompressed_size;
-        }
-        mz_zip_reader_end(&zipArchive);
-    }
+    zip_reader_close(&archive);
     return ret;
 }
 
 s32 zip_get_file_index(char const *jarpath, char const *filename) {
-    int file_index = 0;
-    mz_zip_archive zipArchive = {0};
+    mz_zip_archive archive = {0};
+    s32 file_index;
+    s32 ret = -1;
     mz_zip_archive_file_stat file_stat = {0};
 
-    //skit the first '/'
-    if (filename && filename[0] == '/') {
-        filename += 1;
+    if (!zip_reader_open(&archive, jarpath)) return -1;
+    file_index = zip_find_file(&archive, filename, &file_stat);
+    if (file_index >= 0) {
+        ret = file_index;
     }
-
-    int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-        ret = -1;
-    } else {
-
-        file_index = mz_zip_reader_locate_file(&zipArchive, filename, NULL, MZ_ZIP_FLAG_CASE_SENSITIVE);
-        if (!mz_zip_reader_file_stat(&zipArchive, file_index, &file_stat)) {
-            ret = -1;
-        } else {
-            ret = file_index;
-        }
-        mz_zip_reader_end(&zipArchive);
-    }
+    zip_reader_close(&archive);
     return ret;
 }
 
 
 s32 zip_savefile_mem(char const *jarpath, char const *filename, char const *buf, int size) {
-    int file_index = 0;
     mz_zip_archive zipArchive = {0};
-    mz_zip_archive_file_stat file_stat = {0};
-
-    //skit the first '/'
-    if (filename && filename[0] == '/') {
-        filename += 1;
-    }
-
     int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-        if (mz_zip_writer_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
-            ret = -1;
-        }
-    } else {
-        if (mz_zip_writer_init_from_reader(&zipArchive, jarpath) == MZ_FALSE) {//
-            ret = -1;
-        }
+    if (filename && filename[0] == '/') filename++;
+
+    zip_file_lock();
+    if (!mz_zip_reader_init_file(&zipArchive, jarpath, MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY)) {
+        if (!mz_zip_writer_init_file(&zipArchive, jarpath, 0)) ret = -1;
+    } else if (!mz_zip_writer_init_from_reader(&zipArchive, jarpath)) {
+        /* Some conversion failures already close the reader. */
+        if (zipArchive.m_pState) mz_zip_reader_end(&zipArchive);
+        ret = -1;
     }
     if (ret == 0) {
-        if (mz_zip_writer_add_mem(&zipArchive, filename, buf, size, MZ_DEFAULT_COMPRESSION) == MZ_FALSE) {//
-            ret = -1;
-        }
-        if (mz_zip_writer_finalize_archive(&zipArchive) == MZ_FALSE) {//
-            ret = -1;
-        }
-        mz_zip_writer_end(&zipArchive);
+        if (!mz_zip_writer_add_mem(&zipArchive, filename, buf, size, MZ_DEFAULT_COMPRESSION)) ret = -1;
+        if (!mz_zip_writer_finalize_archive(&zipArchive)) ret = -1;
+        if (!mz_zip_writer_end(&zipArchive)) ret = -1;
     }
+    zip_file_unlock();
     return ret;
 }
 
@@ -167,11 +156,11 @@ s32 zip_filecount(char *jarpath) {
     mz_zip_archive_file_stat file_stat = {0};
 
     int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
+    if (!zip_reader_open(&zipArchive, jarpath)) {//
         ret = -1;
     } else {
         ret = mz_zip_reader_get_num_files(&zipArchive);
-        mz_zip_reader_end(&zipArchive);
+        zip_reader_close(&zipArchive);
     }
     return ret;
 }
@@ -181,7 +170,7 @@ ArrayList *zip_get_filenames(char *jarpath) {
 
     ArrayList *list = arraylist_create(0);
     int ret = 0;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
+    if (!zip_reader_open(&zipArchive, jarpath)) {//
         ret = -1;
     } else {
         int count = mz_zip_reader_get_num_files(&zipArchive);
@@ -195,7 +184,7 @@ ArrayList *zip_get_filenames(char *jarpath) {
             }
         }
 
-        mz_zip_reader_end(&zipArchive);
+        zip_reader_close(&zipArchive);
     }
     return list;
 }
@@ -215,12 +204,12 @@ s32 zip_is_directory(char *jarpath, int index) {
     mz_zip_archive zipArchive = {0};
 
     int ret = -1;
-    if (mz_zip_reader_init_file(&zipArchive, jarpath, 0) == MZ_FALSE) {//
+    if (!zip_reader_open(&zipArchive, jarpath)) {//
         ret = -1;
     } else {
 
         ret = mz_zip_reader_is_file_a_directory(&zipArchive, index);
-        mz_zip_reader_end(&zipArchive);
+        zip_reader_close(&zipArchive);
     }
     return ret;
 }
@@ -229,7 +218,7 @@ s32 zip_extract(char *zip_data, int size, ByteBuf *data) {
     mz_zip_archive zipArchive = {0};
     mz_zip_archive_file_stat file_stat = {0};
     int ret = 0;
-    if (mz_zip_reader_init_mem(&zipArchive, zip_data, size, 0) == MZ_FALSE) {//
+    if (mz_zip_reader_init_mem(&zipArchive, zip_data, size, MZ_ZIP_FLAG_DO_NOT_SORT_CENTRAL_DIRECTORY) == MZ_FALSE) {//
         ret = -1;
     } else {
         if (!mz_zip_reader_file_stat(&zipArchive, 0, &file_stat)) {

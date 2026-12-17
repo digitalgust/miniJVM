@@ -15,6 +15,7 @@ import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Matrix;
@@ -24,7 +25,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.IBinder;
+import android.os.Parcelable;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.support.v4.app.ActivityCompat;
 import android.support.v4.content.ContextCompat;
 import android.text.Editable;
@@ -65,6 +68,10 @@ import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.Map;
 
 /**
@@ -87,6 +94,7 @@ public class JvmNativeActivity extends NativeActivity {
     ClipboardManager mClipboardManager;
     InputMethodManager inputMethodManager;
     private final static String TAG = "JvmNativeActivity";
+    private static final ExecutorService SHARE_IMPORT_EXECUTOR = Executors.newSingleThreadExecutor();
     private EditText mInputProxy;//极为重要的一个自定义文本控件，否则，可能导致搜狗输入法的键盘无法工作，因为搜狗输入法需要和焦点文本控件进行沟通，以控制输入法的一些行为，早期没有这个控件，导致输入法行为异常，无法输入
     private String mPreviousText = "";
     private boolean mClearingProxyText = false;
@@ -159,6 +167,83 @@ public class JvmNativeActivity extends NativeActivity {
         }
         //test();
         setupInputProxy();
+        if (savedInstanceState == null) receiveSharedIntent(getIntent());
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        receiveSharedIntent(intent);
+    }
+
+    private void receiveSharedIntent(Intent intent) {
+        if (intent == null) return;
+        String action = intent.getAction();
+        LinkedHashSet<Uri> uris = new LinkedHashSet<>();
+        if (Intent.ACTION_VIEW.equals(action)) {
+            if (intent.getData() != null) uris.add(intent.getData());
+        } else if (Intent.ACTION_SEND.equals(action)) {
+            Parcelable stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (stream instanceof Uri) uris.add((Uri) stream);
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            ArrayList<Parcelable> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (streams != null) for (Parcelable stream : streams) {
+                if (stream instanceof Uri) uris.add((Uri) stream);
+            }
+        } else {
+            return;
+        }
+        ClipData clips = intent.getClipData();
+        if (clips != null) {
+            for (int i = 0; i < clips.getItemCount(); i++) {
+                Uri uri = clips.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        }
+        if (uris.isEmpty()) return;
+        // URI grants belong to this activity; start reading while it is alive.
+        SHARE_IMPORT_EXECUTOR.execute(() -> {
+            File root = getExternalFilesDir(null);
+            if (root == null) {
+                showShareImportError(R.string.shared_file_import_failed);
+                return;
+            }
+            File directory = new File(root, "share");
+            boolean foundJar = false;
+            for (Uri uri : uris) {
+                try {
+                    String name = sharedDisplayName(uri);
+                    if (!SharedJarImporter.isJarName(name)) continue;
+                    foundJar = true;
+                    try (InputStream input = getContentResolver().openInputStream(uri)) {
+                        SharedJarImporter.copy(input, name, directory);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Cannot import shared file " + uri, e);
+                    showShareImportError(R.string.shared_file_import_failed);
+                }
+            }
+            if (!foundJar) showShareImportError(R.string.shared_file_no_jar);
+        });
+    }
+
+    private String sharedDisplayName(Uri uri) {
+        if ("content".equalsIgnoreCase(uri.getScheme())) {
+            try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                    if (index >= 0 && !cursor.isNull(index)) return cursor.getString(index);
+                }
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Cannot read shared filename " + uri, e);
+            }
+        }
+        return uri.getLastPathSegment();
+    }
+
+    private void showShareImportError(int message) {
+        runOnUiThread(() -> Toast.makeText(getApplicationContext(), message, Toast.LENGTH_SHORT).show());
     }
 
     private void setupInputProxy() {
@@ -1410,6 +1495,23 @@ public class JvmNativeActivity extends NativeActivity {
         return packageInfo != null;
     }
 
+    /** 查询逗号分隔的包名，不启动其他应用。Android 11 及以上须声明包可见性。 */
+    public Map<String, String> installedApps(String packageNames) {
+        Map<String, String> result = new HashMap<>();
+        if (packageNames == null) return result;
+        for (String name : packageNames.split(",")) {
+            String packageName = name.trim();
+            if (packageName.isEmpty()) continue;
+            try {
+                getPackageManager().getPackageInfo(packageName, 0);
+                result.put(packageName, "1");
+            } catch (PackageManager.NameNotFoundException e) {
+                result.put(packageName, "0");
+            }
+        }
+        return result;
+    }
+
     public int openOtherApp(String urls, String more, int detectAppInstalled) {
         try {
 
@@ -1687,6 +1789,43 @@ public class JvmNativeActivity extends NativeActivity {
                 .setPositiveButton("OK", null)
                 .setOnDismissListener(onDismiss)
                 .show();
+    }
+
+    /** Shares only a file already staged in the public outgoing directory. */
+    public Map<String, String> shareExportedFile(String path, String mimeType) {
+        Map<String, String> result = new HashMap<>();
+        result.put("ok", "0");
+        try {
+            File file = ShareExportPath.resolve(getExternalFilesDir(null), path);
+            if (file == null) return result;
+            Uri uri = android.support.v4.content.FileProvider.getUriForFile(this, getPackageName() + ".sharedfiles", file);
+            String type = mimeType;
+            if (type == null || type.trim().length() == 0) {
+                String name = file.getName();
+                int dot = name.lastIndexOf('.');
+                String ext = dot < 0 ? "" : name.substring(dot + 1).toLowerCase(java.util.Locale.ROOT);
+                type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                if (type == null) type = "application/octet-stream";
+            }
+            final String shareType = type;
+            runOnUiThread(() -> {
+                try {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType(shareType);
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.setClipData(ClipData.newRawUri("file", uri));
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, getString(R.string.share_file_title)));
+                } catch (Exception e) {
+                    Log.e(TAG, "Cannot open file sharing", e);
+                    Toast.makeText(getApplicationContext(), R.string.share_file_failed, Toast.LENGTH_SHORT).show();
+                }
+            });
+            result.put("ok", "1");
+        } catch (Exception e) {
+            Log.e(TAG, "Cannot prepare file sharing", e);
+        }
+        return result;
     }
 
     public String remoteMethodCall(String jsonStr) {

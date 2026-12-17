@@ -18,7 +18,12 @@ extern "C" {
 #define JIT_ENABLE 01
 #endif
 
-#define JIT_COMPILE_EXEC_COUNT 5000
+#define JIT_COMPILE_EXEC_COUNT 500
+#define JIT_COMPILE_SHORT_METHOD_MAX_CODE 32
+#define JIT_COMPILE_SHORT_METHOD_EXEC_COUNT 12
+#define JIT_COMPILE_THRESHOLD(ca) \
+    ((ca)->code_length <= JIT_COMPILE_SHORT_METHOD_MAX_CODE \
+         ? JIT_COMPILE_SHORT_METHOD_EXEC_COUNT : JIT_COMPILE_EXEC_COUNT)
 #define JIT_DEBUG 0
 
 #define SLJIT_CONFIG_AUTO 1
@@ -39,7 +44,7 @@ enum {
     LOCAL_CALL_CHILD,   //temporary CodeAttribute*, then pooled callee Runtime
     LOCAL_CALL_TARGET,  //callee MethodInfo*
     LOCAL_CALL_ENTRY,   //callee direct_entry, acquire-loaded
-    LOCAL_CALL_STATUS,  //temporary local count, then callee RUNTIME_STATUS_*
+    LOCAL_CALL_STATUS,  //temporary max_locals for dynamic direct-call capacity
     LOCAL_COUNT,
 };
 
@@ -66,6 +71,9 @@ struct _SwitchTable {
 void jit_init(CodeAttribute *ca);
 
 void jit_destroy(Jit *jit);
+
+/* Release-publish a compiled entry once its class has completed initialization. */
+void jit_publish_direct_entry(MethodInfo *method);
 
 void construct_jit(MethodInfo *method, Runtime *runtime);
 

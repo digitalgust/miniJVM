@@ -125,7 +125,6 @@ struct _GcCollectorType {
     ArrayList *immix_pending_runtimes; //dead jthread runtimes to destroy after resume
     ArrayList *immix_pending_loaders;  //dead classloaders to destroy after resume
     volatile s32 gc_request;     //async collection request from a mutator
-    s64 immix_java_tracked;      //java-heap bytes already in the tracked total (synced per cycle)
     ImmixCollectionReason gc_request_reason;
 
     // Explicit mark worklist. _gc_mark_object() used to recurse through
@@ -138,6 +137,7 @@ struct _GcCollectorType {
     s32 mark_stack_count;
     s32 mark_stack_cap;
     size_t gc_requested_bytes;
+    s32 gc_draining;             //request consumed, cycle incomplete; under lock
     volatile s64 gc_gen;         //incremented after every completed cycle
     s64 trim_last_ms;            //wall clock of the last immix trim (cooldown)
 
@@ -174,6 +174,9 @@ void gc_pause(GcCollector *collector);
 
 void gc_make_room(MiniJVM *jvm);
 
+/* Asynchronously request a Java-visible explicit collection. */
+void gc_request_explicit(MiniJVM *jvm);
+
 void gc_resume(GcCollector *collector);
 
 MemoryBlock *gc_is_alive(GcCollector *collector, __refer obj);
@@ -190,6 +193,8 @@ void gc_move_objs_thread_2_gc(Runtime *runtime);
 
 /* Immix side-list registration (no-op on the malloc backend). */
 void gc_side_register_instance(Runtime *runtime, Instance *ins);
+/* Fast form for callers that have already selected the Immix backend. */
+void gc_side_register_instance_immix(GcCollector *collector, Instance *ins);
 void gc_side_register_jthread_for_jvm(MiniJVM *jvm, Instance *ins);
 
 void gc_dump_runtime(GcCollector *collector);
@@ -203,6 +208,8 @@ s32 gc_backend_is_immix(MiniJVM *jvm);
  * Unified Java object storage entry. Returns zeroed memory sized insSize,
  * backed either by the Immix block backend or jvm_calloc.
  */
+void *gc_alloc_instance_at_safepoint(Runtime *runtime, s32 size, JClass *clazz);
+void *gc_alloc_array_at_safepoint(Runtime *runtime, s32 size, JClass *clazz);
 void *gc_obj_alloc(Runtime *runtime, s32 insSize, ImmixObjectKind kind);
 
 /* Iterates every Java heap object (Immix blocks/LOS plus the class list). */

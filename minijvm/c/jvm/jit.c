@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <limits.h>
 
 #include "garbage.h"
 
@@ -23,8 +24,10 @@
 
 #define REGISTER_SP SLJIT_S0
 #define REGISTER_LOCALVAR SLJIT_S1
-#define REGISTER_HOT_LOCAL0 SLJIT_S2
-#define REGISTER_HOT_LOCAL1 SLJIT_S3
+#define REGISTER_THREADINFO SLJIT_S2
+#define REGISTER_HOT_LOCAL0 SLJIT_S3
+#define REGISTER_HOT_LOCAL1 SLJIT_S4
+#define JIT_HOT_INT_LOCAL_COUNT 2
 
 #define JIT_SCRATCH_REGS 6
 #define JIT_SAVED_REGS 4
@@ -48,15 +51,28 @@ typedef struct {
 } TosCache;
 
 typedef struct {
+    struct sljit_jump *jump;
+    struct sljit_jump *dispatch_jump;
+    const u8 *ip;
+    s32 throw_type;
+    s32 stack_adjust;
+    s32 direct_dispatch;
+    s32 needs_save;
+} PendingExceptionEdge;
+
+typedef struct {
     const u8 *jit_code;
     const u8 *runtime_code;
     const u8 *current_ip;
-    s32 hot_local[2];
+    s32 hot_local[JIT_HOT_INT_LOCAL_COUNT];
     TosCache tos;
     s32 sp_pending; /* stack slots REGISTER_SP lags behind the logical
                          depth: pushes/pops only bump this, one folded
                          add is emitted by _gen_sp_apply() before the
                          register is read, published or jumps */
+    PendingExceptionEdge *pending_exceptions;
+    s32 pending_exception_count;
+    s32 pending_exception_capacity;
 } JitGenContext;
 
 #if defined(_MSC_VER)
@@ -74,6 +90,60 @@ typedef struct {
  * construct_jit().
  */
 static JIT_THREAD_LOCAL JitGenContext *jit_gen_context;
+
+static PendingExceptionEdge *_jit_pending_exception_append(JitGenContext *ctx) {
+    PendingExceptionEdge *edge;
+    if (!ctx) {
+        return NULL;
+    }
+    if (ctx->pending_exception_count >= ctx->pending_exception_capacity) {
+        s32 new_capacity;
+        u64 max_capacity = (u64) ((size_t) -1) / sizeof(PendingExceptionEdge);
+        if (ctx->pending_exception_capacity <= 0) {
+            new_capacity = 8;
+        } else {
+            if (ctx->pending_exception_capacity > 0x3fffffff) {
+                return NULL;
+            }
+            new_capacity = ctx->pending_exception_capacity * 2;
+        }
+        if ((u64) new_capacity > max_capacity) {
+            return NULL;
+        }
+        edge = (PendingExceptionEdge *) realloc(ctx->pending_exceptions,
+                                                 (size_t) new_capacity * sizeof(PendingExceptionEdge));
+        if (!edge) {
+            return NULL;
+        }
+        ctx->pending_exceptions = edge;
+        ctx->pending_exception_capacity = new_capacity;
+    }
+    edge = &ctx->pending_exceptions[ctx->pending_exception_count++];
+    edge->jump = NULL;
+    edge->dispatch_jump = NULL;
+    edge->ip = NULL;
+    edge->throw_type = -1;
+    edge->stack_adjust = 0;
+    edge->direct_dispatch = 0;
+    edge->needs_save = 0;
+    return edge;
+}
+
+static s32 _jit_queue_exception_dispatch(struct sljit_jump *jump) {
+    JitGenContext *ctx = jit_gen_context;
+    PendingExceptionEdge *edge = _jit_pending_exception_append(ctx);
+    if (!edge) {
+        return 0;
+    }
+    edge->jump = jump;
+    edge->dispatch_jump = NULL;
+    edge->ip = ctx->current_ip;
+    edge->throw_type = -1;
+    edge->stack_adjust = 0;
+    edge->direct_dispatch = 1;
+    edge->needs_save = 1;
+    return 1;
+}
 
 #undef VOID
 //------------------------  declare ----------------------------
@@ -107,8 +177,6 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 void _gen_jump_to_suspend_check(struct sljit_compiler *C, const u8 *branch_ip, s32 offset);
 
 void _gen_save_sp_ip(struct sljit_compiler *C);
-
-static void _gen_flush_hot_locals(struct sljit_compiler *C);
 
 //------------------------  jit util ----------------------------
 
@@ -288,6 +356,8 @@ static s32 _gen_tos_reserve(struct sljit_compiler *C, u8 datatype);
 
 static void _gen_tos_materialize(struct sljit_compiler *C, s32 idx);
 
+static void _gen_tos_push_ref(struct sljit_compiler *C, sljit_s32 src, sljit_sw srcw);
+
 static const u8 *_jit_runtime_pc(const u8 *jit_ip) {
     JitGenContext *ctx = jit_gen_context;
     if (!ctx || !jit_ip) {
@@ -303,7 +373,6 @@ static void _gen_save_sp_pc_at(struct sljit_compiler *C, const u8 *jit_ip) {
     _gen_sp_apply(C);
 
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_R0, SLJIT_R0, 0);
-    _gen_flush_hot_locals(C);
 
     // Publish the VM stack before a callout or safepoint so GC sees every root.
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK_SP);
@@ -364,14 +433,25 @@ static s32 _tos_sp_adj_bytes(void) {
 //------------------------  stack peek ----------------------------
 
 
+/* A numeric store invalidates the reference lane of every written slot. */
+static void _jit_clear_refs(struct sljit_compiler *C, sljit_s32 base, sljit_sw offset, s32 slots) {
+    for (s32 i = 0; i < slots; ++i) {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(base),
+                       offset + i * sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, rvalue),
+                       SLJIT_IMM, 0);
+    }
+}
+
 void _gen_stack_set_int(struct sljit_compiler *C, s32 offset, sljit_s32 src, sljit_sw srcw) {
     //sp[offset]->ivalue = v
     sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(REGISTER_SP), sizeof(StackEntry) * offset + _tos_sp_adj_bytes() + SLJIT_OFFSETOF(StackEntry, ivalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_SP, sizeof(StackEntry) * offset + _tos_sp_adj_bytes(), 1);
 }
 
 void _gen_stack_set_long(struct sljit_compiler *C, s32 offset, sljit_s32 src, sljit_sw srcw) {
     //sp[offset]->ivalue = v
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(REGISTER_SP), sizeof(StackEntry) * offset + _tos_sp_adj_bytes() + SLJIT_OFFSETOF(StackEntry, lvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_SP, sizeof(StackEntry) * offset + _tos_sp_adj_bytes(), 2);
 }
 
 void _gen_stack_set_ref(struct sljit_compiler *C, s32 offset, sljit_s32 src, sljit_sw srcw) {
@@ -382,11 +462,13 @@ void _gen_stack_set_ref(struct sljit_compiler *C, s32 offset, sljit_s32 src, slj
 void _gen_stack_set_float(struct sljit_compiler *C, s32 offset, sljit_s32 src, sljit_sw srcw) {
     //sp[offset]->fvalue = v
     sljit_emit_fop1(C, SLJIT_MOV_F32, SLJIT_MEM1(REGISTER_SP), sizeof(StackEntry) * offset + _tos_sp_adj_bytes() + SLJIT_OFFSETOF(StackEntry, fvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_SP, sizeof(StackEntry) * offset + _tos_sp_adj_bytes(), 1);
 }
 
 void _gen_stack_set_double(struct sljit_compiler *C, s32 offset, sljit_s32 src, sljit_sw srcw) {
     //sp[offset]->dvalue = v
     sljit_emit_fop1(C, SLJIT_MOV_F64, SLJIT_MEM1(REGISTER_SP), sizeof(StackEntry) * offset + _tos_sp_adj_bytes() + SLJIT_OFFSETOF(StackEntry, dvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_SP, sizeof(StackEntry) * offset + _tos_sp_adj_bytes(), 2);
 }
 
 void _gen_stack_peek_int(struct sljit_compiler *C, s32 offset, sljit_s32 dst, sljit_sw dstw) {
@@ -465,16 +547,30 @@ void _gen_stack_pop_ref(struct sljit_compiler *C, sljit_s32 dst, sljit_sw dstw) 
 
 //------------------------------  local var  ----------------------
 
+static sljit_s32 _jit_hot_local_register(s32 slot) {
+    switch (slot) {
+        case 0: return REGISTER_HOT_LOCAL0;
+        case 1: return REGISTER_HOT_LOCAL1;
+        default: return -1;
+    }
+}
+
+static s32 _jit_find_hot_local(s32 index) {
+    s32 i;
+    if (!jit_gen_context) return -1;
+    for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+        if (jit_gen_context->hot_local[i] == index) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 void _gen_local_get_int(struct sljit_compiler *C, s32 index, sljit_s32 dst, sljit_sw dstw) {
-    if (jit_gen_context) {
-        if (index == jit_gen_context->hot_local[0]) {
-            sljit_emit_op1(C, SLJIT_MOV_S32, dst, dstw, REGISTER_HOT_LOCAL0, 0);
-            return;
-        }
-        if (index == jit_gen_context->hot_local[1]) {
-            sljit_emit_op1(C, SLJIT_MOV_S32, dst, dstw, REGISTER_HOT_LOCAL1, 0);
-            return;
-        }
+    s32 slot = _jit_find_hot_local(index);
+    if (slot >= 0) {
+        sljit_emit_op1(C, SLJIT_MOV_S32, dst, dstw, _jit_hot_local_register(slot), 0);
+        return;
     }
     //dst=localvar[index].ivalue
     sljit_emit_op1(C, SLJIT_MOV_S32, dst, dstw, SLJIT_MEM1(REGISTER_LOCALVAR), sizeof(StackEntry) * index + SLJIT_OFFSETOF(LocalVarItem, ivalue));
@@ -491,34 +587,41 @@ void _gen_local_get_long(struct sljit_compiler *C, s32 index, sljit_s32 dst, slj
 }
 
 void _gen_local_set_int(struct sljit_compiler *C, s32 index, sljit_s32 src, sljit_sw srcw) {
-    if (jit_gen_context) {
-        if (index == jit_gen_context->hot_local[0]) {
-            sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL0, 0, src, srcw);
-            return;
-        }
-        if (index == jit_gen_context->hot_local[1]) {
-            sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL1, 0, src, srcw);
-            return;
-        }
+    s32 slot = _jit_find_hot_local(index);
+    if (slot >= 0) {
+        sljit_emit_op1(C, SLJIT_MOV_S32, _jit_hot_local_register(slot), 0, src, srcw);
+        return;
     }
     //localvar[index].ivalue = src
     sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(REGISTER_LOCALVAR), sizeof(LocalVarItem) * index + SLJIT_OFFSETOF(LocalVarItem, lvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_LOCALVAR, sizeof(LocalVarItem) * index, 1);
 }
 
-static void _gen_flush_hot_locals(struct sljit_compiler *C) {
-    if (!jit_gen_context) {
-        return;
-    }
-    if (jit_gen_context->hot_local[0] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * jit_gen_context->hot_local[0] + SLJIT_OFFSETOF(LocalVarItem, ivalue),
-                       REGISTER_HOT_LOCAL0, 0);
-    }
-    if (jit_gen_context->hot_local[1] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * jit_gen_context->hot_local[1] + SLJIT_OFFSETOF(LocalVarItem, ivalue),
-                       REGISTER_HOT_LOCAL1, 0);
-    }
+static s32 _gen_iinc_hot_local(struct sljit_compiler *C, s32 index, s32 increment) {
+    s32 slot = _jit_find_hot_local(index);
+    sljit_s32 reg;
+    if (slot < 0) return 0;
+    reg = _jit_hot_local_register(slot);
+    /* The local is already live in a saved JIT register.  JVM int addition
+     * wraps at 32 bits, so update the cached value directly without the
+     * load/add/copy sequence used by the generic local helpers. */
+    sljit_emit_op2(C, SLJIT_ADD32, reg, 0, reg, 0, SLJIT_IMM, increment);
+    return 1;
+}
+
+static void _gen_iinc_local(struct sljit_compiler *C, s32 index, s32 increment) {
+    sljit_sw offset;
+    if (_gen_iinc_hot_local(C, index, increment)) return;
+
+    /* SLJIT supports a 32-bit read/modify/write destination. On x86 this
+     * lowers to one memory-add instruction for non-cached locals; backends
+     * without a native memory RMW sequence can materialize it internally. */
+    offset = (sljit_sw) sizeof(LocalVarItem) * index
+             + SLJIT_OFFSETOF(LocalVarItem, ivalue);
+    sljit_emit_op2(C, SLJIT_ADD32,
+                   SLJIT_MEM1(REGISTER_LOCALVAR), offset,
+                   SLJIT_MEM1(REGISTER_LOCALVAR), offset,
+                   SLJIT_IMM, increment);
 }
 
 void _gen_local_set_ref(struct sljit_compiler *C, s32 index, sljit_s32 src, sljit_sw srcw) {
@@ -529,6 +632,7 @@ void _gen_local_set_ref(struct sljit_compiler *C, s32 index, sljit_s32 src, slji
 void _gen_local_set_long(struct sljit_compiler *C, s32 index, sljit_s32 src, sljit_sw srcw) {
     //localvar[index].lvalue = src
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(REGISTER_LOCALVAR), sizeof(LocalVarItem) * index + SLJIT_OFFSETOF(LocalVarItem, lvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_LOCALVAR, sizeof(LocalVarItem) * index, 2);
 }
 
 //------------------------------  load store  ----------------------
@@ -560,10 +664,10 @@ void _gen_a_store(struct sljit_compiler *C, s32 index) {
     //__refer v = pop_int(stack);
     //localvar_setRefer(runtime->localvar, index, v);
     _gen_stack_size_modify(C, -1);
-    //
-    //MUST process  returnaddress  , so can't : _gen_local_set_ref(C, index, SLJIT_R0, 0);
-    //localvar[index].rvalue = src
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(REGISTER_LOCALVAR), sizeof(LocalVarItem) * index + SLJIT_OFFSETOF(LocalVarItem, rvalue), SLJIT_MEM1(REGISTER_SP), sizeof(StackEntry) * 0 + _tos_sp_adj_bytes() + SLJIT_OFFSETOF(StackEntry, rvalue));
+    /* Keep the return-address bit pattern intact for jsr/ret bytecode too. */
+    _gen_local_set_ref(C, index, SLJIT_MEM1(REGISTER_SP),
+                       sizeof(StackEntry) * 0 + _tos_sp_adj_bytes()
+                           + SLJIT_OFFSETOF(StackEntry, rvalue));
 }
 
 void _gen_l_d_load(struct sljit_compiler *C, s32 index) {
@@ -594,6 +698,7 @@ void _gen_arr_load(struct sljit_compiler *C, s32 datatype) {
     // =====================================================================
     JitGenContext *ctx = jit_gen_context;
     sljit_s32 idx_reg = SLJIT_R1;
+    s32 cached_array = 0;
 
     if (ctx && ctx->tos.count > 0 && ctx->tos.v[ctx->tos.count - 1].datatype == DATATYPE_INT) {
         s32 idx = ctx->tos.count - 1;
@@ -607,25 +712,44 @@ void _gen_arr_load(struct sljit_compiler *C, s32 datatype) {
         _gen_stack_peek_int(C, 0, SLJIT_R1, 0);
     }
 
-    /* the throw blocks flush at compile time: deeper cached values must
-     * reach their slots on the normal path as well (consistency) */
-    _gen_tos_flush(C);
-
-    /* R0 = arr (top of the memory stack), index already in idx_reg */
-    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+    /* If both operands fit in the TOS cache, consume the array reference
+     * directly from its register. Keep the memory-stack path for all other
+     * shapes. The exceptional edge sees the already-consumed operands. */
+    if (ctx && ctx->tos.count > 0
+        && ctx->tos.v[ctx->tos.count - 1].datatype == DATATYPE_REFERENCE) {
+        s32 array_idx = ctx->tos.count - 1;
+        _gen_tos_materialize(C, array_idx);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                       ctx->tos.v[array_idx].reg, 0);
+        ctx->tos.count = array_idx;
+        _gen_stack_size_modify(C, -1);
+        cached_array = 1;
+        _gen_tos_flush(C);
+    } else {
+        /* Pending values must be visible to both the check and any exception
+         * construction on the cold edge. */
+        _gen_tos_flush(C);
+        _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+    }
     _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
-                                      SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, -1);
+                                      SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER,
+                                      cached_array ? 0 : -1);
     sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), (sljit_sw) JVM_ARRAY_LENGTH_OFFSET);
+    /* Unsigned index >= non-negative length catches both index < 0 and
+     * index >= length with one comparison. */
     _gen_exception_check_throw_handle(C, SLJIT_GREATER_EQUAL, idx_reg, 0, SLJIT_R2, 0,
-                                      JVM_EXCEPTION_ARRAYINDEXOUTOFBOUNDS, -1);
+                                      JVM_EXCEPTION_ARRAYINDEXOUTOFBOUNDS,
+                                      cached_array ? 0 : -1);
 
-    /* pop arr; elements are inline at arr + JVM_ARRAY_BODY_OFFSET */
-    _gen_stack_size_modify(C, -1);
+    /* The cached path already popped arr; elements are inline at arr + offset. */
+    if (!cached_array) {
+        _gen_stack_size_modify(C, -1);
+    }
     sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) JVM_ARRAY_BODY_OFFSET);
 
     if (datatype == DATATYPE_REFERENCE) {
         sljit_emit_op1(C, SLJIT_MOV, SLJIT_R0, 0, SLJIT_MEM2(SLJIT_R2, idx_reg), SLJIT_POINTER_SHIFT);
-        _gen_stack_push_ref(C, SLJIT_R0, 0);
+        _gen_tos_push_ref(C, SLJIT_R0, 0);
     } else {
         u8 cache_dt = (datatype == DATATYPE_LONG || datatype == DATATYPE_DOUBLE
                        || datatype == DATATYPE_FLOAT)
@@ -804,6 +928,32 @@ void _gen_arr_store(struct sljit_compiler *C, s32 datatype) {
 
 //------------------------------  arithmetic  ----------------------
 
+static void _gen_java_div(struct sljit_compiler *C, u8 datatype, sljit_s32 op) {
+    sljit_sw min_value = datatype == DATATYPE_INT
+                             ? (sljit_sw) (-2147483647 - 1)
+                             : (sljit_sw) LLONG_MIN;
+    struct sljit_jump *jump_not_min, *jump_not_minus_one, *jump_done;
+    struct sljit_label *label_normal, *label_done;
+
+    /* x86 idiv traps for MIN_VALUE / -1, while Java defines the wrapped
+     * MIN_VALUE quotient and a zero remainder. Bypass idiv only for this pair. */
+    jump_not_min = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
+                                 SLJIT_IMM, min_value);
+    jump_not_minus_one = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R1, 0,
+                                        SLJIT_IMM, -1);
+    if (op == SLJIT_DIVMOD_S32 || op == SLJIT_DIVMOD_SW) {
+        sljit_emit_op1(C, datatype == DATATYPE_INT ? SLJIT_MOV_S32 : SLJIT_MOV,
+                       SLJIT_R1, 0, SLJIT_IMM, 0);
+    }
+    jump_done = sljit_emit_jump(C, SLJIT_JUMP);
+    label_normal = sljit_emit_label(C);
+    sljit_emit_op0(C, op);
+    label_done = sljit_emit_label(C);
+    sljit_set_label(jump_not_min, label_normal);
+    sljit_set_label(jump_not_minus_one, label_normal);
+    sljit_set_label(jump_done, label_done);
+}
+
 void _gen_div_0_exception_check(struct sljit_compiler *C, sljit_s32 op) {
     // =====================================================================
     //    if (!value1) {
@@ -835,7 +985,7 @@ void _gen_arith_int_2op(struct sljit_compiler *C, sljit_s32 op) {
     ) {
         //check if div 0
 
-        sljit_emit_op0(C, op);
+        _gen_java_div(C, DATATYPE_INT, op);
     } else {
         sljit_emit_op2(C, op, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
     }
@@ -863,7 +1013,7 @@ void _gen_arith_long_2op(struct sljit_compiler *C, sljit_s32 op) {
     if (op == SLJIT_DIV_UW || op == SLJIT_DIV_SW || op == SLJIT_DIVMOD_UW || op == SLJIT_DIVMOD_SW
         || op == SLJIT_DIV_U32 || op == SLJIT_DIV_S32 || op == SLJIT_DIVMOD_U32 || op == SLJIT_DIVMOD_S32
     ) {
-        sljit_emit_op0(C, op);
+        _gen_java_div(C, DATATYPE_LONG, op);
     } else {
         //R0=R0+R1
         sljit_emit_op2(C, op, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
@@ -878,61 +1028,46 @@ void _gen_arith_long_2op(struct sljit_compiler *C, sljit_s32 op) {
 
 //------------------------------  cmp  ----------------------
 
-void _gen_icmp_op1(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 type) {
+/* unified Java conditional-branch emission (if<cond>, if_icmp<cond>,
+ * if_acmp<cond>, ifnull/ifnonnull): the branch offset is the s16 at ip+1
+ * and the taken path is registered in method->jump_2_pos for code_idx +
+ * offset, to be bound by the common pass after codegen.  reg1/reg2+arg2w
+ * are the sljit_emit_cmp operands.  Forward branches take the cmp result
+ * directly; backward branches invert the cmp to skip a safepoint-checked
+ * jump so suspend handling stays on the taken path only. */
+static void _jit_emit_cond_branch(struct sljit_compiler *C, MethodInfo *method, u8 *ip,
+                                  s32 code_idx, sljit_s32 type,
+                                  sljit_s32 reg1, sljit_s32 reg2, sljit_sw arg2w) {
     s32 offset = *((s16 *) (ip + 1));
-    s32 jumpto = code_idx + offset;
-    struct sljit_label *label = (__refer) pairlist_getl(method->pos_2_label, jumpto);
-    if (!label) {
-        jvm_printf("label not found %s.%s pc: %d\n", utf8_cstr(method->_this_class->name), utf8_cstr(method->name), code_idx);
+    s32 target = code_idx + offset;
+
+    if (offset >= 0) {
+        struct sljit_jump *jump = sljit_emit_cmp(C, type, reg1, 0, reg2, arg2w);
+        pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump, target);
+        return;
     }
 
+    /* backward: reversed cmp jumps over the taken path */
+    struct sljit_jump *jump_skip, *jump_away;
+    struct sljit_label *label_out;
+    jump_skip = sljit_emit_cmp(C, type ^ 1, reg1, 0, reg2, arg2w);
+    _gen_jump_to_suspend_check(C, ip, offset);
+    jump_away = sljit_emit_jump(C, SLJIT_JUMP);
+    pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, target);
+    label_out = sljit_emit_label(C);
+    sljit_set_label(jump_skip, label_out);
+}
+
+void _gen_icmp_op1(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 type) {
     _gen_stack_pop_int(C, SLJIT_R0, 0);
     /* the taken path must land with the physical SP already aligned */
     _gen_sp_apply(C);
-
-    struct sljit_jump *jump_true, *jump_out, *jump_away;
-    struct sljit_label *label_out, *label_true;
-    jump_true = sljit_emit_cmp(C, type, SLJIT_R0, 0, SLJIT_IMM, 0);
-    {
-        jump_out = sljit_emit_jump(C, SLJIT_JUMP);
-    }
-    label_true = sljit_emit_label(C);
-    {
-        // if R0 vs. 0 true
-        _gen_jump_to_suspend_check(C, ip, offset);
-        jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-        pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, code_idx + offset);
-    }
-    label_out = sljit_emit_label(C);
-    //
-    sljit_set_label(jump_out, label_out);
-    sljit_set_label(jump_true, label_true);
+    _jit_emit_cond_branch(C, method, ip, code_idx, type, SLJIT_R0, SLJIT_IMM, 0);
 }
 
 static void _gen_icmp_op2_regs(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 test_type) {
-    s32 offset = *((s16 *) (ip + 1));
-    s32 jumpto = code_idx + offset;
-    struct sljit_label *label = (__refer) pairlist_getl(method->pos_2_label, jumpto);
-    if (!label) {
-        jvm_printf("label not found %s.%s pc: %d\n", utf8_cstr(method->_this_class->name), utf8_cstr(method->name), code_idx);
-    }
-
     /* R0=value2(top), R1=value1(deeper): direct conditional jump */
-    struct sljit_jump *jump_if_true, *jump_out, *jump_away;
-    struct sljit_label *label_out, *label_true;
-    jump_if_true = sljit_emit_cmp(C, test_type, SLJIT_R1, 0, SLJIT_R0, 0);
-    {
-        jump_out = sljit_emit_jump(C, SLJIT_JUMP);
-    }
-    label_true = sljit_emit_label(C);
-    {
-        _gen_jump_to_suspend_check(C, ip, offset);
-        jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-        pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, code_idx + offset);
-    }
-    label_out = sljit_emit_label(C);
-    sljit_set_label(jump_if_true, label_true);
-    sljit_set_label(jump_out, label_out);
+    _jit_emit_cond_branch(C, method, ip, code_idx, test_type, SLJIT_R1, SLJIT_R0, 0);
 }
 
 void _gen_icmp_op2(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 test_type) {
@@ -944,34 +1079,8 @@ void _gen_icmp_op2(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 cod
 }
 
 void _gen_cmp_reg2(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 reg1, sljit_s32 reg2, sljit_s32 type) {
-    s32 offset = *((s16 *) (ip + 1));
-    s32 jumpto = code_idx + offset;
-    struct sljit_label *label = (__refer) pairlist_getl(method->pos_2_label, jumpto);
-    if (!label) {
-        jvm_printf("label not found %s.%s pc: %d\n", utf8_cstr(method->_this_class->name), utf8_cstr(method->name), code_idx);
-    }
-
-    struct sljit_jump *jump_out, *jump_if_true;
-    struct sljit_label *label_true, *label_out;
-    //flag_type : SLJIT_SET_SIG_LESS
-    sljit_emit_op2(C, SLJIT_SUB, reg1, 0, reg1, 0, reg2, 0);
-
-    //type  = SLJIT_EQUAL ...
-    //if R0 == 0 then jump to equ_0
-    jump_if_true = sljit_emit_cmp(C, type, reg1, 0, SLJIT_IMM, 0);
-    {
-        jump_out = sljit_emit_jump(C, SLJIT_JUMP);
-    }
-    label_true = sljit_emit_label(C);
-    {
-        _gen_jump_to_suspend_check(C, ip, offset);
-        struct sljit_jump *jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-        pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, jumpto);
-    }
-    label_out = sljit_emit_label(C);
-    //
-    sljit_set_label(jump_if_true, label_true);
-    sljit_set_label(jump_out, label_out);
+    /* only reference eq/ne reaches here: compare the pointers directly */
+    _jit_emit_cond_branch(C, method, ip, code_idx, type, reg1, reg2, 0);
 }
 
 
@@ -999,8 +1108,7 @@ void _gen_exception_new(struct sljit_compiler *C, s32 exception_type) {
     _gen_stack_push_ref(C, SLJIT_RETURN_REG, 0);
 }
 
-void _gen_exception_handle(struct sljit_compiler *C) {
-    _gen_save_sp_ip(C);
+static void _gen_exception_handle_saved(struct sljit_compiler *C) {
     //R0=stack,R1=runtime
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
@@ -1026,6 +1134,11 @@ void _gen_exception_handle(struct sljit_compiler *C) {
     sljit_set_label(jump_found_handle, label_found_handle);
 }
 
+void _gen_exception_handle(struct sljit_compiler *C) {
+    _gen_save_sp_ip(C);
+    _gen_exception_handle_saved(C);
+}
+
 /*
  * Unified dispatch for a helper/callee status sitting in RETURN_REG.
  * NORMAL is the fall-through (next bytecode).  EXCEPTION enters this
@@ -1035,25 +1148,26 @@ void _gen_exception_handle(struct sljit_compiler *C) {
  * status unchanged to this method's own caller.
  */
 void _gen_invoke_status_dispatch(struct sljit_compiler *C) {
-    struct sljit_jump *jump_nonnormal, *jump_exception, *jump_normal;
-    struct sljit_label *label_nonnormal, *label_exception, *label_normal;
+    struct sljit_jump *jump_normal, *jump_exception;
+    struct sljit_label *label_normal;
 
-    jump_nonnormal = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_RETURN_REG, 0,
-                                    SLJIT_IMM, RUNTIME_STATUS_NORMAL);
-    jump_normal = sljit_emit_jump(C, SLJIT_JUMP);
-
-    label_nonnormal = sljit_emit_label(C);
+    /* NORMAL is overwhelmingly common: branch to its continuation directly
+     * instead of taking a conditional miss followed by an unconditional
+     * branch around the slow status block. */
+    jump_normal = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                 SLJIT_IMM, RUNTIME_STATUS_NORMAL);
     jump_exception = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
                                     SLJIT_IMM, RUNTIME_STATUS_EXCEPTION);
-    /* fall through: ERROR / INTERRUPT */
+    /* ERROR / INTERRUPT: propagate unchanged. */
     sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
 
-    label_exception = sljit_emit_label(C);
-    _gen_exception_handle(C);
+    if (!_jit_queue_exception_dispatch(jump_exception)) {
+        struct sljit_label *label_exception = sljit_emit_label(C);
+        _gen_exception_handle(C);
+        sljit_set_label(jump_exception, label_exception);
+    }
 
     label_normal = sljit_emit_label(C);
-    sljit_set_label(jump_nonnormal, label_nonnormal);
-    sljit_set_label(jump_exception, label_exception);
     sljit_set_label(jump_normal, label_normal);
 }
 
@@ -1076,6 +1190,16 @@ void _gen_exception_check_throw_handle(struct sljit_compiler *C, sljit_s32 cmp, 
     struct sljit_jump *jump_true, *jump_out;
     struct sljit_label *label_out, *label_true;
     jump_true = sljit_emit_cmp(C, cmp, src1, srcw1, src2, srcw2);
+    {
+        PendingExceptionEdge *edge = _jit_pending_exception_append(jit_gen_context);
+        if (edge) {
+            edge->jump = jump_true;
+            edge->ip = jit_gen_context->current_ip;
+            edge->throw_type = throw_type;
+            edge->stack_adjust = stack_adjust;
+            return;
+        }
+    }
     {
         jump_out = sljit_emit_jump(C, SLJIT_JUMP);
     }
@@ -1108,8 +1232,7 @@ void _gen_jump_to_suspend_check(struct sljit_compiler *C, const u8 *branch_ip, s
         struct sljit_jump *jump_skip;
         struct sljit_label *label_skip;
 
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_THREADINFO);
-        sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JavaThreadInfo, suspend_count));
+        sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R1, 0, SLJIT_MEM1(REGISTER_THREADINFO), SLJIT_OFFSETOF(JavaThreadInfo, suspend_count));
         jump_skip = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
         {
             const u8 *safepoint_ip = NULL;
@@ -1236,12 +1359,13 @@ static void _gen_local_get_float(struct sljit_compiler *C, s32 index, sljit_s32 
 static void _gen_local_set_float(struct sljit_compiler *C, s32 index, sljit_s32 src, sljit_sw srcw) {
     sljit_emit_fop1(C, SLJIT_MOV_F32, SLJIT_MEM1(REGISTER_LOCALVAR),
                     sizeof(LocalVarItem) * index + SLJIT_OFFSETOF(LocalVarItem, fvalue), src, srcw);
+    _jit_clear_refs(C, REGISTER_LOCALVAR, sizeof(LocalVarItem) * index, 1);
 }
 
 //------------------------  TOS register cache  ----------------------------
 /*
- * Straight-line, basic-block-local caching of the top two numeric stack
- * values.  Invariants:
+ * Straight-line, basic-block-local caching of the top two numeric or
+ * reference stack values. Invariants:
  *  - Logical SP = REGISTER_SP + sp_pending * sizeof(StackEntry). Pushes
  *    and pops adjust the delta; stack helpers compensate their addresses.
  *    Control-flow boundaries apply the delta before paths split or merge.
@@ -1250,7 +1374,9 @@ static void _gen_local_set_float(struct sljit_compiler *C, s32 index, sljit_s32 
  *    handlers, fall-through after branches), at every opcode outside the
  *    cache-aware set (gate in gen_jit_bytecode_func) and inside
  *    _gen_save_sp_pc_at before anything publishes the frame.
- *  - References are never cached: the collector scans stack slots.
+ *  - Cached references are always materialized before a helper call,
+ *    exception edge, safepoint, or control-flow merge so the collector can
+ *    continue to scan the ordinary VM stack.
  *  - Int values in registers are kept sign-extended (32 bit canonical)
  *    so signed compares and conversions see the Java value.
  */
@@ -1289,6 +1415,8 @@ static void _gen_tos_store_one(struct sljit_compiler *C, const TosValue *v, s32 
     if (v->is_imm) {
         if (v->datatype == DATATYPE_LONG) {
             _gen_stack_set_long(C, -(above + 2), SLJIT_IMM, v->imm);
+        } else if (v->datatype == DATATYPE_REFERENCE) {
+            _gen_stack_set_ref(C, -(above + 1), SLJIT_IMM, v->imm);
         } else {
             _gen_stack_set_int(C, -(above + 1), SLJIT_IMM, v->imm);
         }
@@ -1300,6 +1428,8 @@ static void _gen_tos_store_one(struct sljit_compiler *C, const TosValue *v, s32 
         _gen_stack_set_double(C, -(above + 2), v->reg, 0);
     } else if (v->datatype == DATATYPE_LONG) {
         _gen_stack_set_long(C, -(above + 2), v->reg, 0);
+    } else if (v->datatype == DATATYPE_REFERENCE) {
+        _gen_stack_set_ref(C, -(above + 1), v->reg, 0);
     } else {
         _gen_stack_set_int(C, -(above + 1), v->reg, 0);
     }
@@ -1335,7 +1465,8 @@ static void _gen_tos_materialize(struct sljit_compiler *C, s32 idx) {
     if (!v->is_imm) {
         return;
     }
-    sljit_emit_op1(C, v->datatype == DATATYPE_LONG ? SLJIT_MOV : SLJIT_MOV_S32,
+    sljit_emit_op1(C, v->datatype == DATATYPE_REFERENCE ? SLJIT_MOV_P
+                       : v->datatype == DATATYPE_LONG ? SLJIT_MOV : SLJIT_MOV_S32,
                    v->reg, 0, SLJIT_IMM, v->imm);
     v->is_imm = 0;
 }
@@ -1367,6 +1498,18 @@ static void _gen_tos_push_imm(struct sljit_compiler *C, u8 datatype, sljit_sw va
     _gen_stack_size_modify(C, _tos_slots(datatype));
 }
 
+static void _gen_tos_push_ref(struct sljit_compiler *C, sljit_s32 src, sljit_sw srcw) {
+    s32 idx = _gen_tos_reserve(C, DATATYPE_REFERENCE);
+    TosValue *v = &jit_gen_context->tos.v[idx];
+    if (src == SLJIT_IMM) {
+        v->is_imm = 1;
+        v->imm = srcw;
+    } else {
+        sljit_emit_op1(C, SLJIT_MOV_P, v->reg, 0, src, srcw);
+    }
+    _gen_stack_size_modify(C, 1);
+}
+
 static void _gen_tos_push_fconst32(struct sljit_compiler *C, f32 value) {
     s32 idx = _gen_tos_reserve(C, DATATYPE_FLOAT);
     sljit_emit_fset32(C, jit_gen_context->tos.v[idx].reg, value);
@@ -1385,6 +1528,9 @@ static void _gen_tos_load_local(struct sljit_compiler *C, u8 datatype, s32 index
     switch (datatype) {
         case DATATYPE_INT:
             _gen_local_get_int(C, index, reg, 0);
+            break;
+        case DATATYPE_REFERENCE:
+            _gen_local_get_ref(C, index, reg, 0);
             break;
         case DATATYPE_LONG:
             _gen_local_get_long(C, index, reg, 0);
@@ -1405,6 +1551,9 @@ static void _tos_peek_load(struct sljit_compiler *C, u8 datatype, s32 offset, sl
         case DATATYPE_INT:
             _gen_stack_peek_int(C, offset, reg, 0);
             break;
+        case DATATYPE_REFERENCE:
+            _gen_stack_peek_ref(C, offset, reg, 0);
+            break;
         case DATATYPE_LONG:
             _gen_stack_peek_long(C, offset, reg, 0);
             break;
@@ -1415,6 +1564,56 @@ static void _tos_peek_load(struct sljit_compiler *C, u8 datatype, s32 offset, sl
             _gen_stack_peek_double(C, offset, reg, 0);
             break;
     }
+}
+
+/* Preserve active-use class initialization semantics without running
+ * <clinit> while compiling. The runtime helper handles the initialized case. */
+static void _jit_emit_clinit_call(struct sljit_compiler *C, JClass *clazz) {
+    JitGenContext *ctx = jit_gen_context;
+    TosCache saved_tos;
+    s32 saved_pending;
+    s32 i, above;
+
+    if (!clazz || class_is_initialized(clazz) || !ctx) {
+        return;
+    }
+
+    saved_tos = ctx->tos;
+    saved_pending = ctx->sp_pending;
+    /* The helper may initialize the class, run Java code, or raise an
+     * exception, so publish and restore the complete VM state around it. */
+    _gen_save_sp_ip(C);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) clazz);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0,
+                   SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+    sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(32, P, P),
+                     SLJIT_IMM, SLJIT_FUNC_ADDR(class_clinit));
+    _gen_load_sp_ip(C);
+    /* An exceptional return has a throwable above the published operands.
+     * Dispatch it before restoring the normal-path SP and cached values. */
+    _gen_invoke_status_dispatch(C);
+
+    /* The helper returned the fully published logical SP. Recreate the
+     * lagging base expected by SP-relative TOS helpers on the normal path. */
+    if (saved_pending != 0) {
+        sljit_emit_op2(C, SLJIT_SUB, REGISTER_SP, 0, REGISTER_SP, 0,
+                       SLJIT_IMM, (sljit_sw) saved_pending * sizeof(StackEntry));
+    }
+    ctx->tos = saved_tos;
+    ctx->sp_pending = saved_pending;
+    above = 0;
+    for (i = saved_tos.count - 1; i >= 0; i--) {
+        const TosValue *value = &saved_tos.v[i];
+        if (!value->is_imm) {
+            _tos_peek_load(C, value->datatype,
+                           -(above + value->slots), value->reg);
+        }
+        above += value->slots;
+    }
+
+#if !(defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64)
+    sljit_emit_op0(C, SLJIT_MEMORY_BARRIER);
+#endif
 }
 
 /*
@@ -1555,7 +1754,7 @@ static s32 _gen_tos_prepare_unary(struct sljit_compiler *C, u8 src_dt, u8 dst_dt
     return idx;
 }
 
-/* istore/lstore/fstore/dstore straight out of the cache when the type
+/* local stores straight out of the cache when the type
  * matches; returns 0 when the caller must flush and use the memory path */
 static s32 _gen_tos_try_store_local(struct sljit_compiler *C, u8 datatype, s32 index) {
     JitGenContext *ctx = jit_gen_context;
@@ -1572,6 +1771,8 @@ static s32 _gen_tos_try_store_local(struct sljit_compiler *C, u8 datatype, s32 i
     if (v->is_imm) {
         if (datatype == DATATYPE_LONG) {
             _gen_local_set_long(C, index, SLJIT_IMM, v->imm);
+        } else if (datatype == DATATYPE_REFERENCE) {
+            _gen_local_set_ref(C, index, SLJIT_IMM, v->imm);
         } else {
             _gen_local_set_int(C, index, SLJIT_IMM, v->imm);
         }
@@ -1583,6 +1784,9 @@ static s32 _gen_tos_try_store_local(struct sljit_compiler *C, u8 datatype, s32 i
             case DATATYPE_LONG:
                 _gen_local_set_long(C, index, v->reg, 0);
                 break;
+            case DATATYPE_REFERENCE:
+                _gen_local_set_ref(C, index, v->reg, 0);
+                break;
             case DATATYPE_FLOAT:
                 _gen_local_set_float(C, index, v->reg, 0);
                 break;
@@ -1590,6 +1794,7 @@ static s32 _gen_tos_try_store_local(struct sljit_compiler *C, u8 datatype, s32 i
                 sljit_emit_fop1(C, SLJIT_MOV_F64, SLJIT_MEM1(REGISTER_LOCALVAR),
                                 sizeof(LocalVarItem) * index + SLJIT_OFFSETOF(LocalVarItem, lvalue),
                                 v->reg, 0);
+                _jit_clear_refs(C, REGISTER_LOCALVAR, sizeof(LocalVarItem) * index, 2);
                 break;
         }
     }
@@ -1603,16 +1808,7 @@ static s32 _gen_tos_try_store_local(struct sljit_compiler *C, u8 datatype, s32 i
 static void _gen_tos_if1(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s32 code_idx, sljit_s32 type) {
     JitGenContext *ctx = jit_gen_context;
     if (ctx && ctx->tos.count > 0 && ctx->tos.v[ctx->tos.count - 1].datatype == DATATYPE_INT) {
-        s32 offset = *((s16 *) (ip + 1));
-        s32 jumpto = code_idx + offset;
-        struct sljit_label *label = (__refer) pairlist_getl(method->pos_2_label, jumpto);
-        struct sljit_jump *jump_true, *jump_out, *jump_away;
-        struct sljit_label *label_out, *label_true;
         sljit_s32 reg;
-
-        if (!label) {
-            jvm_printf("label not found %s.%s pc: %d\n", utf8_cstr(method->_this_class->name), utf8_cstr(method->name), code_idx);
-        }
         reg = ctx->tos.v[ctx->tos.count - 1].reg;
         _gen_tos_materialize(C, ctx->tos.count - 1);
         ctx->tos.count--;
@@ -1622,21 +1818,7 @@ static void _gen_tos_if1(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s
          * before the jump */
         _gen_tos_flush(C);
 
-        jump_true = sljit_emit_cmp(C, type, reg, 0, SLJIT_IMM, 0);
-        {
-            jump_out = sljit_emit_jump(C, SLJIT_JUMP);
-        }
-        label_true = sljit_emit_label(C);
-        {
-            // if reg vs. 0 true
-            _gen_jump_to_suspend_check(C, ip, offset);
-            jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-            pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, code_idx + offset);
-        }
-        label_out = sljit_emit_label(C);
-        //
-        sljit_set_label(jump_out, label_out);
-        sljit_set_label(jump_true, label_true);
+        _jit_emit_cond_branch(C, method, ip, code_idx, type, reg, SLJIT_IMM, 0);
     } else {
         _gen_tos_flush(C);
         _gen_icmp_op1(C, method, ip, code_idx, type);
@@ -1648,50 +1830,113 @@ static void _gen_tos_if2(struct sljit_compiler *C, MethodInfo *method, u8 *ip, s
     JitGenContext *ctx = jit_gen_context;
     if (ctx && ctx->tos.count == 2
         && ctx->tos.v[0].datatype == DATATYPE_INT && ctx->tos.v[1].datatype == DATATYPE_INT) {
-        s32 offset = *((s16 *) (ip + 1));
-        s32 jumpto = code_idx + offset;
-        struct sljit_label *label = (__refer) pairlist_getl(method->pos_2_label, jumpto);
-        struct sljit_jump *jump_if_true, *jump_out, *jump_away;
-        struct sljit_label *label_out, *label_true;
-
-        if (!label) {
-            jvm_printf("label not found %s.%s pc: %d\n", utf8_cstr(method->_this_class->name), utf8_cstr(method->name), code_idx);
+        sljit_s32 r1 = ctx->tos.v[0].reg;
+        sljit_s32 r2;
+        sljit_sw r2w = 0;
+        _gen_tos_materialize(C, 0);
+        if (ctx->tos.v[1].is_imm) {
+            r2 = SLJIT_IMM;
+            r2w = ctx->tos.v[1].imm;
+        } else {
+            _gen_tos_materialize(C, 1);
+            r2 = ctx->tos.v[1].reg;
         }
-        {
-            sljit_s32 r1 = ctx->tos.v[0].reg;
-            sljit_s32 r2;
-            sljit_sw r2w = 0;
-            _gen_tos_materialize(C, 0);
-            if (ctx->tos.v[1].is_imm) {
-                r2 = SLJIT_IMM;
-                r2w = ctx->tos.v[1].imm;
-            } else {
-                _gen_tos_materialize(C, 1);
-                r2 = ctx->tos.v[1].reg;
-            }
-            ctx->tos.count = 0;
-            _gen_stack_size_modify(C, -2);
-            _gen_tos_flush(C);
+        ctx->tos.count = 0;
+        _gen_stack_size_modify(C, -2);
+        _gen_tos_flush(C);
 
-            jump_if_true = sljit_emit_cmp(C, test_type, r1, 0, r2, r2w);
-            {
-                jump_out = sljit_emit_jump(C, SLJIT_JUMP);
-            }
-            label_true = sljit_emit_label(C);
-            {
-                _gen_jump_to_suspend_check(C, ip, offset);
-                jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-                pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, code_idx + offset);
-            }
-            label_out = sljit_emit_label(C);
-            sljit_set_label(jump_if_true, label_true);
-            sljit_set_label(jump_out, label_out);
-            (void) label;
-        }
+        _jit_emit_cond_branch(C, method, ip, code_idx, test_type, r1, r2, r2w);
     } else {
         _gen_tos_flush(C);
         _gen_icmp_op2(C, method, ip, code_idx, test_type);
     }
+}
+
+static s32 _gen_tos_try_dup(struct sljit_compiler *C) {
+    JitGenContext *ctx = jit_gen_context;
+    TosValue original;
+    TosValue *copy;
+    s32 idx;
+    if (!ctx || ctx->tos.count <= 0
+        || ctx->tos.v[ctx->tos.count - 1].slots != 1) {
+        return 0;
+    }
+    original = ctx->tos.v[ctx->tos.count - 1];
+    idx = _gen_tos_reserve(C, original.datatype);
+    copy = &ctx->tos.v[idx];
+    if (original.is_imm) {
+        copy->is_imm = 1;
+        copy->imm = original.imm;
+    } else if (original.datatype == DATATYPE_FLOAT) {
+        sljit_emit_fop1(C, SLJIT_MOV_F32, copy->reg, 0, original.reg, 0);
+    } else {
+        sljit_emit_op1(C, original.datatype == DATATYPE_REFERENCE ? SLJIT_MOV_P : SLJIT_MOV_S32,
+                       copy->reg, 0, original.reg, 0);
+    }
+    _gen_stack_size_modify(C, 1);
+    return 1;
+}
+
+static s32 _gen_tos_try_pop(struct sljit_compiler *C, s32 slots) {
+    JitGenContext *ctx = jit_gen_context;
+    s32 count;
+    if (!ctx || ctx->tos.count <= 0) return 0;
+    count = ctx->tos.count;
+    if (slots == 1) {
+        if (ctx->tos.v[count - 1].slots != 1) return 0;
+        ctx->tos.count--;
+        _gen_stack_size_modify(C, -1);
+        return 1;
+    }
+    if (ctx->tos.v[count - 1].slots == 2) {
+        ctx->tos.count--;
+        _gen_stack_size_modify(C, -2);
+        return 1;
+    }
+    if (count >= 2 && ctx->tos.v[count - 2].slots == 1
+        && ctx->tos.v[count - 1].slots == 1) {
+        ctx->tos.count -= 2;
+        _gen_stack_size_modify(C, -2);
+        return 1;
+    }
+    return 0;
+}
+
+static s32 _gen_tos_ifnull(struct sljit_compiler *C, MethodInfo *method,
+                           u8 *ip, s32 code_idx, sljit_s32 test_type) {
+    JitGenContext *ctx = jit_gen_context;
+    sljit_s32 reg;
+    if (!ctx || ctx->tos.count <= 0
+        || ctx->tos.v[ctx->tos.count - 1].datatype != DATATYPE_REFERENCE) {
+        return 0;
+    }
+    reg = ctx->tos.v[ctx->tos.count - 1].reg;
+    _gen_tos_materialize(C, ctx->tos.count - 1);
+    ctx->tos.count--;
+    _gen_stack_size_modify(C, -1);
+    _gen_tos_flush(C);
+    _jit_emit_cond_branch(C, method, ip, code_idx, test_type, reg, SLJIT_IMM, 0);
+    return 1;
+}
+
+static s32 _gen_tos_if_acmp(struct sljit_compiler *C, MethodInfo *method,
+                            u8 *ip, s32 code_idx, sljit_s32 test_type) {
+    JitGenContext *ctx = jit_gen_context;
+    sljit_s32 lower, top;
+    if (!ctx || ctx->tos.count != 2
+        || ctx->tos.v[0].datatype != DATATYPE_REFERENCE
+        || ctx->tos.v[1].datatype != DATATYPE_REFERENCE) {
+        return 0;
+    }
+    lower = ctx->tos.v[0].reg;
+    top = ctx->tos.v[1].reg;
+    _gen_tos_materialize(C, 0);
+    _gen_tos_materialize(C, 1);
+    ctx->tos.count = 0;
+    _gen_stack_size_modify(C, -2);
+    _gen_tos_flush(C);
+    _jit_emit_cond_branch(C, method, ip, code_idx, test_type, top, lower, 0);
+    return 1;
 }
 
 /*
@@ -1808,71 +2053,51 @@ static s32 _gen_fused_cmp_if(struct sljit_compiler *C, MethodInfo *method, u8 *i
     return 1;
 }
 
-static s32 _jit_try_emit_i2local_idiv_store(struct sljit_compiler *C, MethodInfo *method, CodeAttribute *ca, s32 code_idx, const u8 *ip, const u8 *end, s32 *consumed) {
+/* Fuse local/local integer arithmetic with its following istore. The
+ * operation has no observable intermediate stack state and cannot throw;
+ * using scratch registers avoids pushing both operands through the TOS cache. */
+static s32 _jit_try_emit_i2local_binary_store(struct sljit_compiler *C,
+                                              MethodInfo *method,
+                                              CodeAttribute *ca,
+                                              s32 code_idx,
+                                              const u8 *ip,
+                                              const u8 *end,
+                                              s32 *consumed) {
     s32 idx_a, idx_b, idx_c, len_a, len_b, len_c;
+    sljit_s32 op;
     const u8 *p = ip;
+
     if (!_jit_match_iload(p, end, &idx_a, &len_a)) return 0;
     p += len_a;
     if (!_jit_match_iload(p, end, &idx_b, &len_b)) return 0;
     p += len_b;
-    if (p >= end || *p != op_idiv) return 0;
-    p += 1;
-    if (!_jit_match_istore(p, end, &idx_c, &len_c)) return 0;
-
-    *consumed = len_a + len_b + 1 + len_c;
-    if (!_jit_fusion_range_safe(method, ca, code_idx, *consumed)) return 0;
-
-    /* this peephole starts at an iload, so the TOS cache may hold live
-     * values; the div-by-zero cold block flushes them at COMPILE time
-     * via _gen_save_sp_pc_at, and those stores would only execute on
-     * the throw path.  Flush here so the normal path sees them too. */
-    _gen_tos_flush(C);
-
-    _gen_local_get_int(C, idx_a, SLJIT_R0, 0);
-    _gen_local_get_int(C, idx_b, SLJIT_R1, 0);
-    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0, JVM_EXCEPTION_ARRITHMETIC, 0);
-    sljit_emit_op0(C, SLJIT_DIV_S32);
-    _gen_local_set_int(C, idx_c, SLJIT_R0, 0);
-
-    return 1;
-}
-
-static s32 _jit_try_emit_i2local_irem_store(struct sljit_compiler *C, MethodInfo *method, CodeAttribute *ca, s32 code_idx, const u8 *ip, const u8 *end, s32 *consumed) {
-    s32 idx_a, idx_b, idx_c, len_a, len_b, len_c;
-    const u8 *p = ip;
-    if (!_jit_match_iload(p, end, &idx_a, &len_a)) return 0;
-    p += len_a;
-    if (!_jit_match_iload(p, end, &idx_b, &len_b)) return 0;
-    p += len_b;
-    if (p >= end || *p != op_irem) return 0;
-    p += 1;
-    if (!_jit_match_istore(p, end, &idx_c, &len_c)) return 0;
-
-    *consumed = len_a + len_b + 1 + len_c;
-    if (!_jit_fusion_range_safe(method, ca, code_idx, *consumed)) return 0;
-
-    /* same cold-block flush hazard as the idiv fusion above */
-    _gen_tos_flush(C);
-
-    _gen_local_get_int(C, idx_a, SLJIT_R0, 0);
-    _gen_local_get_int(C, idx_b, SLJIT_R1, 0);
-    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0, JVM_EXCEPTION_ARRITHMETIC, 0);
-    sljit_emit_op0(C, SLJIT_DIVMOD_S32);
-    _gen_local_set_int(C, idx_c, SLJIT_R1, 0);
-
-    return 1;
-}
-
-/*
- * The dual TOS register cache covers all constant/load/arithmetic/branch
- * sequences, so the only remaining peephole is the div/rem local fusion
- * (its divide-by-zero throw needs the operands on the stack).
- */
-static s32 _jit_try_emit_fusion_peephole(struct sljit_compiler *C, MethodInfo *method, CodeAttribute *ca, s32 code_idx, const u8 *ip, const u8 *end, s32 *consumed) {
-    if (_jit_try_emit_i2local_idiv_store(C, method, ca, code_idx, ip, end, consumed)) {
-        return 1;
+    if (p >= end) return 0;
+    switch (*p++) {
+        case op_iadd: op = SLJIT_ADD; break;
+        case op_isub: op = SLJIT_SUB; break;
+        case op_imul: op = SLJIT_MUL; break;
+        case op_iand: op = SLJIT_AND; break;
+        case op_ior:  op = SLJIT_OR; break;
+        case op_ixor: op = SLJIT_XOR; break;
+        default: return 0;
     }
-    if (_jit_try_emit_i2local_irem_store(C, method, ca, code_idx, ip, end, consumed)) {
+    if (!_jit_match_istore(p, end, &idx_c, &len_c)) return 0;
+
+    *consumed = len_a + len_b + 1 + len_c;
+    if (!_jit_fusion_range_safe(method, ca, code_idx, *consumed)) return 0;
+
+    _gen_local_get_int(C, idx_a, SLJIT_R0, 0);
+    _gen_local_get_int(C, idx_b, SLJIT_R1, 0);
+    sljit_emit_op2(C, op, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R1, 0);
+    /* Match the ordinary int arithmetic path: Java int results are
+     * canonical sign-extended 32-bit values on 64-bit hosts. */
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_R0, 0);
+    _gen_local_set_int(C, idx_c, SLJIT_R0, 0);
+    return 1;
+}
+
+static s32 _jit_try_emit_fusion_peephole(struct sljit_compiler *C, MethodInfo *method, CodeAttribute *ca, s32 code_idx, const u8 *ip, const u8 *end, s32 *consumed) {
+    if (_jit_try_emit_i2local_binary_store(C, method, ca, code_idx, ip, end, consumed)) {
         return 1;
     }
     return 0;
@@ -1880,43 +2105,35 @@ static s32 _jit_try_emit_fusion_peephole(struct sljit_compiler *C, MethodInfo *m
 
 static FieldInfo *_jit_compile_resolve_field(JClass *clazz, Runtime *runtime, u16 idx) {
     ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-    FieldInfo *fi = cfr->fieldInfo;
+    FieldInfo *fi = field_ref_load(cfr);
     if (!fi) {
         fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        if (fi) {
-            cfr->fieldInfo = fi;
-        }
+        field_ref_publish(cfr, fi);
     }
     return fi;
 }
 
-static void _jit_emit_field_ptr(struct sljit_compiler *C, sljit_s32 this_reg, FieldInfo *fi) {
-    //fields are inline: address = this + JVM_OBJECT_BODY_OFFSET + offset_instance
-    sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, this_reg, 0,
-                   SLJIT_IMM, (sljit_sw) (JVM_OBJECT_BODY_OFFSET + fi->offset_instance));
-}
-
 static void _jit_emit_load_instance_field(struct sljit_compiler *C, FieldInfo *fi, sljit_s32 this_reg, sljit_s32 dst_reg) {
-    _jit_emit_field_ptr(C, this_reg, fi);
+    sljit_sw offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
     if (fi->isrefer) {
-        sljit_emit_op1(C, SLJIT_MOV_P, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
     } else {
         switch (fi->datatype_bytes) {
             case 1:
-                sljit_emit_op1(C, SLJIT_MOV_S8, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                sljit_emit_op1(C, SLJIT_MOV_S8, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
                 break;
             case 2:
                 if (fi->datatype_idx == DATATYPE_JCHAR) {
-                    sljit_emit_op1(C, SLJIT_MOV_U16, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                    sljit_emit_op1(C, SLJIT_MOV_U16, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
                 } else {
-                    sljit_emit_op1(C, SLJIT_MOV_S16, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                    sljit_emit_op1(C, SLJIT_MOV_S16, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
                 }
                 break;
             case 4:
-                sljit_emit_op1(C, SLJIT_MOV_S32, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                sljit_emit_op1(C, SLJIT_MOV_S32, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
                 break;
             case 8:
-                sljit_emit_op1(C, SLJIT_MOV, dst_reg, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                sljit_emit_op1(C, SLJIT_MOV, dst_reg, 0, SLJIT_MEM1(this_reg), offset);
                 break;
             default:
                 break;
@@ -1925,26 +2142,26 @@ static void _jit_emit_load_instance_field(struct sljit_compiler *C, FieldInfo *f
 }
 
 static void _jit_emit_store_instance_field(struct sljit_compiler *C, FieldInfo *fi, sljit_s32 this_reg, sljit_s32 val_reg) {
-    _jit_emit_field_ptr(C, this_reg, fi);
+    sljit_sw offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
     if (fi->isrefer) {
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(this_reg), offset, val_reg, 0);
     } else {
         switch (fi->datatype_bytes) {
             case 1:
-                sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+                sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_MEM1(this_reg), offset, val_reg, 0);
                 break;
             case 2:
                 if (fi->datatype_idx == DATATYPE_JCHAR) {
-                    sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_MEM1(this_reg), offset, val_reg, 0);
                 } else {
-                    sljit_emit_op1(C, SLJIT_MOV_S16, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_S16, SLJIT_MEM1(this_reg), offset, val_reg, 0);
                 }
                 break;
             case 4:
-                sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+                sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(this_reg), offset, val_reg, 0);
                 break;
             case 8:
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), 0, val_reg, 0);
+                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(this_reg), offset, val_reg, 0);
                 break;
             default:
                 break;
@@ -2051,9 +2268,6 @@ static s32 _jit_try_emit_getfield_ireturn(struct sljit_compiler *C, MethodInfo *
     if (!fi || !_jit_getter_return_matches_field(ip[4], fi)) {
         return 0;
     }
-    if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-        class_clinit(fi->_this_class, runtime);
-    }
     _gen_local_get_ref(C, 0, SLJIT_R0, 0);
     _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, 0);
     _jit_emit_load_instance_field(C, fi, SLJIT_R0, SLJIT_R0);
@@ -2078,9 +2292,6 @@ static s32 _jit_try_emit_putfield_return(struct sljit_compiler *C, MethodInfo *m
     fi = _jit_compile_resolve_field(clazz, runtime, idx);
     if (!fi || !_jit_setter_load_matches_field(ip[1], fi)) {
         return 0;
-    }
-    if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-        class_clinit(fi->_this_class, runtime);
     }
     _gen_local_get_ref(C, 0, SLJIT_R0, 0);
     _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, 0);
@@ -2221,6 +2432,7 @@ static s32 _jit_try_emit_accessor_invoke(struct sljit_compiler *C, JClass *clazz
     ConstantMethodRef *cmr = class_get_constant_method_ref(clazz, idx);
     JitAccessorInfo accessor;
     s32 receiver_offset;
+    s32 target_is_final;
     struct sljit_jump *jump_slow = NULL;
     struct sljit_jump *jump_slow_no_vtable = NULL;
     struct sljit_jump *jump_done;
@@ -2230,12 +2442,11 @@ static s32 _jit_try_emit_accessor_invoke(struct sljit_compiler *C, JClass *clazz
     if (!cmr || !_jit_resolve_accessor(cmr->methodInfo, runtime, &accessor)) {
         return 0;
     }
-    if (is_virtual && accessor.method->_vtable_index < 0) {
+    target_is_final = (accessor.method->access_flags & ACC_FINAL)
+                      || (cmr->symbolic_owner
+                          && (cmr->symbolic_owner->cff.access_flags & ACC_FINAL));
+    if (is_virtual && !target_is_final && accessor.method->_vtable_index < 0) {
         return 0;
-    }
-
-    if (accessor.field->_this_class->status < CLASS_STATUS_CLINITED) {
-        class_clinit(accessor.field->_this_class, runtime);
     }
 
     receiver_offset = -1 - cmr->para_slots;
@@ -2244,7 +2455,7 @@ static s32 _jit_try_emit_accessor_invoke(struct sljit_compiler *C, JClass *clazz
                                       SLJIT_IMM, 0,
                                       JVM_EXCEPTION_NULLPOINTER, 0);
 
-    if (!is_virtual) {
+    if (!is_virtual || target_is_final) {
         _jit_emit_accessor_fast_path(C, cmr, &accessor);
         return 1;
     }
@@ -2305,15 +2516,173 @@ static s32 _jit_try_emit_accessor_invoke(struct sljit_compiler *C, JClass *clazz
  *   computed at run time.  Slow path is the invokevirtual() C helper.
  */
 
-/* Bound the emitted interface-row walk; larger closures use the C helper. */
-#define JIT_ITABLE_SCAN_MAX 64
-
 static s32 _jit_direct_call_target_ok(MethodInfo *m) {
     if (!m || !m->converted_code || m->is_native
         || m->is_sync || (m->access_flags & ACC_SYNCHRONIZED)) {
         return 0;
     }
     return 1;
+}
+
+/* A failed compilation is terminal for this CodeAttribute. Do not emit the
+ * large guarded JIT-to-JIT sequence for a statically bound target that can
+ * only ever take its generic fallback. */
+static s32 _jit_static_direct_call_target_ok(MethodInfo *m) {
+    return _jit_direct_call_target_ok(m)
+           && m->converted_code->jit.state != JIT_GEN_ERROR;
+}
+
+static s32 _jit_direct_return_is_reference(MethodInfo *m) {
+    utf8_char first;
+    if (!m || !m->returnType || m->returnType->length <= 0) {
+        return -1;
+    }
+    first = utf8_char_at(m->returnType, 0);
+    if (first == 'L' || first == '[') {
+        return 1;
+    }
+    if (first == 'B' || first == 'C' || first == 'F' || first == 'I'
+        || first == 'S' || first == 'Z') {
+        return 0;
+    }
+    return -1;
+}
+
+static void _jit_emit_direct_call_result(struct sljit_compiler *C, MethodInfo *m) {
+    if (m->return_slots == 1) {
+        s32 is_reference = _jit_direct_return_is_reference(m);
+        if (is_reference == 1) {
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0,
+                           SLJIT_MEM1(REGISTER_SP),
+                           SLJIT_OFFSETOF(StackEntry, rvalue) - (sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
+        } else if (is_reference == 0) {
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                           SLJIT_MEM1(REGISTER_SP), -(sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+        } else {
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                           SLJIT_MEM1(REGISTER_SP), -(sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0,
+                           SLJIT_MEM1(REGISTER_SP),
+                           SLJIT_OFFSETOF(StackEntry, rvalue) - (sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
+        }
+    } else if (m->return_slots == 2) {
+        sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                       SLJIT_MEM1(REGISTER_SP), -(sljit_sw) (2 * (s32) sizeof(StackEntry)));
+        sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                       SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                       sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+    }
+
+    sljit_emit_op2(C, SLJIT_ADD, REGISTER_SP, 0, SLJIT_R1, 0,
+                   SLJIT_IMM, (sljit_sw) (m->return_slots * (s32) sizeof(StackEntry)));
+    /* The C native-call path keeps RuntimeStack.sp as the published source
+     * of truth after the helper returns. Publish the caller-shaped SP too. */
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                   SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK_SP);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0), 0, REGISTER_SP, 0);
+}
+
+/* Shape a JIT callee's result using the caller's preserved operand SP.
+ * SLJIT saved registers are callee-preserved, so S0 still points just past
+ * the invocation arguments when the child returns. This avoids reloading
+ * child->localvar to recover the same base address. */
+static void _jit_emit_jit_call_result(struct sljit_compiler *C, MethodInfo *m,
+                                      s32 arg_slots, sljit_s32 child_sp_reg) {
+    sljit_sw arg_bytes = (sljit_sw) arg_slots * (sljit_sw) sizeof(StackEntry);
+    sljit_sw return_bytes = (sljit_sw) m->return_slots * (sljit_sw) sizeof(StackEntry);
+
+    if (arg_bytes) {
+        sljit_emit_op2(C, SLJIT_SUB, SLJIT_R1, 0, REGISTER_SP, 0,
+                       SLJIT_IMM, arg_bytes);
+    } else {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, REGISTER_SP, 0);
+    }
+
+    if (m->return_slots == 1) {
+        s32 is_reference = _jit_direct_return_is_reference(m);
+        if (is_reference == 1) {
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0,
+                           SLJIT_MEM1(child_sp_reg),
+                           SLJIT_OFFSETOF(StackEntry, rvalue)
+                               - (sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
+        } else if (is_reference == 0) {
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                           SLJIT_MEM1(child_sp_reg),
+                           -(sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+        } else {
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                           SLJIT_MEM1(child_sp_reg),
+                           -(sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0,
+                           SLJIT_MEM1(child_sp_reg),
+                           SLJIT_OFFSETOF(StackEntry, rvalue)
+                               - (sljit_sw) sizeof(StackEntry));
+            sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
+        }
+    } else if (m->return_slots == 2) {
+        sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0,
+                       SLJIT_MEM1(child_sp_reg),
+                       -(sljit_sw) (2 * (s32) sizeof(StackEntry)));
+        sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                       SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
+                       sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_IMM, 0);
+    }
+
+    if (return_bytes) {
+        sljit_emit_op2(C, SLJIT_ADD, REGISTER_SP, 0, SLJIT_R1, 0,
+                       SLJIT_IMM, return_bytes);
+    } else {
+        sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_R1, 0);
+    }
+    /* REGISTER_SP is authoritative while this generated method continues.
+     * _gen_save_sp_pc_at publishes it before every helper/safepoint and the
+     * method epilogue publishes it on return, so avoid this redundant store. */
+}
+
+/* Whether an exception from this invoke can be caught in the current method.
+ * JIT bytecode keeps the original code length and instruction offsets, so the
+ * current JIT IP is also the class-file exception-table PC. Be conservative if
+ * compile-time context is unavailable. */
+static s32 _jit_callsite_has_exception_handler(Runtime *compile_runtime) {
+    MethodInfo *caller;
+    CodeAttribute *ca;
+    s32 pc, i;
+
+    if (!compile_runtime || !compile_runtime->method || !jit_gen_context
+        || !jit_gen_context->jit_code || !jit_gen_context->current_ip) {
+        return 1;
+    }
+    caller = compile_runtime->method;
+    ca = caller->converted_code;
+    if (!ca || !ca->bytecode_for_jit) return 1;
+
+    pc = (s32) (jit_gen_context->current_ip - jit_gen_context->jit_code);
+    for (i = 0; i < ca->exception_table_length; i++) {
+        ExceptionTable *entry = &ca->exception_table[i];
+        if (pc >= (s32) entry->start_pc && pc < (s32) entry->end_pc) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /*
@@ -2328,10 +2697,12 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
     s32 arg_slots = m->para_slots; /* includes `this` for instance methods */
     s32 lmax = 0, need_bytes = 0;
     s32 slot_shift = 0;
+    s32 callsite_has_exception_handler = _jit_callsite_has_exception_handler(compile_runtime);
     /* Includes table checks and the shared direct-call guards. */
     struct sljit_jump *to_slow[20];
     s32 slow_count = 0, i;
     struct sljit_jump *jump_fast_done;
+    struct sljit_jump *jump_exact_static = NULL, *jump_exact_done = NULL;
     struct sljit_label *label_slow, *label_fast_done;
 
     if (ca) {
@@ -2348,9 +2719,10 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
         s32 derr, kind;
         /* Resolve before emitting anything: a failed attempt must not leave
          * half a fast path (including an NPE check) in the caller. */
-        spin_lock(&compile_runtime->jvm->lock_cloader);
-        derr = resolve_dispatch_plan(compile_runtime, cmr, (u8) opcode);
-        spin_unlock(&compile_runtime->jvm->lock_cloader);
+        derr = 0;
+        if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
+            derr = resolve_dispatch_plan(compile_runtime, cmr, (u8) opcode);
+        }
         if (derr) return 0;
         kind = dispatch_kind_load(cmr);
         if (opcode == op_invokeinterface
@@ -2370,7 +2742,6 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
          * invokeinterface: immutable symbolic-interface row + slot */
         struct sljit_jump *jump_loop, *jump_hit;
         struct sljit_label *label_loop, *label_hit;
-
         /* receiver = args slot 0: [SP - A*16 + rvalue_off] */
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(REGISTER_SP),
                        (sljit_sw) (SLJIT_OFFSETOF(StackEntry, rvalue)
@@ -2383,6 +2754,17 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
 
         /* The acquired plan never changes; bake owner/slot into the code. */
         if (kind == DISP_VTABLE) {
+            if (opcode == op_invokevirtual && cmr->methodInfo
+                && cmr->methodInfo->_this_class
+                && _jit_direct_call_target_ok(cmr->methodInfo)
+                && cmr->methodInfo->converted_code->jit.state == JIT_GEN_SUCCESS) {
+                /* An exact declaring-class receiver has a statically known
+                 * vtable target. Defer this edge until after the dynamic
+                 * path so it can use baked frame geometry and a direct entry. */
+                jump_exact_static = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R1, 0,
+                                                   SLJIT_IMM,
+                                                   (sljit_sw) cmr->methodInfo->_this_class);
+            }
             /* vtable slot fetch: 3 loads + 2 compares */
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                            SLJIT_OFFSETOF(JClass, vtable));
@@ -2395,7 +2777,8 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
                            sizeof(MethodInfo *) * cmr->disp_slot);
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
         } else {
-            /* R5 walks interfaces, R2 walks the matching entry in parallel. */
+            /* Interface tables are small; scan rows directly and let the
+             * generic selector handle misses and error statuses. */
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R1),
                            SLJIT_OFFSETOF(JClass, itable));
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R4, 0, SLJIT_IMM, 0);
@@ -2403,37 +2786,32 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
                            SLJIT_OFFSETOF(JClass, itable_length));
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_LESS_EQUAL, SLJIT_R3, 0,
                                                    SLJIT_IMM, 0);
-            to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R3, 0,
-                                                   SLJIT_IMM, JIT_ITABLE_SCAN_MAX);
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R5, 0, SLJIT_MEM1(SLJIT_R4),
-                           SLJIT_OFFSETOF(Itable, interfaces));
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R4),
-                           SLJIT_OFFSETOF(Itable, entries));
+                           SLJIT_OFFSETOF(Itable, rows));
+
             label_loop = sljit_emit_label(C);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R5), 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R5),
+                           SLJIT_OFFSETOF(ItableRow, interface_class));
             jump_hit = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R4, 0,
                                       SLJIT_IMM, (sljit_sw) cmr->disp_owner);
             sljit_emit_op2(C, SLJIT_ADD, SLJIT_R5, 0, SLJIT_R5, 0,
-                           SLJIT_IMM, (sljit_sw) sizeof(JClass *));
-            sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R2, 0,
-                           SLJIT_IMM, (sljit_sw) sizeof(ItableEntry));
+                           SLJIT_IMM, (sljit_sw) sizeof(ItableRow));
             sljit_emit_op2(C, SLJIT_SUB, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_IMM, 1);
             jump_loop = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R3, 0, SLJIT_IMM, 0);
-            /* exhausted: fall through to the generic path */
+            /* No matching row: use the generic path for linkage errors. */
             to_slow[slow_count++] = sljit_emit_jump(C, SLJIT_JUMP);
-
             label_hit = sljit_emit_label(C);
-            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2),
-                           SLJIT_OFFSETOF(ItableEntry, slot_count));
+            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R5),
+                           SLJIT_OFFSETOF(ItableRow, entry) + SLJIT_OFFSETOF(ItableEntry, slot_count));
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_LESS_EQUAL, SLJIT_R3, 0,
                                                    SLJIT_IMM, cmr->disp_slot);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R2),
-                           SLJIT_OFFSETOF(ItableEntry, status));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R5),
+                           SLJIT_OFFSETOF(ItableRow, entry) + SLJIT_OFFSETOF(ItableEntry, status));
             sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R4), cmr->disp_slot);
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R4, 0,
                                                    SLJIT_IMM, ISLOT_OK);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2),
-                           SLJIT_OFFSETOF(ItableEntry, methods));
+            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R5),
+                           SLJIT_OFFSETOF(ItableRow, entry) + SLJIT_OFFSETOF(ItableEntry, methods));
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R2),
                            sizeof(MethodInfo *) * cmr->disp_slot);
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
@@ -2468,9 +2846,10 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
                        SLJIT_OFFSETOF(CodeAttribute, jit) + SLJIT_OFFSETOF(struct _Jit, direct_entry));
     } else {
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) m);
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0),
-                       SLJIT_OFFSETOF(MethodInfo, converted_code));
+        /* The CodeAttribute is fixed for this statically resolved target.
+         * Load its release-published entry directly instead of first loading
+         * MethodInfo.converted_code on every invocation. */
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) ca);
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0),
                        SLJIT_OFFSETOF(CodeAttribute, jit) + SLJIT_OFFSETOF(struct _Jit, direct_entry));
     }
@@ -2484,40 +2863,20 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_ENTRY, SLJIT_R2, 0);
 
-    /* 2. target class fully initialized (pending clinit goes the generic
-     *    path, which runs class_clinit with the correct no_pause state) */
-    if (target_dynamic) {
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R0),
-                       SLJIT_OFFSETOF(MethodInfo, _this_class));
-        sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3),
-                       SLJIT_OFFSETOF(JClass, status));
-        to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
-                                               SLJIT_IMM, CLASS_STATUS_CLINITED);
-    } else {
-        sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_R0, 0, SLJIT_MEM0(),
-                       (sljit_sw) ((c8 *) m->_this_class + SLJIT_OFFSETOF(JClass, status)));
-        to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
-                                               SLJIT_IMM, CLASS_STATUS_CLINITED);
-    }
-
-    /* 3. thread not stopping: ERROR must come from the callee's own
+    /* 2. thread not stopping: ERROR must come from the callee's own
      *    entry/loop safepoints, never be swallowed by a fresh frame */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_THREADINFO);
-    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
+    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(REGISTER_THREADINFO),
                    SLJIT_OFFSETOF(JavaThreadInfo, is_stop));
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
 
-    /* 4. runtime pool not empty (empty pool: let the generic path allocate,
+    /* 3. runtime pool not empty (empty pool: let the generic path allocate,
      *    the returned frame re-enters the pool for the next hit) */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(JavaThreadInfo, top_runtime));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head));
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
-    /* keep R1 = top_runtime, R2 = child for the commit below */
+    /* R2 = child for the commit below */
 
-    /* 5. shared stack capacity: base + (max_locals + max_stack) slots
+    /* 4. shared stack capacity: base + (max_locals + max_stack) slots
      *    must stay inside store[0..max_size), including the locals reserve
      *    localvar_init adds between the args and the callee operand stack */
     if (target_dynamic) {
@@ -2548,36 +2907,25 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                        sizeof(sljit_sw) * LOCAL_STACK);
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R3),
-                       SLJIT_OFFSETOF(RuntimeStack, store));
-        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R3),
-                       SLJIT_OFFSETOF(RuntimeStack, max_size));
-        sljit_emit_op2(C, SLJIT_SHL, SLJIT_R3, 0, SLJIT_R3, 0,
-                       SLJIT_IMM, (sljit_sw) slot_shift);
-        sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_R3, 0); /* store_end */
+                       SLJIT_OFFSETOF(RuntimeStack, store_end));
         sljit_emit_op2(C, SLJIT_ADD, SLJIT_R5, 0, REGISTER_SP, 0, SLJIT_R4, 0);
         to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R5, 0, SLJIT_R0, 0);
     } else {
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                        sizeof(sljit_sw) * LOCAL_STACK);
         sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R3),
-                       SLJIT_OFFSETOF(RuntimeStack, store));
-        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R3),
-                       SLJIT_OFFSETOF(RuntimeStack, max_size));
-        sljit_emit_op2(C, SLJIT_SHL, SLJIT_R3, 0, SLJIT_R3, 0,
-                       SLJIT_IMM, (sljit_sw) slot_shift);
-        sljit_emit_op2(C, SLJIT_ADD, SLJIT_R4, 0, SLJIT_R4, 0, SLJIT_R3, 0); /* store_end */
+                       SLJIT_OFFSETOF(RuntimeStack, store_end));
         sljit_emit_op2(C, SLJIT_ADD, SLJIT_R5, 0, REGISTER_SP, 0,
                        SLJIT_IMM, (sljit_sw) need_bytes);
         to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R5, 0, SLJIT_R4, 0);
     }
 
-    /* 6. instance receiver non-null - only for the statically bound mode;
+    /* 5. instance receiver non-null - only for the statically bound mode;
      *    virtual/interface emit their NPE inline before the lookup */
     if (is_special) {
-        sljit_emit_op2(C, SLJIT_SUB, SLJIT_R4, 0, REGISTER_SP, 0,
-                       SLJIT_IMM, (sljit_sw) (arg_slots * (s32) sizeof(StackEntry)));
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R4),
-                       SLJIT_OFFSETOF(StackEntry, rvalue));
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(REGISTER_SP),
+                       SLJIT_OFFSETOF(StackEntry, rvalue)
+                           - (sljit_sw) arg_slots * (sljit_sw) sizeof(StackEntry));
         to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R4, 0, SLJIT_IMM, 0);
     }
 
@@ -2585,11 +2933,10 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
      * no safepoints; the frame chain and shared SP stay consistent so a GC
      * entering at the callee's entry safepoint sees a complete frame) -------- */
 
-    /* R1 = top_runtime, R2 = child */
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2),
                    SLJIT_OFFSETOF(Runtime, next));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header), SLJIT_R3, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head), SLJIT_R3, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_RUNTIME);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, parent), SLJIT_R3, 0);
@@ -2616,10 +2963,8 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
     }
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jdwp_bp_skip_pc),
                    SLJIT_IMM, 0);
-    sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jit_exception_jump_ptr),
-                   SLJIT_IMM, 0);
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jit_exception_bc_pos),
-                   SLJIT_IMM, 0);
+    /* exception_handle publishes the current handler jump before generated
+     * code reads it; the prior pooled value is never observed. */
     /* localvar = base = SP - para_slots;  shared sp = base + max(locals, args) */
     sljit_emit_op2(C, SLJIT_SUB, SLJIT_R4, 0, REGISTER_SP, 0,
                    SLJIT_IMM, (sljit_sw) (arg_slots * (s32) sizeof(StackEntry)));
@@ -2652,98 +2997,80 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
      * (Runtime*, JClass*) -------- */
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_CHILD);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(Runtime, clazz));
+    /* The generated Java body obtains its class from runtime->method and
+     * never reads this legacy second argument. Pass NULL without an extra
+     * dependent load from the pooled child frame. */
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_IMM, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_ENTRY);
     sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(32, P, P), SLJIT_R2, 0);
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_CALL_STATUS, SLJIT_RETURN_REG, 0);
 
     /* -------- recycle the child (all statuses, before any dispatch) -------- */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_THREADINFO);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(JavaThreadInfo, top_runtime));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_CHILD);
     /* re-read the pool head: the callee may have added runtimes to it */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, next), SLJIT_R3, 0);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header), SLJIT_R2, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head), SLJIT_R2, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_RUNTIME);
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R3), SLJIT_OFFSETOF(Runtime, son), SLJIT_IMM, 0);
 
-    /* adopt the callee's shared SP; the pre-call REGISTER_SP is stale and
-     * must never be published back over the callee's state */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_STACK);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(RuntimeStack, sp));
-    sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_R1, 0);
+    /* A JIT callee preserves S0 (the caller's operand SP). Keep the child's
+     * published SP for normal result shaping; void calls load it only if an
+     * exception path needs it. */
+    if (m->return_slots != 0) {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_SP),
+                       sizeof(sljit_sw) * LOCAL_STACK);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R5, 0, SLJIT_MEM1(SLJIT_R4),
+                       SLJIT_OFFSETOF(RuntimeStack, sp));
+    }
 
-    /* -------- status dispatch: NORMAL is the fall-through -------- */
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_CALL_STATUS);
+    /* -------- status dispatch -------- */
     {
-        struct sljit_jump *jump_nonnormal, *jump_exception, *jump_normal;
-        struct sljit_label *label_nonnormal, *label_exception, *label_normal;
+        struct sljit_jump *jump_normal, *jump_exception = NULL;
+        struct sljit_label *label_normal, *label_exception = NULL;
 
-        jump_nonnormal = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
-                                        SLJIT_IMM, RUNTIME_STATUS_NORMAL);
-        jump_normal = sljit_emit_jump(C, SLJIT_JUMP);
+        jump_normal = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                     SLJIT_IMM, RUNTIME_STATUS_NORMAL);
+        if (!callsite_has_exception_handler) {
+            /* No exception-table entry covers this invoke. The normal case
+             * shapes the result; every other status propagates unchanged, so
+             * omit both the exception comparison and catch-dispatch edge. */
+            sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
+            label_normal = sljit_emit_label(C);
+            _jit_emit_jit_call_result(C, m, arg_slots, SLJIT_R5);
+        } else {
+            struct sljit_jump *jump_to_exception_dispatch;
 
-        label_nonnormal = sljit_emit_label(C);
-        jump_exception = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
-                                        SLJIT_IMM, RUNTIME_STATUS_EXCEPTION);
-        /* ERROR / INTERRUPT: no return-value shaping, no catch lookup */
-        sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
+            jump_exception = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                            SLJIT_IMM, RUNTIME_STATUS_EXCEPTION);
+            /* ERROR / INTERRUPT: no return-value shaping, no catch lookup */
+            sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
 
-        label_exception = sljit_emit_label(C);
-        {
-            /* EXCEPTION: reference pushed by the callee is the shared top;
-                      * exception_handle pops it against this (caller) frame */
-            _gen_exception_handle(C);
-        }
-
-        label_normal = sljit_emit_label(C);
-        {
-            /* NORMAL: the callee left its result at (shared SP - return_slots)
-                      * exactly as execute_method_impl reads it; move it down to base
-                      * (the arg slots) and publish the new shared SP.  Source is read
-                      * before destination is written: they overlap when
-                      * max_locals == para_slots == 0. */
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP),
-                           sizeof(sljit_sw) * LOCAL_CALL_CHILD);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
-                           SLJIT_OFFSETOF(Runtime, localvar)); /* base */
-            if (m->return_slots == 1) {
-                /* full 16-byte entry: value union + separate reference field */
-                sljit_emit_op2(C, SLJIT_SUB, SLJIT_R2, 0, REGISTER_SP, 0,
-                               SLJIT_IMM, (sljit_sw) sizeof(StackEntry));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R2),
-                               SLJIT_OFFSETOF(StackEntry, rvalue));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1),
-                               SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
-            } else if (m->return_slots == 2) {
-                /* bit-level long/double: low-slot lvalue only, matching
-                 * pop_long/push_long; no reference field is touched */
-                sljit_emit_op2(C, SLJIT_SUB, SLJIT_R2, 0, REGISTER_SP, 0,
-                               SLJIT_IMM, (sljit_sw) (2 * (s32) sizeof(StackEntry)));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
+            label_exception = sljit_emit_label(C);
+            if (m->return_slots == 0) {
+                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_SP),
+                               sizeof(sljit_sw) * LOCAL_STACK);
+                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R5, 0, SLJIT_MEM1(SLJIT_R4),
+                               SLJIT_OFFSETOF(RuntimeStack, sp));
             }
-            sljit_emit_op2(C, SLJIT_ADD, REGISTER_SP, 0, SLJIT_R1, 0,
-                           SLJIT_IMM, (sljit_sw) (m->return_slots * (s32) sizeof(StackEntry)));
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                           sizeof(sljit_sw) * LOCAL_STACK);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0),
-                           SLJIT_OFFSETOF(RuntimeStack, sp), REGISTER_SP, 0);
+            sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_R5, 0);
+            jump_to_exception_dispatch = sljit_emit_jump(C, SLJIT_JUMP);
+            if (!_jit_queue_exception_dispatch(jump_to_exception_dispatch)) {
+                struct sljit_label *label_dispatch = sljit_emit_label(C);
+                sljit_set_label(jump_to_exception_dispatch, label_dispatch);
+                /* EXCEPTION: the callee's reference is at the published SP;
+                 * exception_handle pops it against this caller frame. */
+                _gen_exception_handle(C);
+            }
+
+            label_normal = sljit_emit_label(C);
+            /* NORMAL: source the result from the child's published SP and
+             * recover its base from the callee-preserved caller SP. */
+            _jit_emit_jit_call_result(C, m, arg_slots, SLJIT_R5);
         }
 
         jump_fast_done = sljit_emit_jump(C, SLJIT_JUMP);
@@ -2752,6 +3079,16 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
         {
             /* generic fallback: full helper semantics */
             if (target_dynamic) {
+                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
+                               sizeof(sljit_sw) * LOCAL_RUNTIME);
+                sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R1, 0, SLJIT_IMM, slow_idx);
+                sljit_emit_op1(C, SLJIT_MOV32, SLJIT_R2, 0, SLJIT_IMM, opcode);
+                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, 32, 32),
+                                 SLJIT_IMM, SLJIT_FUNC_ADDR(invokevirtual));
+            } else if (opcode == op_invokevirtual) {
+                /* A statically devirtualized invokevirtual still needs the
+                 * generic dispatcher on guard failure (not direct method
+                 * execution), preserving null and linkage semantics. */
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
                                sizeof(sljit_sw) * LOCAL_RUNTIME);
                 sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R1, 0, SLJIT_IMM, slow_idx);
@@ -2771,14 +3108,30 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
 
         label_fast_done = sljit_emit_label(C);
 
-        sljit_set_label(jump_nonnormal, label_nonnormal);
-        sljit_set_label(jump_exception, label_exception);
         sljit_set_label(jump_normal, label_normal);
+        if (jump_exception) {
+            sljit_set_label(jump_exception, label_exception);
+        }
         sljit_set_label(jump_fast_done, label_fast_done);
     }
 
     for (i = 0; i < slow_count; i++) {
         sljit_set_label(to_slow[i], label_slow);
+    }
+    if (jump_exact_static) {
+        struct sljit_label *label_exact_static, *label_exact_done;
+        /* Dynamic target completion falls through this skip. The exact
+         * receiver edge uses the compile-time target and its generic virtual
+         * fallback if the direct entry is not currently available. */
+        jump_exact_done = sljit_emit_jump(C, SLJIT_JUMP);
+        label_exact_static = sljit_emit_label(C);
+        sljit_set_label(jump_exact_static, label_exact_static);
+        if (!_jit_emit_direct_invoke(C, cmr->methodInfo, NULL, compile_runtime,
+                                     0, 0, op_invokevirtual, slow_idx)) {
+            return 0;
+        }
+        label_exact_done = sljit_emit_label(C);
+        sljit_set_label(jump_exact_done, label_exact_done);
     }
     return 1;
 }
@@ -2802,14 +3155,20 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
 static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *m, s32 is_special) {
     JClass *target_class = m->_this_class;
     s32 arg_slots = m->para_slots; /* includes `this` for instance natives */
-    s32 slot_shift = 0;
     struct sljit_jump *to_slow[6];
     s32 slow_count = 0, i;
     struct sljit_jump *jump_fast_done;
     struct sljit_label *label_slow, *label_fast_done;
 
-    while ((1 << slot_shift) < (s32) sizeof(StackEntry)) {
-        slot_shift++;
+    /* A null receiver must throw at the invoke site. Sending this case to
+     * execute_method_impl would enter the native function with a null this. */
+    if (is_special) {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(REGISTER_SP),
+                       SLJIT_OFFSETOF(StackEntry, rvalue)
+                           - (sljit_sw) arg_slots * (sljit_sw) sizeof(StackEntry));
+        _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R4, 0,
+                                          SLJIT_IMM, 0,
+                                          JVM_EXCEPTION_NULLPOINTER, 0);
     }
 
     /* -------- read-only guards -------- */
@@ -2826,25 +3185,24 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
 
     /* 2. declaring class initialized (execute_method_impl clinit-loops
      *    for natives as well) */
-    sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_R0, 0, SLJIT_MEM0(),
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM0(),
                    (sljit_sw) ((c8 *) target_class + SLJIT_OFFSETOF(JClass, status)));
+#if !(defined(SLJIT_CONFIG_X86_64) && SLJIT_CONFIG_X86_64)
+    sljit_emit_op0(C, SLJIT_MEMORY_BARRIER);
+#endif
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
                                            SLJIT_IMM, CLASS_STATUS_CLINITED);
 
     /* 3. thread not stopping */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_THREADINFO);
-    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
+    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R1, 0, SLJIT_MEM1(REGISTER_THREADINFO),
                    SLJIT_OFFSETOF(JavaThreadInfo, is_stop));
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
 
     /* 4. runtime pool not empty */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(JavaThreadInfo, top_runtime));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head));
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
-    /* keep R1 = top_runtime, R2 = child for the commit below */
+    /* R2 = child for the commit below */
 
     /* 5. capacity: a native frame adds no operand region - it only pushes
      *    its return value / exception reference above the call boundary,
@@ -2852,30 +3210,16 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_STACK);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R3),
-                   SLJIT_OFFSETOF(RuntimeStack, store));
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R3),
-                   SLJIT_OFFSETOF(RuntimeStack, max_size));
-    sljit_emit_op2(C, SLJIT_SHL, SLJIT_R3, 0, SLJIT_R3, 0,
-                   SLJIT_IMM, (sljit_sw) slot_shift);
-    sljit_emit_op2(C, SLJIT_ADD, SLJIT_R4, 0, SLJIT_R4, 0, SLJIT_R3, 0); /* store_end */
+                   SLJIT_OFFSETOF(RuntimeStack, store_end));
     sljit_emit_op2(C, SLJIT_ADD, SLJIT_R5, 0, REGISTER_SP, 0,
                    SLJIT_IMM, (sljit_sw) (2 * (s32) sizeof(StackEntry)));
     to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R5, 0, SLJIT_R4, 0);
 
-    /* 6. receiver non-null for instance natives */
-    if (is_special) {
-        sljit_emit_op2(C, SLJIT_SUB, SLJIT_R4, 0, REGISTER_SP, 0,
-                       SLJIT_IMM, (sljit_sw) (arg_slots * (s32) sizeof(StackEntry)));
-        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R4),
-                       SLJIT_OFFSETOF(StackEntry, rvalue));
-        to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R4, 0, SLJIT_IMM, 0);
-    }
-
     /* -------- commit: link a pooled child frame (locals = args only) -------- */
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2),
                    SLJIT_OFFSETOF(Runtime, next));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header), SLJIT_R3, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head), SLJIT_R3, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_RUNTIME);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, parent), SLJIT_R3, 0);
@@ -2885,10 +3229,6 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, clazz),
                    SLJIT_IMM, (sljit_sw) target_class);
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jdwp_bp_skip_pc),
-                   SLJIT_IMM, 0);
-    sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jit_exception_jump_ptr),
-                   SLJIT_IMM, 0);
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, jit_exception_bc_pos),
                    SLJIT_IMM, 0);
     /* localvar = base = SP - para_slots; native frames keep the shared SP
      * at the call boundary (localvar_init(para, para) reserves nothing) */
@@ -2911,45 +3251,34 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_ENTRY);
     sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(32, P, P), SLJIT_R2, 0);
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_CALL_STATUS, SLJIT_RETURN_REG, 0);
 
     /* -------- recycle the child (all statuses) -------- */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_THREADINFO);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
-                   SLJIT_OFFSETOF(JavaThreadInfo, top_runtime));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_CALL_CHILD);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Runtime, next), SLJIT_R3, 0);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R1),
-                   SLJIT_OFFSETOF(Runtime, runtime_pool_header), SLJIT_R2, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, runtime_pool_head), SLJIT_R2, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_RUNTIME);
     sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R3), SLJIT_OFFSETOF(Runtime, son), SLJIT_IMM, 0);
 
     /* adopt the native's shared SP */
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_SP),
                    sizeof(sljit_sw) * LOCAL_STACK);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R0),
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R4),
                    SLJIT_OFFSETOF(RuntimeStack, sp));
-    sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_R1, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_R4, 0);
 
     /* -------- status dispatch -------- */
-    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                   sizeof(sljit_sw) * LOCAL_CALL_STATUS);
     {
-        struct sljit_jump *jump_nonnormal, *jump_exception, *jump_normal;
-        struct sljit_label *label_nonnormal, *label_exception, *label_normal;
+        struct sljit_jump *jump_normal, *jump_exception;
+        struct sljit_label *label_exception, *label_normal;
 
-        jump_nonnormal = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
-                                        SLJIT_IMM, RUNTIME_STATUS_NORMAL);
-        jump_normal = sljit_emit_jump(C, SLJIT_JUMP);
-
-        label_nonnormal = sljit_emit_label(C);
-        jump_exception = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+        jump_normal = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                     SLJIT_IMM, RUNTIME_STATUS_NORMAL);
+        jump_exception = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
                                         SLJIT_IMM, RUNTIME_STATUS_EXCEPTION);
         /* ERROR / INTERRUPT: propagate, no reshaping */
         sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
@@ -2990,27 +3319,7 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
                            sizeof(sljit_sw) * LOCAL_CALL_CHILD);
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_R1),
                            SLJIT_OFFSETOF(Runtime, localvar)); /* base */
-            if (m->return_slots == 1) {
-                sljit_emit_op2(C, SLJIT_SUB, SLJIT_R2, 0, REGISTER_SP, 0,
-                               SLJIT_IMM, (sljit_sw) sizeof(StackEntry));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R2),
-                               SLJIT_OFFSETOF(StackEntry, rvalue));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1),
-                               SLJIT_OFFSETOF(StackEntry, rvalue), SLJIT_R4, 0);
-            } else if (m->return_slots == 2) {
-                sljit_emit_op2(C, SLJIT_SUB, SLJIT_R2, 0, REGISTER_SP, 0,
-                               SLJIT_IMM, (sljit_sw) (2 * (s32) sizeof(StackEntry)));
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R2), 0);
-                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R1), 0, SLJIT_R3, 0);
-            }
-            sljit_emit_op2(C, SLJIT_ADD, REGISTER_SP, 0, SLJIT_R1, 0,
-                           SLJIT_IMM, (sljit_sw) (m->return_slots * (s32) sizeof(StackEntry)));
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP),
-                           sizeof(sljit_sw) * LOCAL_STACK);
-            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0),
-                           SLJIT_OFFSETOF(RuntimeStack, sp), REGISTER_SP, 0);
+            _jit_emit_direct_call_result(C, m);
         }
 
         jump_fast_done = sljit_emit_jump(C, SLJIT_JUMP);
@@ -3029,7 +3338,6 @@ static s32 _jit_emit_native_direct_invoke(struct sljit_compiler *C, MethodInfo *
 
         label_fast_done = sljit_emit_label(C);
 
-        sljit_set_label(jump_nonnormal, label_nonnormal);
         sljit_set_label(jump_exception, label_exception);
         sljit_set_label(jump_normal, label_normal);
         sljit_set_label(jump_fast_done, label_fast_done);
@@ -3073,6 +3381,121 @@ static s32 instanceof(JClass *other, Instance *ins, Runtime *runtime) {
         }
     }
     return checkok;
+}
+
+/* Emit a read-only itable membership check for interface instanceof/checkcast.
+ * Prepared class tables include the complete interface closure. Empty rows
+ * retain the original C fallback because assignable_from checks supers when
+ * class preparation could not resolve an interface layout. */
+static void _jit_emit_interface_typecheck(struct sljit_compiler *C, JClass *target,
+                                          s32 type_idx, s32 is_checkcast) {
+    u8 array_implements_target =
+        utf8_equals_c(target->name, "java/lang/Cloneable")
+        || utf8_equals_c(target->name, "java/io/Serializable");
+    struct sljit_jump *jump_null, *jump_not_object, *jump_array;
+    struct sljit_jump *jump_no_itable;
+    struct sljit_jump *jump_incomplete_row;
+    struct sljit_jump *jump_match, *jump_loop, *jump_not_found;
+    struct sljit_jump *jump_no_rows;
+    struct sljit_jump *jump_fallback_done, *jump_array_done, *jump_match_done, *jump_false_done;
+    struct sljit_label *label_loop;
+    struct sljit_label *label_fallback, *label_array, *label_match;
+    struct sljit_label *label_false, *label_null, *label_done;
+
+    _gen_tos_flush(C);
+    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+    jump_null = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R0, 0,
+                   SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, type));
+    sljit_emit_op2(C, SLJIT_AND, SLJIT_R0, 0, SLJIT_R0, 0,
+                   SLJIT_IMM, MEM_TYPE_INS | MEM_TYPE_ARR);
+    jump_not_object = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+    jump_array = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, MEM_TYPE_ARR);
+
+    /* Ordinary instances publish a complete immutable interface closure. */
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                   SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, clazz));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                   SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, itable));
+    jump_no_itable = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
+    /* class_build_itable publishes rows for positive interface counts. */
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0,
+                   SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, itable_length));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0,
+                   SLJIT_MEM1(SLJIT_R2), SLJIT_OFFSETOF(Itable, rows));
+    jump_no_rows = sljit_emit_cmp(C, SLJIT_SIG_LESS_EQUAL, SLJIT_R3, 0,
+                                  SLJIT_IMM, 0);
+    label_loop = sljit_emit_label(C);
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R5, 0,
+                   SLJIT_MEM1(SLJIT_R4), SLJIT_OFFSETOF(ItableRow, interface_class));
+    jump_incomplete_row = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R5, 0, SLJIT_IMM, 0);
+    jump_match = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R5, 0,
+                                SLJIT_IMM, (sljit_sw) target);
+    sljit_emit_op2(C, SLJIT_ADD, SLJIT_R4, 0, SLJIT_R4, 0,
+                   SLJIT_IMM, (sljit_sw) sizeof(ItableRow));
+    sljit_emit_op2(C, SLJIT_SUB, SLJIT_R3, 0, SLJIT_R3, 0, SLJIT_IMM, 1);
+    jump_loop = sljit_emit_cmp(C, SLJIT_SIG_GREATER, SLJIT_R3, 0, SLJIT_IMM, 0);
+    jump_not_found = sljit_emit_jump(C, SLJIT_JUMP);
+
+    /* The C fallback is reachable only for malformed/incomplete metadata. */
+    label_fallback = sljit_emit_label(C);
+    _gen_save_sp_ip(C);
+    if (is_checkcast) {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                       SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+        _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_IMM, type_idx);
+        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, 32),
+                         SLJIT_IMM, SLJIT_FUNC_ADDR(checkcast));
+    } else {
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) target);
+        _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                       SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, P),
+                         SLJIT_IMM, SLJIT_FUNC_ADDR(instanceof));
+    }
+    _gen_load_sp_ip(C);
+    jump_fallback_done = sljit_emit_jump(C, SLJIT_JUMP);
+
+    label_array = sljit_emit_label(C);
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0,
+                   SLJIT_IMM, array_implements_target ? 1 : 0);
+    jump_array_done = sljit_emit_jump(C, SLJIT_JUMP);
+
+    label_match = sljit_emit_label(C);
+    sljit_set_label(jump_match, label_match);
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 1);
+    jump_match_done = sljit_emit_jump(C, SLJIT_JUMP);
+
+    label_false = sljit_emit_label(C);
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0);
+    jump_false_done = sljit_emit_jump(C, SLJIT_JUMP);
+
+    label_null = sljit_emit_label(C);
+    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0,
+                   SLJIT_IMM, is_checkcast ? 1 : 0);
+    label_done = sljit_emit_label(C);
+
+    sljit_set_label(jump_null, label_null);
+    sljit_set_label(jump_not_object, label_fallback);
+    sljit_set_label(jump_array, label_array);
+    sljit_set_label(jump_no_itable, label_false);
+    sljit_set_label(jump_incomplete_row, label_fallback);
+    sljit_set_label(jump_no_rows, label_false);
+    sljit_set_label(jump_loop, label_loop);
+    sljit_set_label(jump_not_found, label_false);
+    sljit_set_label(jump_fallback_done, label_done);
+    sljit_set_label(jump_array_done, label_done);
+    sljit_set_label(jump_match_done, label_done);
+    sljit_set_label(jump_false_done, label_done);
+
+    if (is_checkcast) {
+        _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                          SLJIT_IMM, 0, JVM_EXCEPTION_CLASSCAST, -1);
+    } else {
+        _gen_stack_set_int(C, -1, SLJIT_RETURN_REG, 0);
+    }
 }
 
 static s32 _jit_fixed_instruction_length(u8 op) {
@@ -3172,6 +3595,30 @@ static const u8 *_jit_next_instruction(const u8 *code, const u8 *ip, const u8 *e
     }
 }
 
+/* Direct-call emitters use LOCAL_CALL_* scratch slots. Methods without any
+ * invoke bytecode never emit those paths, so their native frame can omit the
+ * unused tail of the local area. */
+static s32 _jit_has_invoke_bytecode(CodeAttribute *ca) {
+    const u8 *code = ca->bytecode_for_jit;
+    const u8 *end = code + ca->code_length;
+    const u8 *ip = code;
+
+    while (ip < end) {
+        switch (*ip) {
+            case op_invokevirtual:
+            case op_invokespecial:
+            case op_invokestatic:
+            case op_invokeinterface:
+            case op_invokedynamic:
+                return 1;
+            default:
+                ip = _jit_next_instruction(code, ip, end);
+                break;
+        }
+    }
+    return 0;
+}
+
 
 static void _jit_local_exclude(u8 *excluded, s32 max_locals, s32 index, s32 slots) {
     s32 i;
@@ -3182,12 +3629,11 @@ static void _jit_local_exclude(u8 *excluded, s32 max_locals, s32 index, s32 slot
     }
 }
 
-/*
- * Pick only locals which are used exclusively by integer bytecodes.  Reference
- * locals are deliberately excluded: the collector scans VM stack slots, not
- * native registers.
- */
-static void _jit_select_hot_int_locals(CodeAttribute *ca, s32 selected[2]) {
+/* Pick up to two frequently used integer locals. Locals touched by another
+ * datatype are excluded so the cached register never aliases a reference or
+ * the first slot of a wide value. */
+static void _jit_select_hot_locals(CodeAttribute *ca,
+                                   s32 selected[JIT_HOT_INT_LOCAL_COUNT]) {
     s32 max_locals = ca->max_locals;
     s32 *score;
     u8 *excluded;
@@ -3244,14 +3690,18 @@ static void _jit_select_hot_int_locals(CodeAttribute *ca, s32 selected[2]) {
         } else if (op >= op_dstore_0 && op <= op_dstore_3) {
             index = op - op_dstore_0;
             slots = 2;
-        } else if (op == op_aload || op == op_astore || op == op_fload || op == op_fstore || op == op_ret) {
+        } else if (op == op_aload || op == op_astore) {
+            index = ip[1];
+        } else if (op == op_fload || op == op_fstore || op == op_ret) {
             index = ip[1];
         } else if (op == op_lload || op == op_lstore || op == op_dload || op == op_dstore) {
             index = ip[1];
             slots = 2;
         } else if (op == op_wide && ip + 3 < end) {
             u8 wide_op = ip[1];
-            index = *((const u16 *) (ip + 2));
+            /* Class-file operands are big-endian; decode explicitly instead
+             * of depending on the host byte order. */
+            index = ((s32) ip[2] << 8) | ip[3];
             if (wide_op == op_iload || wide_op == op_istore || wide_op == op_iinc) {
                 is_int = 1;
             } else {
@@ -3273,14 +3723,16 @@ static void _jit_select_hot_int_locals(CodeAttribute *ca, s32 selected[2]) {
     }
 
     for (i = 0; i < max_locals; i++) {
-        s32 slot;
+        s32 slot, j;
         if (excluded[i] || score[i] < 3) continue;
-        slot = (selected[0] < 0 || score[i] > score[selected[0]]) ? 0 : 1;
-        if (slot == 0) {
-            selected[1] = selected[0];
-            selected[0] = i;
-        } else if (selected[1] < 0 || score[i] > score[selected[1]]) {
-            selected[1] = i;
+        for (slot = 0; slot < JIT_HOT_INT_LOCAL_COUNT; slot++) {
+            if (selected[slot] < 0 || score[i] > score[selected[slot]]) {
+                for (j = JIT_HOT_INT_LOCAL_COUNT - 1; j > slot; j--) {
+                    selected[j] = selected[j - 1];
+                }
+                selected[slot] = i;
+                break;
+            }
         }
     }
 
@@ -3350,24 +3802,31 @@ void gen_jit_suspend_check_func() {
 }
 
 /* opcodes the TOS cache understands; everything else flushes first.
- * Excluded on purpose: references (aload/astore/ldc/aconst_null),
- * div/rem (throw needs the operands on the stack), frem/drem and
- * f2i/f2l/d2i/d2l (C callouts), dup/swap/pop (stack shuffles),
- * goto/switch/ifnull/if_acmp (merge points or ref compares),
+ * Excluded on purpose: div/rem (throw needs the operands on the stack),
+ * frem/drem and f2i/f2l/d2i/d2l (C callouts),
+ * complex dup_x/swap shuffles,
+ * goto/switch (merge points),
  * lcmp/fcmp/dcmp (result pushed after helper call). */
 static s32 _jit_tos_interested(u8 op) {
     return op == op_nop
+           || op == op_aconst_null
            || op == op_iinc
            || (op >= op_iconst_m1 && op <= op_iconst_5)
            || op == op_lconst_0 || op == op_lconst_1
            || (op >= op_fconst_0 && op <= op_fconst_2)
            || op == op_dconst_0 || op == op_dconst_1
-           || op == op_bipush || op == op_sipush || op == op_ldc2_w
+           || op == op_bipush || op == op_sipush || op == op_ldc
+           || op == op_ldc_w || op == op_ldc2_w
            || (op >= op_iload && op <= op_dload)
+           || op == op_aload
            || (op >= op_iload_0 && op <= op_dload_3)
+           || (op >= op_aload_0 && op <= op_aload_3)
            || (op >= op_iaload && op <= op_saload)
            || (op >= op_istore && op <= op_dstore)
+           || op == op_astore
            || (op >= op_istore_0 && op <= op_dstore_3)
+           || (op >= op_astore_0 && op <= op_astore_3)
+           || op == op_pop || op == op_pop2 || op == op_dup
            || (op >= op_iastore && op <= op_sastore && op != op_aastore)
            || (op >= op_iadd && op <= op_dsub)
            || (op >= op_imul && op <= op_dmul)
@@ -3379,7 +3838,11 @@ static s32 _jit_tos_interested(u8 op) {
            || op == op_f2d || op == op_d2f
            || (op >= op_i2b && op <= op_i2s)
            || (op >= op_ifeq && op <= op_ifle)
-           || (op >= op_if_icmpeq && op <= op_if_icmple);
+           || (op >= op_if_icmpeq && op <= op_if_icmple)
+           || op == op_if_acmpeq || op == op_if_acmpne
+           || op == op_ifnull || op == op_ifnonnull
+           || op == op_getstatic || op == op_getfield
+           || op == op_putfield || op == op_arraylength;
 }
 
 s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime *runtime) {
@@ -3402,7 +3865,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
         jit_gen_context->jit_code = ca->bytecode_for_jit;
         jit_gen_context->runtime_code = ca->code;
         jit_gen_context->current_ip = ip;
-        _jit_select_hot_int_locals(ca, jit_gen_context->hot_local);
+        _jit_select_hot_locals(ca, jit_gen_context->hot_local);
     }
 
     {
@@ -3416,7 +3879,13 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
     JClass *clazz = method->_this_class;
 
     void *genfunc;
-    s32 native_local_slots = LOCAL_COUNT;
+    s32 native_local_slots = _jit_has_invoke_bytecode(ca) ? LOCAL_COUNT : LOCAL_CALL_CHILD;
+    s32 saved_reg_count = 3; /* S0 = operand SP, S1 = locals, S2 = thread info */
+    if (jit_gen_context) {
+        for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+            saved_reg_count += jit_gen_context->hot_local[i] >= 0;
+        }
+    }
 
     /* Start a context(function entry), have 2 arguments.
      * Convention is the native one - (Runtime *runtime, JClass *clazz) -
@@ -3429,7 +3898,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
      * against the declared width (SLJIT_ARGUMENT_CHECKS), and the body's
      * existing returns are word MOVs.  The status values are 0..3, so the
      * s32 C typedef and the ARGS2(32,..) icalls below read the same eax. */
-    sljit_emit_enter(C, 0, SLJIT_ARGS2(W, P, P), JIT_SCRATCH_REGS | SLJIT_ENTER_FLOAT(5), JIT_SAVED_REGS,
+    sljit_emit_enter(C, 0, SLJIT_ARGS2(W, P, P), JIT_SCRATCH_REGS | SLJIT_ENTER_FLOAT(5), saved_reg_count,
                      native_local_slots * sizeof(sljit_sw));
 
     /* SLJIT_SP is the init address of local var.  S0 is REGISTER_SP, so
@@ -3455,26 +3924,31 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
     //arr[LOCAL_RUNTIME_PC]= runtime->pc
     sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S1, 0, SLJIT_IMM, SLJIT_OFFSETOF(Runtime, pc));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME_PC, SLJIT_R0, 0);
-    //arr[LOCAL_THREADINFO_SUSPEND]= runtime->threadInfo
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, thrd_info));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_THREADINFO, SLJIT_R0, 0);
+    // Keep thread info in a saved register for backward-branch safepoints.
+    sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_THREADINFO, 0,
+                   SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, thrd_info));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP),
+                   sizeof(sljit_sw) * LOCAL_THREADINFO, REGISTER_THREADINFO, 0);
     //S1=runtime->localvar
     sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_LOCALVAR, 0, SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, localvar));
     //S0(REGISTER_SP)= runtime->stack->sp  (last runtime-relative load)
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK_SP);
     sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_MEM1(SLJIT_R0), 0);
 
-    if (jit_gen_context && jit_gen_context->hot_local[0] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL0, 0, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * jit_gen_context->hot_local[0] + SLJIT_OFFSETOF(LocalVarItem, ivalue));
-    }
-    if (jit_gen_context && jit_gen_context->hot_local[1] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL1, 0, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * jit_gen_context->hot_local[1] + SLJIT_OFFSETOF(LocalVarItem, ivalue));
+    if (jit_gen_context) {
+        for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+            if (jit_gen_context->hot_local[i] >= 0) {
+                _jit_clear_refs(C, REGISTER_LOCALVAR, sizeof(LocalVarItem) * jit_gen_context->hot_local[i], 1);
+                sljit_emit_op1(C, SLJIT_MOV_S32, _jit_hot_local_register(i), 0,
+                               SLJIT_MEM1(REGISTER_LOCALVAR),
+                               sizeof(LocalVarItem) * jit_gen_context->hot_local[i]
+                                   + SLJIT_OFFSETOF(LocalVarItem, ivalue));
+            }
+        }
     }
 
     _gen_jump_to_suspend_check(C, ip, -1);
-    //S0=sp, S1=localvar, S2/S3=optional hot int locals
+    //S0=sp, S1=localvar, S2=thread info, S3+ = optional hot locals
 #if JIT_DEBUG
     //_debug_gen_print_callstack(C);
     //_debug_gen_print_stack(C);
@@ -3516,13 +3990,14 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
         }
         switch (cur_inst) {
             case op_nop: {
-                sljit_emit_op0(C, SLJIT_NOP);
+                /* Bytecode labels are emitted before the switch, so a
+                 * branch can target this position without a native nop. */
                 ip++;
                 break;
             }
             case op_aconst_null: {
                 //push_ref(stack, 0);
-                _gen_stack_push_ref(C, SLJIT_IMM, (sljit_sw) NULL);
+                _gen_tos_push_ref(C, SLJIT_IMM, (sljit_sw) NULL);
                 ip++;
                 break;
             }
@@ -3584,17 +4059,21 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 }
                 ConstantItem *item = class_get_constant_item(clazz, index);
                 switch (item->tag) {
-                    case CONSTANT_INTEGER:
-                    case CONSTANT_FLOAT: {
+                    case CONSTANT_INTEGER: {
                         s32 v = class_get_constant_integer(clazz, index);
-                        //printf("ldc %d %f\n", v, *((f32 *) &v));
-                        _gen_stack_push_int(C, SLJIT_IMM, v);
+                        _gen_tos_push_imm(C, DATATYPE_INT, v);
+                        break;
+                    }
+                    case CONSTANT_FLOAT: {
+                        Int2Float f;
+                        f.i = class_get_constant_integer(clazz, index);
+                        _gen_tos_push_fconst32(C, f.f);
                         break;
                     }
                     case CONSTANT_STRING_REF: {
                         ConstantUTF8 *cutf = class_get_constant_utf8(clazz, class_get_constant_stringref(clazz, index)->stringIndex);
                         //push_ref(stack, (__refer) cutf->jstr);
-                        _gen_stack_push_ref(C, SLJIT_IMM, (sljit_sw) cutf->jstr);
+                        _gen_tos_push_ref(C, SLJIT_IMM, (sljit_sw) cutf->jstr);
                         break;
                     }
                     case CONSTANT_CLASS: {
@@ -3603,7 +4082,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                             cl->ins_class = insOfJavaLangClass_create_get(runtime, cl);
                         }
                         //push_ref(stack, cl->ins_class);
-                        _gen_stack_push_ref(C, SLJIT_IMM, (sljit_sw) cl->ins_class);
+                        _gen_tos_push_ref(C, SLJIT_IMM, (sljit_sw) cl->ins_class);
                         break;
                     }
                     default: {
@@ -3648,7 +4127,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 
             case op_aload: {
                 s32 index = (u8) ip[1];
-                _gen_a_load(C, index);
+                _gen_tos_load_local(C, DATATYPE_REFERENCE, index);
 
                 ip += 2;
                 break;
@@ -3704,7 +4183,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             case op_aload_1:
             case op_aload_2:
             case op_aload_3: {
-                _gen_a_load(C, cur_inst - op_aload_0);
+                _gen_tos_load_local(C, DATATYPE_REFERENCE, cur_inst - op_aload_0);
 
                 ip++;
                 break;
@@ -3769,7 +4248,10 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_astore: {
                 s32 index = (u8) ip[1];
-                _gen_a_store(C, index);
+                if (!_gen_tos_try_store_local(C, DATATYPE_REFERENCE, index)) {
+                    _gen_tos_flush(C);
+                    _gen_a_store(C, index);
+                }
                 ip += 2;
                 break;
             }
@@ -3839,7 +4321,11 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             case op_astore_1:
             case op_astore_2:
             case op_astore_3: {
-                _gen_a_store(C, cur_inst - op_astore_0);
+                if (!_gen_tos_try_store_local(C, DATATYPE_REFERENCE,
+                                              cur_inst - op_astore_0)) {
+                    _gen_tos_flush(C);
+                    _gen_a_store(C, cur_inst - op_astore_0);
+                }
                 ip++;
                 break;
             }
@@ -3876,20 +4362,31 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 break;
             }
             case op_pop: {
-                _gen_stack_size_modify(C, -1);
+                if (!_gen_tos_try_pop(C, 1)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_size_modify(C, -1);
+                }
                 ip++;
                 break;
             }
             case op_pop2: {
-                _gen_stack_size_modify(C, -2);
+                if (!_gen_tos_try_pop(C, 2)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_size_modify(C, -2);
+                }
                 ip++;
                 break;
             }
             case op_dup: {
-                //add1
-                _gen_stack_size_modify(C, 1);
-                //-2  ==>  -1
-                _gen_stack_peek_entry(C, -2, SLJIT_MEM1(REGISTER_SP), -1 * sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, lvalue), SLJIT_MEM1(REGISTER_SP), -1 * sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, rvalue));
+                if (!_gen_tos_try_dup(C)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_size_modify(C, 1);
+                    //-2  ==>  -1
+                    _gen_stack_peek_entry(C, -2, SLJIT_MEM1(REGISTER_SP),
+                                          -1 * sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, lvalue),
+                                          SLJIT_MEM1(REGISTER_SP),
+                                          -1 * sizeof(StackEntry) + SLJIT_OFFSETOF(StackEntry, rvalue));
+                }
 
                 ip++;
                 break;
@@ -4041,7 +4538,6 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 break;
             }
             case op_idiv: {
-                /* the divide-by-zero throw pops both operands off the stack */
                 _gen_tos_flush(C);
                 _gen_arith_int_2op(C, SLJIT_DIV_S32);
                 ip++;
@@ -4190,9 +4686,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
 
             case op_iinc: {
-                _gen_local_get_int(C, (u8) ip[1], SLJIT_R0, 0);
-                sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, (s8) ip[2]);
-                _gen_local_set_int(C, (u8) ip[1], SLJIT_R0, 0);
+                s32 index = (u8) ip[1];
+                _gen_iinc_local(C, index, (s8) ip[2]);
 
                 ip += 3;
                 break;
@@ -4463,20 +4958,26 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 break;
             }
             case op_if_acmpeq: {
-                _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
-                _gen_stack_peek_ref(C, -2, SLJIT_R1, 0);
-                _gen_stack_size_modify(C, -2);
-                _gen_sp_apply(C);
-                _gen_cmp_reg2(C, method, ip, code_idx, SLJIT_R0, SLJIT_R1, SLJIT_EQUAL);
+                if (!_gen_tos_if_acmp(C, method, ip, code_idx, SLJIT_EQUAL)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+                    _gen_stack_peek_ref(C, -2, SLJIT_R1, 0);
+                    _gen_stack_size_modify(C, -2);
+                    _gen_sp_apply(C);
+                    _gen_cmp_reg2(C, method, ip, code_idx, SLJIT_R0, SLJIT_R1, SLJIT_EQUAL);
+                }
                 ip += 3;
                 break;
             }
             case op_if_acmpne: {
-                _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
-                _gen_stack_peek_ref(C, -2, SLJIT_R1, 0);
-                _gen_stack_size_modify(C, -2);
-                _gen_sp_apply(C);
-                _gen_cmp_reg2(C, method, ip, code_idx, SLJIT_R0, SLJIT_R1, SLJIT_NOT_EQUAL);
+                if (!_gen_tos_if_acmp(C, method, ip, code_idx, SLJIT_NOT_EQUAL)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+                    _gen_stack_peek_ref(C, -2, SLJIT_R1, 0);
+                    _gen_stack_size_modify(C, -2);
+                    _gen_sp_apply(C);
+                    _gen_cmp_reg2(C, method, ip, code_idx, SLJIT_R0, SLJIT_R1, SLJIT_NOT_EQUAL);
+                }
                 ip += 3;
                 break;
             }
@@ -4664,24 +5165,17 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 
             case op_getstatic: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
-                if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                    class_clinit(fi->_this_class, runtime);
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
+                _jit_emit_clinit_call(C, fi->_this_class);
 
                 c8 *ptr = getStaticFieldPtr(fi);
                 if (fi->isrefer) {
-                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM0(), (sljit_sw) ptr);
-                    _gen_stack_push_ref(C, SLJIT_R0, 0);
+                    s32 idx2 = _gen_tos_reserve(C, DATATYPE_REFERENCE);
+                    sljit_s32 dst = jit_gen_context->tos.v[idx2].reg;
+                    sljit_emit_op1(C, SLJIT_MOV_P, dst, 0,
+                                   SLJIT_MEM0(), (sljit_sw) ptr);
+                    _gen_stack_size_modify(C, 1);
                 } else {
                     /* numeric static: load straight into the cache */
                     u8 cache_dt;
@@ -4737,18 +5231,9 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_putstatic: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
-                if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                    class_clinit(fi->_this_class, runtime);
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
+                _jit_emit_clinit_call(C, fi->_this_class);
                 c8 *ptr = getStaticFieldPtr(fi);
 
                 if (fi->isrefer) {
@@ -4789,30 +5274,36 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_getfield: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
+                sljit_sw field_offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
+                JitGenContext *ctx = jit_gen_context;
+                s32 cached_this = 0;
+                if (ctx && ctx->tos.count > 0
+                    && ctx->tos.v[ctx->tos.count - 1].datatype == DATATYPE_REFERENCE) {
+                    s32 this_idx = ctx->tos.count - 1;
+                    _gen_tos_materialize(C, this_idx);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                   ctx->tos.v[this_idx].reg, 0);
+                    ctx->tos.count = this_idx;
+                    _gen_stack_size_modify(C, -1);
+                    cached_this = 1;
+                } else {
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
                 }
-                if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                    class_clinit(fi->_this_class, runtime);
-                }
-
-                _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
-                _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, -1);
-
-                //field address = ins + JVM_OBJECT_BODY_OFFSET + fi->offset_instance
-                sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0,
-                               SLJIT_IMM, (sljit_sw) (JVM_OBJECT_BODY_OFFSET + fi->offset_instance));
+                _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                  SLJIT_IMM, 0,
+                                                  JVM_EXCEPTION_NULLPOINTER,
+                                                  cached_this ? 0 : -1);
 
 
                 if (fi->isrefer) {
-                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R2), 0);
-                    _gen_stack_set_ref(C, -1, SLJIT_R0, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
+                    if (!cached_this) {
+                        _gen_stack_size_modify(C, -1);
+                    }
+                    _gen_tos_push_ref(C, SLJIT_R0, 0);
                 } else {
                     /* numeric field: pop this, load straight into the cache */
                     u8 cache_dt;
@@ -4830,29 +5321,29 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                     switch (fi->datatype_bytes) {
                         case 4: {
                             if (cache_dt == DATATYPE_FLOAT) {
-                                sljit_emit_fop1(C, SLJIT_MOV_F32, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_fop1(C, SLJIT_MOV_F32, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             } else {
-                                sljit_emit_op1(C, SLJIT_MOV_S32, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_op1(C, SLJIT_MOV_S32, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             }
                             break;
                         }
                         case 1: {
-                            sljit_emit_op1(C, SLJIT_MOV_S8, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                            sljit_emit_op1(C, SLJIT_MOV_S8, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             break;
                         }
                         case 8: {
                             if (cache_dt == DATATYPE_DOUBLE) {
-                                sljit_emit_fop1(C, SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_fop1(C, SLJIT_MOV_F64, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             } else {
-                                sljit_emit_op1(C, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_op1(C, SLJIT_MOV, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             }
                             break;
                         }
                         case 2: {
                             if (fi->datatype_idx == DATATYPE_JCHAR) {
-                                sljit_emit_op1(C, SLJIT_MOV_U16, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_op1(C, SLJIT_MOV_U16, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             } else {
-                                sljit_emit_op1(C, SLJIT_MOV_S16, dst, 0, SLJIT_MEM1(SLJIT_R2), 0);
+                                sljit_emit_op1(C, SLJIT_MOV_S16, dst, 0, SLJIT_MEM1(SLJIT_R0), field_offset);
                             }
                             break;
                         }
@@ -4861,7 +5352,8 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                         }
                     }
                     /* pop this, push the cached value */
-                    _gen_stack_size_modify(C, -1 + _tos_slots(cache_dt));
+                    _gen_stack_size_modify(C, (cached_this ? 0 : -1)
+                                              + _tos_slots(cache_dt));
                 }
                 //ip
                 ip += 3;
@@ -4869,85 +5361,101 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
             case op_putfield: {
                 u16 idx = *((u16 *) (ip + 1));
-                FieldInfo *fi = class_get_constant_fieldref(clazz, idx)->fieldInfo;
-                if (!fi) {
-                    ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, idx);
-                    fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-                    cfr->fieldInfo = fi;
-                    if (!fi) {
-                        return JIT_GEN_ERROR;
-                    }
-                }
-                if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                    class_clinit(fi->_this_class, runtime);
-                }
+                FieldInfo *fi = _jit_compile_resolve_field(clazz, runtime, idx);
+                if (!fi) return JIT_GEN_ERROR;
                 s32 stack_size;
+                s32 cached_operands = 0;
+                sljit_sw field_offset = (sljit_sw) JVM_OBJECT_BODY_OFFSET + fi->offset_instance;
 
-                if (fi->isrefer) {
-                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
-                    stack_size = 2;
-                } else {
-                    // check variable type to determine s64/s32/f64/f32
-                    s32 data_bytes = fi->datatype_bytes;
-                    switch (data_bytes) {
-                        case 1:
-                        case 2:
-                        case 4: {
-                            _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
-                            stack_size = 2;
-                            break;
-                        }
-                        case 8: {
-                            _gen_stack_peek_long(C, -2, SLJIT_R1, 0);
-                            stack_size = 3;
-                            break;
-                        }
-                        default: {
-                            break;
-                        }
+                if (fi->isrefer && jit_gen_context && jit_gen_context->tos.count == 2
+                    && jit_gen_context->tos.v[0].datatype == DATATYPE_REFERENCE) {
+                    TosValue *receiver = &jit_gen_context->tos.v[0];
+                    TosValue *value = &jit_gen_context->tos.v[1];
+                    if (value->datatype == DATATYPE_REFERENCE) {
+                        _gen_tos_materialize(C, 0);
+                        _gen_tos_materialize(C, 1);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       receiver->reg, 0);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0,
+                                       value->reg, 0);
+                        jit_gen_context->tos.count = 0;
+                        _gen_stack_size_modify(C, -2);
+                        _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                          SLJIT_IMM, 0,
+                                                          JVM_EXCEPTION_NULLPOINTER, 0);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0),
+                                       field_offset, SLJIT_R1, 0);
+                        cached_operands = 1;
                     }
                 }
 
-                _gen_stack_peek_ref(C, -stack_size, SLJIT_R0, 0);
-                _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, -stack_size);
+                if (!cached_operands) {
+                    /* General path retains the original stack representation
+                     * and field-store widths for every non-reference shape. */
+                    _gen_tos_flush(C);
+                    if (fi->isrefer) {
+                        _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                        stack_size = 2;
+                    } else {
+                        // check variable type to determine s64/s32/f64/f32
+                        s32 data_bytes = fi->datatype_bytes;
+                        switch (data_bytes) {
+                            case 1:
+                            case 2:
+                            case 4: {
+                                _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
+                                stack_size = 2;
+                                break;
+                            }
+                            case 8: {
+                                _gen_stack_peek_long(C, -2, SLJIT_R1, 0);
+                                stack_size = 3;
+                                break;
+                            }
+                            default: {
+                                break;
+                            }
+                        }
+                    }
 
+                    _gen_stack_peek_ref(C, -stack_size, SLJIT_R0, 0);
+                    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                      SLJIT_IMM, 0,
+                                                      JVM_EXCEPTION_NULLPOINTER, -stack_size);
 
-                //field address = ins + JVM_OBJECT_BODY_OFFSET + fi->offset_instance
-                sljit_emit_op2(C, SLJIT_ADD, SLJIT_R2, 0, SLJIT_R0, 0,
-                               SLJIT_IMM, (sljit_sw) (JVM_OBJECT_BODY_OFFSET + fi->offset_instance));
-
-                if (fi->isrefer) {
-                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R1, 0);
-                    _gen_stack_size_modify(C, -2);
-                } else {
-                    // check variable type to determine s64/s32/f64/f32
-                    s32 data_bytes = fi->datatype_bytes;
-                    switch (data_bytes) {
-                        case 4: {
-                            //sp->rvalue = *((s32 *)ptr)
-                            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R1, 0);
-                            _gen_stack_size_modify(C, -2);
-                            break;
-                        }
-                        case 1: {
-                            //sp->rvalue = *((s8 *)ptr)
-                            sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R1, 0);
-                            _gen_stack_size_modify(C, -2);
-                            break;
-                        }
-                        case 8: {
-                            //sp->rvalue = *((s64 *)ptr)
-                            sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R1, 0);
-                            _gen_stack_size_modify(C, -3);
-                            break;
-                        }
-                        case 2: {
-                            sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_MEM1(SLJIT_R2), 0, SLJIT_R1, 0);
-                            _gen_stack_size_modify(C, -2);
-                            break;
-                        }
-                        default: {
-                            break;
+                    if (fi->isrefer) {
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0),
+                                       field_offset, SLJIT_R1, 0);
+                        _gen_stack_size_modify(C, -2);
+                    } else {
+                        // check variable type to determine s64/s32/f64/f32
+                        s32 data_bytes = fi->datatype_bytes;
+                        switch (data_bytes) {
+                            case 4: {
+                                //sp->rvalue = *((s32 *)ptr)
+                                sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R0), field_offset, SLJIT_R1, 0);
+                                _gen_stack_size_modify(C, -2);
+                                break;
+                            }
+                            case 1: {
+                                sljit_emit_op1(C, SLJIT_MOV_S8, SLJIT_MEM1(SLJIT_R0), field_offset, SLJIT_R1, 0);
+                                _gen_stack_size_modify(C, -2);
+                                break;
+                            }
+                            case 8: {
+                                //sp->rvalue = *((s64 *)ptr)
+                                sljit_emit_op1(C, SLJIT_MOV, SLJIT_MEM1(SLJIT_R0), field_offset, SLJIT_R1, 0);
+                                _gen_stack_size_modify(C, -3);
+                                break;
+                            }
+                            case 2: {
+                                sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_MEM1(SLJIT_R0), field_offset, SLJIT_R1, 0);
+                                _gen_stack_size_modify(C, -2);
+                                break;
+                            }
+                            default: {
+                                break;
+                            }
                         }
                     }
                 }
@@ -4960,6 +5468,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             case op_invokevirtual:
             case op_invokeinterface: {
                 u16 invoke_idx = *((u16 *) (ip + 1));
+                ConstantMethodRef *invoke_cmr = class_get_constant_method_ref(clazz, invoke_idx);
                 if (cur_inst == op_invokevirtual
                     && _jit_try_emit_accessor_invoke(C, clazz, runtime, invoke_idx, 1)) {
                     ip += 3;
@@ -4970,7 +5479,37 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 #if !(_JVM_DEBUG_METHOD_PROFILE || _JVM_DEBUG_SLOW_CALL_PROFILE)
                 /* profile builds must keep every call inside the C helpers */
                 if (getenv("MINI_JVM_NO_JIT_DIRECT") == NULL) {
-                    ConstantMethodRef *cmr = class_get_constant_method_ref(clazz, invoke_idx);
+                    ConstantMethodRef *cmr = invoke_cmr;
+                    if (cur_inst == op_invokevirtual && cmr && cmr->methodInfo) {
+                        MethodInfo *target = cmr->methodInfo;
+                        s32 derr;
+
+                        /* A final method or final symbolic class has one
+                         * vtable target. Resolve the call site first so the
+                         * same linkage/access checks and plan publication as
+                         * the dynamic path still happen before code emission. */
+                        derr = 0;
+                        if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
+                            derr = resolve_dispatch_plan(runtime, cmr, cur_inst);
+                        }
+                        if (!derr && dispatch_kind_load(cmr) == DISP_VTABLE
+                            && ((target->access_flags & ACC_FINAL)
+                                || (cmr->symbolic_owner
+                                    && (cmr->symbolic_owner->cff.access_flags & ACC_FINAL)))) {
+                            if (target->is_native && !target->is_sync
+                                && !(target->access_flags & ACC_SYNCHRONIZED)
+                                && _jit_emit_native_direct_invoke(C, target, 1)) {
+                                ip += 3;
+                                break;
+                            }
+                            if (_jit_direct_call_target_ok(target)
+                                && _jit_emit_direct_invoke(C, target, NULL, runtime,
+                                                           1, 0, op_invokevirtual, invoke_idx)) {
+                                ip += 3;
+                                break;
+                            }
+                        }
+                    }
                     /* table dispatch: receiver NPE, then a vtable slot fetch
                      * or an itable row scan keyed by the compile-time
                      * resolved dispatch plan.  The declared method's
@@ -5026,8 +5565,10 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                         ip += 3;
                         break;
                     }
-                    if (_jit_direct_call_target_ok(m)
-                        && _jit_emit_direct_invoke(C, m, NULL, runtime, cur_inst == op_invokespecial, 0, -1, 0)) {
+                    if (_jit_static_direct_call_target_ok(m)
+                        && _jit_emit_direct_invoke(C, m, NULL, runtime,
+                                                   cur_inst == op_invokespecial, 0,
+                                                   -1, 0)) {
                         ip += 3;
                         break;
                     }
@@ -5053,13 +5594,14 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 ConstantInvokeDynamic *cid = class_get_invoke_dynamic(clazz, idx);
                 BootstrapMethod *bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[cid->bootstrap_method_attr_index]; //Boot
 
-                if (bootMethod->make == NULL) {
+                if (!ATOMIC_LOAD_ACQUIRE_PTR(&cid->make)) {
                     s32 ret = invokedynamic_prepare(runtime, bootMethod, cid);
                     if (ret) {
                         return JIT_GEN_ERROR;
                     }
                 }
-                MethodInfo *m = bootMethod->make;
+                MethodInfo *m = ATOMIC_LOAD_ACQUIRE_PTR(&cid->make);
+                if (!m) return JIT_GEN_ERROR;
                 //R0 = method
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) m);
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
@@ -5075,28 +5617,64 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             case op_new: {
                 s32 idx = *((u16 *) (ip + 1));
 
-                ConstantClassRef *ccf = class_get_constant_classref(clazz, idx);
-                if (!ccf->clazz) {
-                    Utf8String *clsName = class_get_utf8_string(clazz, ccf->stringIndex);
-                    ccf->clazz = classes_load_get_with_clinit(clazz->jloader, clsName, runtime);
-                }
-                JClass *other = ccf->clazz;
-                Instance *ins = NULL;
+                JClass *other = getClassByConstantClassRef(clazz, idx, runtime);
                 if (other) {
+                    s32 ins_size = jvm_instance_alloc_size(other);
+                    /* Finalizer metadata becomes valid only after <clinit>.
+                     * Use instance_create for allocations compiled before then. */
+                    _jit_emit_clinit_call(C, other);
+                    s32 fast_immix_new = class_is_initialized(other) && ins_size > 0
+                                         && runtime->jvm->collector
+                                         && runtime->jvm->collector->immix_heap
+                                         && !other->is_jcloader
+                                         && !other->is_weakref
+                                         && !other->finalizeMethod;
                     // =====================================================================
                     //                    ins = instance_create(runtime, other);
                     //                    push_ref(stack, (__refer) ins);
                     // =====================================================================
                     _gen_save_sp_ip(C);
-                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
-                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0, SLJIT_IMM, (sljit_sw) other);
-                    sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, P), SLJIT_IMM, SLJIT_FUNC_ADDR(instance_create));
+                    if (fast_immix_new) {
+                        /* Ordinary Immix instances need no post-allocation
+                         * side registration. Emit their fixed header here and
+                         * call the allocator directly, avoiding the
+                         * instance_create wrapper and its per-object class
+                         * flag / finalizer checks. */
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_SP),
+                                       sizeof(sljit_sw) * LOCAL_RUNTIME);
+                        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R1, 0,
+                                       SLJIT_IMM, (sljit_sw) ins_size);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                                       SLJIT_IMM, (sljit_sw) other);
+                        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P),
+                                         SLJIT_IMM, SLJIT_FUNC_ADDR(gc_alloc_instance_at_safepoint));
+                    } else {
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_SP),
+                                       sizeof(sljit_sw) * LOCAL_RUNTIME);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R1, 0,
+                                       SLJIT_IMM, (sljit_sw) other);
+                        sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS2(P, P, P),
+                                         SLJIT_IMM, SLJIT_FUNC_ADDR(instance_create_at_safepoint));
+                    }
                     _gen_load_sp_ip(C);
                     _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
                                                       SLJIT_RETURN_REG, 0,
                                                       SLJIT_IMM, 0,
                                                       JVM_ERROR_OUTOFMEMORY, 0);
-                    _gen_stack_push_ref(C, SLJIT_RETURN_REG, 0);
+                    if (fast_immix_new) {
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_R0),
+                                       SLJIT_OFFSETOF(MemoryBlock, clazz),
+                                       SLJIT_IMM, (sljit_sw) other);
+                        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_MEM1(SLJIT_R0),
+                                       SLJIT_OFFSETOF(MemoryBlock, heap_size),
+                                       SLJIT_IMM, (sljit_sw) ins_size);
+                        sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_MEM1(SLJIT_R0),
+                                       SLJIT_OFFSETOF(MemoryBlock, type),
+                                       SLJIT_IMM, MEM_TYPE_INS);
+                    }
+                    _gen_tos_push_ref(C, SLJIT_RETURN_REG, 0);
                 } else {
                     return JIT_GEN_ERROR;
                 }
@@ -5121,7 +5699,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
                 _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
                 sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_IMM, typeIdx);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, 32), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_type_index));
+                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, 32), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_type_index_at_safepoint));
                 _gen_load_sp_ip(C);
                 _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
                                                   SLJIT_RETURN_REG, 0,
@@ -5141,22 +5719,13 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 _gen_save_sp_ip(C);
 
                 s32 idx = *((u16 *) (ip + 1));
-                JClass *arr_class = pairlist_get(clazz->arr_class_type, (__refer) (intptr_t) idx);
-
-                if (!arr_class) {
-                    //cache to speed
-                    arr_class = array_class_get_by_name(runtime, runtime->clazz->jloader, class_get_utf8_string(clazz, idx));
-                    spin_lock(&runtime->jvm->lock_cloader);
-                    {
-                        pairlist_put(clazz->arr_class_type, (__refer) (intptr_t) idx, arr_class);
-                    }
-                    spin_unlock(&runtime->jvm->lock_cloader);
-                }
+                JClass *arr_class = getArrayClassByConstantClassRef(clazz, idx, runtime);
+                if (!arr_class) return JIT_GEN_ERROR;
 
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
                 _gen_stack_peek_int(C, -1, SLJIT_R1, 0);
                 sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_IMM, (sljit_sw) arr_class);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_class));
+                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(P, P, 32, P), SLJIT_IMM, SLJIT_FUNC_ADDR(jarray_create_by_class_at_safepoint));
                 _gen_load_sp_ip(C);
                 _gen_exception_check_throw_handle(C, SLJIT_EQUAL,
                                                   SLJIT_RETURN_REG, 0,
@@ -5170,11 +5739,38 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
 
             case op_arraylength: {
-                _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
-                _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0, JVM_EXCEPTION_NULLPOINTER, -1);
-
-                _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
-                _gen_stack_set_int(C, -1, SLJIT_MEM1(SLJIT_R0), (sljit_sw) JVM_ARRAY_LENGTH_OFFSET);
+                JitGenContext *ctx = jit_gen_context;
+                if (ctx && ctx->tos.count > 0
+                    && ctx->tos.v[ctx->tos.count - 1].datatype == DATATYPE_REFERENCE) {
+                    s32 array_idx = ctx->tos.count - 1;
+                    s32 result_idx;
+                    sljit_s32 result_reg;
+                    _gen_tos_materialize(C, array_idx);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                   ctx->tos.v[array_idx].reg, 0);
+                    ctx->tos.count = array_idx;
+                    _gen_stack_size_modify(C, -1);
+                    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                      SLJIT_IMM, 0,
+                                                      JVM_EXCEPTION_NULLPOINTER, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R1, 0,
+                                   SLJIT_MEM1(SLJIT_R0),
+                                   (sljit_sw) JVM_ARRAY_LENGTH_OFFSET);
+                    result_idx = _gen_tos_reserve(C, DATATYPE_INT);
+                    result_reg = ctx->tos.v[result_idx].reg;
+                    sljit_emit_op1(C, SLJIT_MOV_S32, result_reg, 0, SLJIT_R1, 0);
+                    _gen_stack_size_modify(C, 1);
+                } else {
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+                    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                      SLJIT_IMM, 0,
+                                                      JVM_EXCEPTION_NULLPOINTER, -1);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R0, 0);
+                    _gen_stack_set_int(C, -1,
+                                       SLJIT_MEM1(SLJIT_R0),
+                                       (sljit_sw) JVM_ARRAY_LENGTH_OFFSET);
+                }
 
                 ip++;
                 break;
@@ -5189,9 +5785,22 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
             }
 
             case op_checkcast: {
-                _gen_save_sp_ip(C);
-
                 s32 typeIdx = *((u16 *) (ip + 1));
+                ConstantClassRef *ccr = class_get_constant_classref(clazz, typeIdx);
+                JClass *other = ccr ? ATOMIC_LOAD_ACQUIRE_PTR(&ccr->clazz) : NULL;
+                u8 target_is_object = other && utf8_equals_c(other->name, STR_CLASS_JAVA_LANG_OBJECT);
+                u8 target_is_class = other && !other->is_primitive
+                                     && !other->component_class
+                                     && !(other->cff.access_flags & ACC_INTERFACE);
+                u8 target_is_final = other && !target_is_object && !other->is_primitive
+                                     && !other->component_class
+                                     && !(other->cff.access_flags & ACC_INTERFACE)
+                                     && (other->cff.access_flags & ACC_FINAL);
+                if (other && (other->cff.access_flags & ACC_INTERFACE)) {
+                    _jit_emit_interface_typecheck(C, other, typeIdx, 1);
+                    ip += 3;
+                    break;
+                }
                 // =====================================================================
                 //                Instance *ins = (Instance *) pop_ref(stack);
                 //                if (!checkcast(runtime, ins, typeIdx)) {
@@ -5203,12 +5812,101 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 //                    ip += 3;
                 //                }
                 // =====================================================================
-                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
-                _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
-                sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_IMM, typeIdx);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, 32), SLJIT_IMM, SLJIT_FUNC_ADDR(checkcast));
-                _gen_load_sp_ip(C);
-                _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0, JVM_EXCEPTION_CLASSCAST, -1);
+                if (target_is_object || target_is_final || target_is_class) {
+                    struct sljit_jump *jump_null, *jump_not_object, *jump_fast_done;
+                    struct sljit_label *label_fallback, *label_done;
+
+                    /* Null casts succeed. Ordinary objects and arrays can
+                     * handle Object/final targets directly; only special
+                     * class objects need the legacy helper. */
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                    jump_null = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R0, 0,
+                                   SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, type));
+                    sljit_emit_op2(C, SLJIT_AND, SLJIT_R0, 0, SLJIT_R0, 0,
+                                   SLJIT_IMM, MEM_TYPE_INS | MEM_TYPE_ARR);
+                    jump_not_object = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                     SLJIT_IMM, 0);
+
+                    if (target_is_final) {
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, clazz));
+                        _gen_exception_check_throw_handle(C, SLJIT_NOT_EQUAL, SLJIT_R0, 0,
+                                                          SLJIT_IMM, (sljit_sw) other,
+                                                          JVM_EXCEPTION_CLASSCAST, -1);
+                        jump_fast_done = sljit_emit_jump(C, SLJIT_JUMP);
+                    } else if (target_is_class && !target_is_object) {
+                        struct sljit_jump *jump_match, *jump_parent_match;
+                        struct sljit_jump *jump_no_parent, *jump_loop;
+                        struct sljit_label *label_loop, *label_no_match, *label_match;
+
+                        /* The exact class was checked by the final-type
+                         * guard above. Walk only the superclass chain for
+                         * non-interface class targets; this is equivalent to
+                         * assignable_from's class path without its array and
+                         * interface checks or a C call. */
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, clazz));
+                        jump_match = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                    SLJIT_IMM, (sljit_sw) other);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, superclass));
+                        label_loop = sljit_emit_label(C);
+                        jump_parent_match = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                           SLJIT_IMM, (sljit_sw) other);
+                        jump_no_parent = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, superclass));
+                        jump_loop = sljit_emit_jump(C, SLJIT_JUMP);
+
+                        label_no_match = sljit_emit_label(C);
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, 0);
+                        _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                          SLJIT_IMM, 0,
+                                                          JVM_EXCEPTION_CLASSCAST, -1);
+                        label_match = sljit_emit_label(C);
+                        jump_fast_done = sljit_emit_jump(C, SLJIT_JUMP);
+                        sljit_set_label(jump_match, label_match);
+                        sljit_set_label(jump_parent_match, label_match);
+                        sljit_set_label(jump_no_parent, label_no_match);
+                        sljit_set_label(jump_loop, label_loop);
+                    } else {
+                        /* Object casts for ordinary instances and arrays
+                         * succeed without consulting the class hierarchy. */
+                        jump_fast_done = sljit_emit_jump(C, SLJIT_JUMP);
+                    }
+
+                    label_fallback = sljit_emit_label(C);
+                    _gen_save_sp_ip(C);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                   SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0,
+                                   SLJIT_IMM, typeIdx);
+                    sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, 32),
+                                     SLJIT_IMM, SLJIT_FUNC_ADDR(checkcast));
+                    _gen_load_sp_ip(C);
+                    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                                      SLJIT_IMM, 0, JVM_EXCEPTION_CLASSCAST, -1);
+
+                    label_done = sljit_emit_label(C);
+                    sljit_set_label(jump_null, label_done);
+                    sljit_set_label(jump_not_object, label_fallback);
+                    sljit_set_label(jump_fast_done, label_done);
+                } else {
+                    _gen_save_sp_ip(C);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                   SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0,
+                                   SLJIT_IMM, typeIdx);
+                    sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, 32),
+                                     SLJIT_IMM, SLJIT_FUNC_ADDR(checkcast));
+                    _gen_load_sp_ip(C);
+                    _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
+                                                      SLJIT_IMM, 0, JVM_EXCEPTION_CLASSCAST, -1);
+                }
 
                 ip += 3;
                 break;
@@ -5216,8 +5914,6 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 
 
             case op_instanceof: {
-                _gen_save_sp_ip(C);
-
                 s32 typeIdx = *((u16 *) (ip + 1));
                 JClass *other = getClassByConstantClassRef(clazz, typeIdx, runtime);
 
@@ -5232,11 +5928,129 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 //                }
                 //                push_int(stack, checkok);
                 // =====================================================================
-                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_IMM, (sljit_sw) other);
-                _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
-                sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
-                sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, P), SLJIT_IMM, SLJIT_FUNC_ADDR(instanceof));
-                _gen_load_sp_ip(C);
+                if (!other) {
+                    _gen_save_sp_ip(C);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                   SLJIT_IMM, (sljit_sw) other);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                                   SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+                    sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, P),
+                                     SLJIT_IMM, SLJIT_FUNC_ADDR(instanceof));
+                    _gen_load_sp_ip(C);
+                } else {
+                    if (other->cff.access_flags & ACC_INTERFACE) {
+                        _jit_emit_interface_typecheck(C, other, typeIdx, 0);
+                        ip += 3;
+                        break;
+                    }
+
+                    u8 target_is_object = utf8_equals_c(other->name, STR_CLASS_JAVA_LANG_OBJECT);
+                    u8 target_is_class = !other->is_primitive
+                                         && !other->component_class
+                                         && !(other->cff.access_flags & ACC_INTERFACE);
+                    u8 target_is_final = !target_is_object
+                                         && !other->is_primitive
+                                         && !other->component_class
+                                         && !(other->cff.access_flags & ACC_INTERFACE)
+                                         && (other->cff.access_flags & ACC_FINAL);
+                    struct sljit_jump *jump_null, *jump_not_object;
+                    struct sljit_jump *jump_exact = NULL;
+                    struct sljit_jump *jump_super_match = NULL;
+                    struct sljit_jump *jump_super_null = NULL;
+                    struct sljit_jump *jump_super_loop = NULL;
+                    struct sljit_label *label_exact = NULL;
+                    struct sljit_label *label_super_loop = NULL;
+                    struct sljit_label *label_false, *label_done;
+                    struct sljit_jump *jump_true_done = NULL;
+
+                    /* Normalize the operand stack before splitting control
+                     * flow. Only the helper fallback needs to publish the
+                     * frame; exact/Object fast paths stay leaf code. */
+                    _gen_tos_flush(C);
+                    _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                    jump_null = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R1, 0, SLJIT_IMM, 0);
+                    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R0, 0,
+                                   SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, type));
+                    sljit_emit_op2(C, SLJIT_AND, SLJIT_R0, 0, SLJIT_R0, 0,
+                                   SLJIT_IMM, MEM_TYPE_INS | MEM_TYPE_ARR);
+                    jump_not_object = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+
+                    if (target_is_object) {
+                        /* Every ordinary object and array is an Object. */
+                        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 1);
+                        jump_true_done = sljit_emit_jump(C, SLJIT_JUMP);
+                    } else {
+                        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                       SLJIT_MEM1(SLJIT_R1), SLJIT_OFFSETOF(MemoryBlock, clazz));
+                        jump_exact = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                    SLJIT_IMM, (sljit_sw) other);
+                        if (target_is_final) {
+                            /* A final class has no distinct assignable
+                             * subclass, so mismatch is definitively false. */
+                            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0);
+                            jump_true_done = sljit_emit_jump(C, SLJIT_JUMP);
+                        } else if (target_is_class && !target_is_object) {
+                            /* The exact class was checked above. For other
+                             * class targets, walk the receiver's superclass
+                             * chain directly instead of calling the general
+                             * array/interface assignability helper. */
+                            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                           SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, superclass));
+                            label_super_loop = sljit_emit_label(C);
+                            jump_super_match = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                              SLJIT_IMM, (sljit_sw) other);
+                            jump_super_null = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0,
+                                                             SLJIT_IMM, 0);
+                            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                           SLJIT_MEM1(SLJIT_R0), SLJIT_OFFSETOF(JClass, superclass));
+                            jump_super_loop = sljit_emit_jump(C, SLJIT_JUMP);
+                        } else {
+                            /* Interface and array targets retain the shared
+                             * assignability helper. */
+                            _gen_save_sp_ip(C);
+                            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0,
+                                           SLJIT_IMM, (sljit_sw) other);
+                            _gen_stack_peek_ref(C, -1, SLJIT_R1, 0);
+                            sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0,
+                                           SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME);
+                            sljit_emit_icall(C, SLJIT_CALL, SLJIT_ARGS3(32, P, P, P),
+                                             SLJIT_IMM, SLJIT_FUNC_ADDR(instanceof));
+                            _gen_load_sp_ip(C);
+                            jump_true_done = sljit_emit_jump(C, SLJIT_JUMP);
+                        }
+                        label_exact = sljit_emit_label(C);
+                        sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 1);
+                        {
+                            struct sljit_jump *jump_exact_done = sljit_emit_jump(C, SLJIT_JUMP);
+                            label_false = sljit_emit_label(C);
+                            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0);
+                            label_done = sljit_emit_label(C);
+                            sljit_set_label(jump_null, label_false);
+                            sljit_set_label(jump_not_object, label_false);
+                            sljit_set_label(jump_exact, label_exact);
+                            if (jump_true_done) {
+                                sljit_set_label(jump_true_done, label_done);
+                            }
+                            sljit_set_label(jump_exact_done, label_done);
+                            if (jump_super_match) {
+                                sljit_set_label(jump_super_match, label_exact);
+                                sljit_set_label(jump_super_null, label_false);
+                                sljit_set_label(jump_super_loop, label_super_loop);
+                            }
+                        }
+                        _gen_stack_set_int(C, -1, SLJIT_RETURN_REG, 0);
+                        ip += 3;
+                        break;
+                    }
+
+                    label_false = sljit_emit_label(C);
+                    sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_RETURN_REG, 0, SLJIT_IMM, 0);
+                    label_done = sljit_emit_label(C);
+                    sljit_set_label(jump_null, label_false);
+                    sljit_set_label(jump_not_object, label_false);
+                    sljit_set_label(jump_true_done, label_done);
+                }
                 _gen_stack_set_int(C, -1, SLJIT_RETURN_REG, 0);
 
                 ip += 3;
@@ -5355,9 +6169,7 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                         s32 idx = *((u16 *) (ip + 1));
                         s32 v = *((s16 *) (ip + 3));
                         //runtime->localvar[*((u16 *) (ip + 1))].ivalue += *((s16 *) (ip + 3));
-                        _gen_local_get_int(C, idx, SLJIT_R0, 0);
-                        sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, v);
-                        _gen_local_set_int(C, idx, SLJIT_R0, 0);
+                        _gen_iinc_local(C, idx, v);
 
                         ip += 5;
                         break;
@@ -5383,7 +6195,6 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
                 _gen_load_sp_ip(C);
                 _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_RETURN_REG, 0,
                                                   SLJIT_IMM, RUNTIME_STATUS_EXCEPTION, -1, 0);
-
                 ip += 4;
                 break;
             }
@@ -5391,37 +6202,14 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
 
             case op_ifnull:
             case op_ifnonnull: {
-                // =====================================================================
-                //                __refer ref = pop_ref(stack);
-                //                if (!ref) {
-                //
-                //                    ip += *((s16 *) (ip + 1));
-                //                } else {
-                //                    ip += 3;
-                //                }
-                // =====================================================================
-
-                s32 offset = *((s16 *) (ip + 1));
-                _gen_stack_pop_ref(C, SLJIT_R0, 0);
-                _gen_sp_apply(C);
-
-                struct sljit_jump *jump_if_true, *jump_out, *jump_away;
-                struct sljit_label *label_out, *label_true;
-                //if R0 == 0 then jump to equ_0
-                jump_if_true = sljit_emit_cmp(C, cur_inst == op_ifnull ? SLJIT_EQUAL : SLJIT_NOT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
-                {
-                    jump_out = sljit_emit_jump(C, SLJIT_JUMP);
+                sljit_s32 test_type = cur_inst == op_ifnull ? SLJIT_EQUAL : SLJIT_NOT_EQUAL;
+                if (!_gen_tos_ifnull(C, method, ip, code_idx, test_type)) {
+                    _gen_tos_flush(C);
+                    _gen_stack_pop_ref(C, SLJIT_R0, 0);
+                    _gen_sp_apply(C);
+                    _jit_emit_cond_branch(C, method, ip, code_idx,
+                                          test_type, SLJIT_R0, SLJIT_IMM, 0);
                 }
-                label_true = sljit_emit_label(C);
-                {
-                    _gen_jump_to_suspend_check(C, ip, offset);
-                    jump_away = sljit_emit_jump(C, SLJIT_JUMP);
-                    pairlist_putl(method->jump_2_pos, (s64) (intptr_t) jump_away, code_idx + offset);
-                }
-                label_out = sljit_emit_label(C);
-                //
-                sljit_set_label(jump_if_true, label_true);
-                sljit_set_label(jump_out, label_out);
 
                 ip += 3;
                 break;
@@ -5470,6 +6258,51 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
         // The taken safepoint path already published SP, PC and hot locals.
         sljit_emit_op1(C, SLJIT_MOV, SLJIT_RETURN_REG, 0, SLJIT_IMM, RUNTIME_STATUS_INTERRUPT);
         sljit_emit_return(C, SLJIT_MOV, SLJIT_RETURN_REG, 0);
+    }
+
+    /* Exception construction and dispatch are cold. Keep each guard's hot
+     * path as a single conditional branch and emit its slow edge after the
+     * normal/interrupt exits. Every edge needs its own PC for Java handler
+     * lookup, while stack/register state is flushed at the guard site. */
+    if (jit_gen_context && jit_gen_context->pending_exception_count > 0) {
+        s32 edge_idx;
+        for (edge_idx = 0; edge_idx < jit_gen_context->pending_exception_count; edge_idx++) {
+            PendingExceptionEdge *edge = &jit_gen_context->pending_exceptions[edge_idx];
+            if (edge->direct_dispatch && !edge->needs_save) {
+                continue;
+            }
+            struct sljit_label *label = sljit_emit_label(C);
+            sljit_set_label(edge->jump, label);
+            jit_gen_context->current_ip = edge->ip;
+            jit_gen_context->tos.count = 0;
+            jit_gen_context->sp_pending = 0;
+            if (!edge->direct_dispatch) {
+                if (edge->stack_adjust) {
+                    _gen_stack_size_modify(C, edge->stack_adjust);
+                }
+                if (edge->throw_type != -1) {
+                    _gen_exception_new(C, edge->throw_type);
+                }
+            }
+            /* Publish each edge's own PC/SP before entering the shared
+             * dispatcher. This also preserves the previous inline handler's
+             * state-save behavior for call-status exception edges. */
+            _gen_save_sp_pc_at(C, edge->ip);
+            edge->dispatch_jump = sljit_emit_jump(C, SLJIT_JUMP);
+            /* Slow-edge generation must not leak compile-time SP/cache state
+             * into the next edge. Runtime registers remain edge-specific. */
+            jit_gen_context->tos.count = 0;
+            jit_gen_context->sp_pending = 0;
+        }
+        {
+            struct sljit_label *label_dispatch = sljit_emit_label(C);
+            for (edge_idx = 0; edge_idx < jit_gen_context->pending_exception_count; edge_idx++) {
+                PendingExceptionEdge *edge = &jit_gen_context->pending_exceptions[edge_idx];
+                sljit_set_label(edge->direct_dispatch && !edge->needs_save ? edge->jump : edge->dispatch_jump,
+                                label_dispatch);
+            }
+            _gen_exception_handle_saved(C);
+        }
     }
     //
 
@@ -5557,16 +6390,19 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
  * Release-publish the machine-code entry for JIT->JIT direct calls.
  * gen_jit_bytecode_func() has fully initialized func/len/switch/exception
  * metadata (and SLJIT has synced its code cache) before returning, so a
- * full barrier + plain store orders the publication; the generated call
- * sites read the slot acquire-ordered.  Synchronized methods keep the
- * generic entry: their monitor protocol lives in execute_method_impl.
+ * release store orders the publication; the generated call sites read the
+ * slot acquire-ordered. A non-NULL entry also guarantees class initialization
+ * completed: methods compiled while their class is CLINITING are published
+ * later from execute_method_impl. Synchronized methods keep the generic entry.
  */
-static void _jit_publish_direct_entry(MethodInfo *method) {
-    if (method->is_sync || (method->access_flags & ACC_SYNCHRONIZED)) {
+void jit_publish_direct_entry(MethodInfo *method) {
+    if (!method || !method->converted_code || !method->_this_class
+        || !class_is_initialized(method->_this_class)
+        || method->is_sync || (method->access_flags & ACC_SYNCHRONIZED)) {
         return;
     }
-    MEMORY_BARRIER();
-    method->converted_code->jit.direct_entry = (__refer) method->converted_code->jit.func;
+    ATOMIC_STORE_RELEASE_PTR(&method->converted_code->jit.direct_entry,
+                             (__refer) method->converted_code->jit.func);
 }
 
 
@@ -5594,23 +6430,25 @@ void construct_jit(MethodInfo *method, Runtime *runtime) {
         JitGenContext context;
         JitGenContext *previous_context = jit_gen_context;
         memset(&context, 0, sizeof(context));
-        context.hot_local[0] = -1;
-        context.hot_local[1] = -1;
+        s32 i;
+        for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+            context.hot_local[i] = -1;
+        }
         jit_gen_context = &context;
         ca->jit.state = gen_jit_bytecode_func(C, method, runtime);
         jit_gen_context = previous_context;
         if (ca->jit.state == JIT_GEN_SUCCESS) {
-            /* OSR trampolines must preload the same hot-int-local
-             * registers the body's prologue loads */
+            /* OSR trampolines preload the integer locals cached by the body. */
             ca->jit.hot_local[0] = (s16) context.hot_local[0];
             ca->jit.hot_local[1] = (s16) context.hot_local[1];
         }
+        free(context.pending_exceptions);
     }
 
     if (ca->jit.state == JIT_GEN_SUCCESS) {
         s32 debug = 1;
         method->is_jit = 1;
-        _jit_publish_direct_entry(method);
+        jit_publish_direct_entry(method);
     }
 #if(JIT_CODE_DUMP)
     if (ca->jit.state == JIT_GEN_SUCCESS) {
@@ -5695,7 +6533,7 @@ void jit_set_exception_jump_addr(Runtime *runtime, CodeAttribute *ca, s32 index)
  * the interpreter calls jit_osr_execute(runtime, loop-header bc_pos):
  * the method is compiled if needed, then a per-(method, loop) trampoline
  * replicates the body prologue (native convention, same frame layout,
- * hot-int-local preload) and tail-jumps into the compiled body at the
+ * hot-local preload) and tail-jumps into the compiled body at the
  * loop-header label.  The body's own return epilogue then unwinds the
  * trampoline frame, so the compiled run returns straight to the
  * interpreter call site.  Prerequisite (checked by the caller): the
@@ -5711,6 +6549,12 @@ static __refer _jit_gen_osr_trampoline(MethodInfo *method, s32 bc_pos) {
     sljit_uw target;
     struct sljit_compiler *C;
     __refer code;
+    s32 i;
+    s32 saved_reg_count = 3;
+
+    for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+        saved_reg_count += ca->jit.hot_local[i] >= 0;
+    }
 
     if (entry_addr <= 0) {
         return NULL; /* bc_pos is not an enterable label */
@@ -5723,8 +6567,8 @@ static __refer _jit_gen_osr_trampoline(MethodInfo *method, s32 bc_pos) {
     }
     /* the frame must mirror the method body exactly, or the body's return
      * epilogue would not balance this prologue */
-    sljit_emit_enter(C, 0, SLJIT_ARGS1(W, P), JIT_SCRATCH_REGS | SLJIT_ENTER_FLOAT(5), JIT_SAVED_REGS,
-                     LOCAL_COUNT * sizeof(sljit_sw));
+    sljit_emit_enter(C, 0, SLJIT_ARGS1(W, P), JIT_SCRATCH_REGS | SLJIT_ENTER_FLOAT(5), saved_reg_count,
+                     (_jit_has_invoke_bytecode(ca) ? LOCAL_COUNT : LOCAL_CALL_CHILD) * sizeof(sljit_sw));
 
     /* replicate the body prologue; S0 is REGISTER_SP, so every
      * runtime-relative load happens before the SP assignment and the
@@ -5739,16 +6583,18 @@ static __refer _jit_gen_osr_trampoline(MethodInfo *method, s32 bc_pos) {
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK_SP, SLJIT_R0, 0);
     sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_S1, 0, SLJIT_IMM, SLJIT_OFFSETOF(Runtime, pc));
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_RUNTIME_PC, SLJIT_R0, 0);
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, thrd_info));
-    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_THREADINFO, SLJIT_R0, 0);
+    sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_THREADINFO, 0,
+                   SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, thrd_info));
+    sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_MEM1(SLJIT_SP),
+                   sizeof(sljit_sw) * LOCAL_THREADINFO, REGISTER_THREADINFO, 0);
     sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_LOCALVAR, 0, SLJIT_MEM1(SLJIT_S1), SLJIT_OFFSETOF(Runtime, localvar));
-    if (ca->jit.hot_local[0] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL0, 0, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * ca->jit.hot_local[0] + SLJIT_OFFSETOF(LocalVarItem, ivalue));
-    }
-    if (ca->jit.hot_local[1] >= 0) {
-        sljit_emit_op1(C, SLJIT_MOV_S32, REGISTER_HOT_LOCAL1, 0, SLJIT_MEM1(REGISTER_LOCALVAR),
-                       sizeof(LocalVarItem) * ca->jit.hot_local[1] + SLJIT_OFFSETOF(LocalVarItem, ivalue));
+    for (i = 0; i < JIT_HOT_INT_LOCAL_COUNT; i++) {
+        if (ca->jit.hot_local[i] >= 0) {
+            sljit_emit_op1(C, SLJIT_MOV_S32, _jit_hot_local_register(i), 0,
+                           SLJIT_MEM1(REGISTER_LOCALVAR),
+                           sizeof(LocalVarItem) * ca->jit.hot_local[i]
+                               + SLJIT_OFFSETOF(LocalVarItem, ivalue));
+        }
     }
     sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R0, 0, SLJIT_MEM1(SLJIT_SP), sizeof(sljit_sw) * LOCAL_STACK_SP);
     sljit_emit_op1(C, SLJIT_MOV_P, REGISTER_SP, 0, SLJIT_MEM1(SLJIT_R0), 0); /* S0 = sp, last */
@@ -5820,6 +6666,10 @@ void jit_init(CodeAttribute *ca) {
 }
 
 void jit_destroy(Jit *jit) {
+}
+
+void jit_publish_direct_entry(MethodInfo *method) {
+    (void) method;
 }
 
 void jit_set_exception_jump_addr(Runtime *runtime, CodeAttribute *ca, s32 index) {

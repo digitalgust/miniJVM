@@ -6,6 +6,7 @@
 #include "jvm.h"
 #include "jvm_util.h"
 #include "garbage.h"
+#include <stdint.h>
 
 //===============================    Create and load  ==================================
 
@@ -24,14 +25,13 @@ JClass *class_create(Runtime *runtime) {
     //
     jthreadlock_create(runtime, &clazz->mb);
     constant_list_create(clazz);
-    clazz->arr_class_type = pairlist_create(16);
     clazz->insFieldPtrIndex = arraylist_create(8);
     clazz->staticFieldPtrIndex = arraylist_create(4);
     clazz->supers = arraylist_create(4);
     if (!clazz->constantPool.utf8CP || !clazz->constantPool.classRef ||
         !clazz->constantPool.stringRef || !clazz->constantPool.fieldRef ||
         !clazz->constantPool.methodRef || !clazz->constantPool.interfaceMethodRef ||
-        !clazz->arr_class_type || !clazz->insFieldPtrIndex ||
+        !clazz->insFieldPtrIndex ||
         !clazz->staticFieldPtrIndex || !clazz->supers) {
         jvm_fatal_oom("class-core-metadata", sizeof(JClass));
     }
@@ -42,7 +42,6 @@ JClass *class_create(Runtime *runtime) {
 s32 class_destroy(JClass *clazz) {
     //jvm_printf("class_destroy   : %s\n", utf8_cstr(clazz->name));
     _DESTROY_CLASS(clazz);
-    pairlist_destroy(clazz->arr_class_type);
     arraylist_destroy(clazz->insFieldPtrIndex);
     arraylist_destroy(clazz->staticFieldPtrIndex);
     arraylist_destroy(clazz->supers);
@@ -52,14 +51,14 @@ s32 class_destroy(JClass *clazz) {
     }
     if (clazz->vtable) jvm_free(clazz->vtable);
     if (clazz->itable) {
-        if (clazz->itable->interfaces) jvm_free(clazz->itable->interfaces);
-        if (clazz->itable->entries) {
+        if (clazz->itable->rows) {
             s32 i;
             for (i = 0; i < clazz->itable_length; i++) {
-                if (clazz->itable->entries[i].methods) jvm_free(clazz->itable->entries[i].methods);
-                jvm_free(clazz->itable->entries[i].status);
+                ItableEntry *entry = &clazz->itable->rows[i].entry;
+                if (entry->methods) jvm_free(entry->methods);
+                jvm_free(entry->status);
             }
-            jvm_free(clazz->itable->entries);
+            jvm_free(clazz->itable->rows);
         }
         jvm_free(clazz->itable);
     }
@@ -469,10 +468,9 @@ void class_build_itable(JClass *clazz, Runtime *runtime) {
     if (itable_len > 0) {
         Itable *itable = jvm_calloc(sizeof(Itable));
         if (!itable) jvm_fatal_oom("itable", sizeof(Itable));
-        itable->interfaces = jvm_calloc(sizeof(JClass *) * itable_len);
-        itable->entries = jvm_calloc(sizeof(ItableEntry) * itable_len);
-        if (!itable->interfaces || !itable->entries) {
-            jvm_fatal_oom("itable-rows", (sizeof(JClass *) + sizeof(ItableEntry)) * itable_len);
+        itable->rows = jvm_calloc(sizeof(ItableRow) * itable_len);
+        if (!itable->rows) {
+            jvm_fatal_oom("itable-rows", sizeof(ItableRow) * itable_len);
         }
 
         s32 k;
@@ -486,12 +484,13 @@ void class_build_itable(JClass *clazz, Runtime *runtime) {
             if (!ic->iface_layout) {
                 continue; //unresolvable: row stays zero, dispatch reports not-implemented
             }
-            itable->interfaces[k] = ic;
-            itable->entries[k].slot_count = ic->iface_layout->slot_count;
+            ItableEntry *entry = &itable->rows[k].entry;
+            itable->rows[k].interface_class = ic;
+            entry->slot_count = ic->iface_layout->slot_count;
             if (ic->iface_layout->slot_count) {
-                itable->entries[k].methods = jvm_calloc(sizeof(MethodInfo *) * ic->iface_layout->slot_count);
-                itable->entries[k].status = jvm_calloc(ic->iface_layout->slot_count);
-                if (!itable->entries[k].methods || !itable->entries[k].status) {
+                entry->methods = jvm_calloc(sizeof(MethodInfo *) * ic->iface_layout->slot_count);
+                entry->status = jvm_calloc(ic->iface_layout->slot_count);
+                if (!entry->methods || !entry->status) {
                     jvm_fatal_oom("itable-slots", (sizeof(MethodInfo *) + 1) * ic->iface_layout->slot_count);
                 }
             }
@@ -501,17 +500,57 @@ void class_build_itable(JClass *clazz, Runtime *runtime) {
                 s32 status = ISLOT_ABSTRACT;
                 MethodInfo *m = _select_dispatch_method(clazz, ic->iface_layout->slots[s].name,
                                                         ic->iface_layout->slots[s].descriptor, 1, &status, runtime);
-                itable->entries[k].methods[s] = m;
-                itable->entries[k].status[s] = (u8) status;
+                entry->methods[s] = m;
+                entry->status[s] = (u8) status;
             }
         }
+
+        /* Keep interface identities in address order for lock-free binary
+         * lookup. Null rows (interfaces whose layout could not be prepared)
+         * sort first so readers can detect an incomplete table with one load. */
+        for (k = 1; k < itable_len; k++) {
+            ItableRow row = itable->rows[k];
+            uintptr_t row_key = (uintptr_t) row.interface_class;
+            s32 j = k;
+            while (j > 0
+                   && (uintptr_t) itable->rows[j - 1].interface_class > row_key) {
+                itable->rows[j] = itable->rows[j - 1];
+                j--;
+            }
+            itable->rows[j] = row;
+        }
+
         clazz->itable = itable;
         clazz->itable_length = itable_len;
     }
     arraylist_destroy(interfaces);
 }
 
+static ItableRow *_itable_find_row(Itable *itable, s32 length, JClass *interface_class) {
+    s32 i;
+    if (!itable || !itable->rows || length <= 0) return NULL;
+    for (i = 0; i < length; i++) {
+        if (itable->rows[i].interface_class == interface_class) {
+            return &itable->rows[i];
+        }
+    }
+    return NULL;
+}
+
 /* ---------------- dispatch plan resolution and target selection ------------- */
+
+static void publish_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, JClass *owner,
+                                  JClass *symbolic, s32 slot, s32 kind) {
+    /* Resolution can load or prepare classes, so only serialize publication. */
+    spin_lock(&caller->jvm->lock_cloader);
+    if (dispatch_kind_load(cmr) == DISP_UNRESOLVED) {
+        cmr->disp_slot = slot;
+        cmr->disp_owner = owner;
+        cmr->symbolic_owner = symbolic;
+        dispatch_kind_store(cmr, kind);
+    }
+    spin_unlock(&caller->jvm->lock_cloader);
+}
 
 s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
     MethodInfo *m;
@@ -545,10 +584,7 @@ s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
             /* private/static/static-initializer target in a virtual site */
             return JVM_EXCEPTION_ILLEGALACCESS;
         }
-        cmr->disp_slot = slot;
-        cmr->disp_owner = owner;
-        cmr->symbolic_owner = symbolic;
-        dispatch_kind_store(cmr, DISP_VTABLE);
+        publish_dispatch_plan(caller, cmr, owner, symbolic, slot, DISP_VTABLE);
         return 0;
     }
 
@@ -578,10 +614,7 @@ s32 resolve_dispatch_plan(Runtime *caller, ConstantMethodRef *cmr, u8 opcode) {
     if (slot < 0) {
         return JVM_EXCEPTION_NOSUCHMETHOD;
     }
-    cmr->disp_slot = slot;
-    cmr->disp_owner = owner;
-    cmr->symbolic_owner = symbolic;
-    dispatch_kind_store(cmr, DISP_ITABLE);
+    publish_dispatch_plan(caller, cmr, owner, symbolic, slot, DISP_ITABLE);
     return 0;
 }
 
@@ -619,25 +652,23 @@ s32 select_dispatch_target_resolved(ConstantMethodRef *cmr, Instance *receiver,
 
     if (kind == DISP_ITABLE) {
         Itable *it = rc->itable;
-        s32 i;
-        for (i = 0; it && i < rc->itable_length; i++) {
-            if (it->interfaces[i] == cmr->disp_owner) {
-                ItableEntry *row = &it->entries[i];
-                if (cmr->disp_slot >= 0 && cmr->disp_slot < row->slot_count
-                    && row->status[cmr->disp_slot] == ISLOT_ACCESS_ERROR) {
-                    return JVM_EXCEPTION_ILLEGALACCESS;
-                }
-                if (cmr->disp_slot < row->slot_count
-                    && row->status[cmr->disp_slot] == ISLOT_OK
-                    && row->methods[cmr->disp_slot]) {
-                    *target = row->methods[cmr->disp_slot];
-                    return 0;
-                }
-                return (row->slot_count && cmr->disp_slot < row->slot_count
-                        && row->status[cmr->disp_slot] == ISLOT_CONFLICT)
-                           ? JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE
-                           : JVM_EXCEPTION_ABSTRACTMETHOD;
+        ItableRow *candidate = _itable_find_row(it, rc->itable_length, cmr->disp_owner);
+        if (candidate) {
+            ItableEntry *row = &candidate->entry;
+            if (cmr->disp_slot >= 0 && cmr->disp_slot < row->slot_count
+                && row->status[cmr->disp_slot] == ISLOT_ACCESS_ERROR) {
+                return JVM_EXCEPTION_ILLEGALACCESS;
             }
+            if (cmr->disp_slot < row->slot_count
+                && row->status[cmr->disp_slot] == ISLOT_OK
+                && row->methods[cmr->disp_slot]) {
+                *target = row->methods[cmr->disp_slot];
+                return 0;
+            }
+            return (row->slot_count && cmr->disp_slot < row->slot_count
+                    && row->status[cmr->disp_slot] == ISLOT_CONFLICT)
+                       ? JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE
+                       : JVM_EXCEPTION_ABSTRACTMETHOD;
         }
         return JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE; //receiver implements no such interface row
     }
@@ -650,9 +681,7 @@ s32 select_dispatch_target(Runtime *caller, ConstantMethodRef *cmr, Instance *re
     s32 kind = dispatch_kind_load(cmr);
     if (kind == DISP_UNRESOLVED) {
         s32 err;
-        spin_lock(&caller->jvm->lock_cloader);
         err = resolve_dispatch_plan(caller, cmr, opcode);
-        spin_unlock(&caller->jvm->lock_cloader);
         if (err) {
             *target = NULL;
             return err;
@@ -668,9 +697,36 @@ s32 select_dispatch_target(Runtime *caller, ConstantMethodRef *cmr, Instance *re
  * @param clazz class
  * @return ret
  */
+static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime);
+
 s32 class_prepar(Instance *loader, JClass *clazz, Runtime *runtime) {
-    if (clazz->status >= CLASS_STATUS_PREPARING)return 0;
-    clazz->status = CLASS_STATUS_PREPARING;
+    /* C locals are invisible to GC while this thread waits or calls Java.
+     * JClass shares the MemoryBlock header used by the temporary root table. */
+    instance_hold_to_thread((Instance *) clazz, runtime);
+    s32 result = class_prepar_rooted(loader, clazz, runtime);
+    instance_release_from_thread((Instance *) clazz, runtime);
+    return result;
+}
+
+static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime) {
+    MiniJVM *jvm = runtime->jvm;
+    JavaThreadInfo *thread_info = runtime->thrd_info;
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    while (clazz->status == CLASS_STATUS_PREPARING && clazz->preparing_owner != thread_info) {
+        jthread_block_enter(runtime);
+        vm_share_wait(jvm);
+        vm_share_unlock(jvm);
+        jthread_block_exit(runtime);
+        vm_share_lock(jvm);
+        vm_share_wait_gc_class_gate(runtime);
+    }
+    if (clazz->status >= CLASS_STATUS_PREPARING) {
+        vm_share_unlock(jvm);
+        return 0;
+    }
+    clazz->preparing_owner = thread_info;
+    ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_PREPARING);
 
     s32 ret = 0;
     s32 superid = clazz->cff.super_class;
@@ -888,26 +944,119 @@ s32 class_prepar(Instance *loader, JClass *clazz, Runtime *runtime) {
         class_build_itable(clazz, runtime);
     }
 
-    clazz->status = CLASS_STATUS_PREPARED;
+    ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_PREPARED);
+    clazz->preparing_owner = NULL;
+    vm_share_notifyall(jvm);
+    vm_share_unlock(jvm);
     return ret;
 }
 
-/**
- * To execute static code, you need to load the bytecode into the class
- * and initialize the static variable area.
- * @param clazz class
- * @param runtime  runtime
- */
-void class_clinit(JClass *clazz, Runtime *runtime) {
-    vm_share_lock(runtime->jvm);
-    runtime->thrd_info->no_pause++;
-    if (clazz->status < CLASS_STATUS_PREPARED) {
-        class_prepar(clazz->jloader, clazz, runtime);
+/* Convert a failed <clinit> to the throwable seen at the active use. */
+static s32 class_init_exception(Runtime *runtime) {
+    RuntimeStack *stack = runtime->stack;
+    Instance *cause = (stack->sp - 1)->ins;
+    JClass *type = cause->mb.clazz;
+    JClass *wrapper;
+    MethodInfo *ctor;
+    Instance *error;
+    s32 status;
+    /* Errors propagate unchanged. Keep the cause rooted on the operand
+     * stack until construction of the wrapper has completed. */
+    for (; type; type = type->superclass) {
+        if (utf8_equals_c(type->name, "java/lang/Error")) return RUNTIME_STATUS_EXCEPTION;
     }
-    if (clazz->status < CLASS_STATUS_CLINITING) {
-        clazz->status = CLASS_STATUS_CLINITING;
+    wrapper = classes_load_get_with_clinit_c(NULL, "java/lang/ExceptionInInitializerError", runtime);
+    if (!wrapper) return RUNTIME_STATUS_EXCEPTION;
+    ctor = find_methodInfo_by_name_c("java/lang/ExceptionInInitializerError", "<init>",
+                                     "(Ljava/lang/Throwable;)V", NULL, runtime);
+    if (!ctor) return RUNTIME_STATUS_EXCEPTION;
+    error = instance_create(runtime, wrapper);
+    if (!error) {
+        --stack->sp;
+        return exception_throw_out_of_memory(runtime);
+    }
+    push_ref(stack, error);
+    push_ref(stack, cause);
+    status = execute_method_impl(ctor, runtime);
+    if (status == RUNTIME_STATUS_EXCEPTION) error = pop_ref(stack);
+    else if (status != RUNTIME_STATUS_NORMAL) return status;
+    (stack->sp - 1)->ins = error;
+    return RUNTIME_STATUS_EXCEPTION;
+}
 
-        s32 i, len;
+/* The VM lock publishes initialization state; clinit_owner lets competing
+ * threads wait while the Java initializer runs without that lock. A recursive
+ * access by the owner may use the current values. */
+static s32 class_clinit_rooted(JClass *clazz, Runtime *runtime);
+
+s32 class_clinit(JClass *clazz, Runtime *runtime) {
+    /* C locals are invisible to GC while this thread waits or calls Java.
+     * JClass shares the MemoryBlock header used by the temporary root table. */
+    instance_hold_to_thread((Instance *) clazz, runtime);
+    s32 result = class_clinit_rooted(clazz, runtime);
+    instance_release_from_thread((Instance *) clazz, runtime);
+    return result;
+}
+
+static s32 class_clinit_rooted(JClass *clazz, Runtime *runtime) {
+    s32 status = RUNTIME_STATUS_NORMAL;
+    MiniJVM *jvm = runtime->jvm;
+    JavaThreadInfo *thread_info = runtime->thrd_info;
+    s32 i, len;
+
+    vm_share_lock(jvm);
+    vm_share_wait_gc_class_gate(runtime);
+    for (;;) {
+        if (class_is_initialized(clazz)) {
+            vm_share_unlock(jvm);
+            return RUNTIME_STATUS_NORMAL;
+        }
+        if (clazz->status == CLASS_STATUS_CLINIT_FAILED) {
+            vm_share_unlock(jvm);
+            Instance *error = exception_create(JVM_ERROR_NOCLASSDEFFOUND, runtime);
+            if (error) {
+                push_ref(runtime->stack, error);
+                return RUNTIME_STATUS_EXCEPTION;
+            }
+            return exception_throw_out_of_memory(runtime);
+        }
+        if (clazz->clinit_owner == thread_info) {
+            /* The initializing thread may recursively use the class. */
+            vm_share_unlock(jvm);
+            return RUNTIME_STATUS_NORMAL;
+        }
+        if (!clazz->clinit_owner) {
+            if (clazz->status < CLASS_STATUS_PREPARED) {
+                class_prepar(clazz->jloader, clazz, runtime);
+                if (clazz->status < CLASS_STATUS_PREPARED) {
+                    /* The preparing thread recursively requested initialization
+                     * before this class was ready. */
+                    vm_share_unlock(jvm);
+                    Instance *error = exception_create_str(JVM_ERROR_NOCLASSDEFFOUND, runtime,
+                                                           "class initialization during preparation");
+                    if (!error) return exception_throw_out_of_memory(runtime);
+                    push_ref(runtime->stack, error);
+                    return RUNTIME_STATUS_EXCEPTION;
+                }
+                continue;
+            }
+            break;
+        }
+
+        /* A second thread must wait for the owner to publish the final class
+         * status. cnd_wait releases vm_share_lock while the waiter sleeps, so
+         * the initializer and GC rendezvous can both make progress. */
+        jthread_block_enter(runtime);
+        vm_share_wait(jvm);
+        vm_share_unlock(jvm);
+        jthread_block_exit(runtime);
+        vm_share_lock(jvm);
+        vm_share_wait_gc_class_gate(runtime);
+    }
+
+    clazz->clinit_owner = thread_info;
+    if (clazz->status < CLASS_STATUS_CLINITING) {
+        ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_CLINITING);
 
         /**
          * Convert some index references to memory object references to speed up bytecode execution
@@ -935,13 +1084,10 @@ void class_clinit(JClass *clazz, Runtime *runtime) {
         for (i = 0; i < clazz->constantPool.fieldRef->length; i++) {
             ConstantFieldRef *cfr = (ConstantFieldRef *) arraylist_get_value(clazz->constantPool.fieldRef, i);
             FieldInfo *fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-            cfr->fieldInfo = fi;
+            field_ref_publish(cfr, fi);
             if (!fi) {
                 jvm_printf("field not found %s.%s \n", utf8_cstr(class_get_constant_classref(clazz, cfr->classIndex)->name), utf8_cstr(class_get_constant_utf8(clazz, class_get_constant_name_and_type(clazz, cfr->nameAndTypeIndex)->nameIndex)->utfstr));
                 fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-            }
-            if (fi->_this_class->status < CLASS_STATUS_CLINITED) {
-                //class_clinit(fi->_this_class, runtime); //init here would too early
             }
         }
         //find finalize method, but not process java.lang.Object.finalize()
@@ -960,6 +1106,10 @@ void class_clinit(JClass *clazz, Runtime *runtime) {
             Instance *jstr = hashtable_get(runtime->jvm->table_jstring_const, cutf->utfstr);
             if (!jstr) {
                 jstr = jstring_create(cutf->utfstr, runtime);
+                if (!jstr) {
+                    status = exception_throw_out_of_memory(runtime);
+                    goto publish_init;
+                }
                 Utf8String *ustr = utf8_create_copy(cutf->utfstr);
                 hashtable_put(runtime->jvm->table_jstring_const, ustr, jstr);
                 gc_obj_hold(runtime->jvm->collector, jstr);
@@ -1012,33 +1162,40 @@ void class_clinit(JClass *clazz, Runtime *runtime) {
                 }
             }
         }
+    }
 
-        //Initialize the base class first
-        JClass *superclass = getSuperClass(clazz);
-        if (superclass && superclass->status < CLASS_STATUS_CLINITED) {
-            class_clinit(superclass, runtime);
-        }
+    /* Keep the class reserved by clinit_owner, but never hold vm_share while
+     * running Java code. The class remains rooted across safepoints. */
+    u32 vm_share_depth = vm_share_unlock_all(jvm);
 
+    JClass *superclass = getSuperClass(clazz);
+    if (superclass && !class_is_initialized(superclass)) {
+        status = class_clinit(superclass, runtime);
+    }
+
+    if (!status) {
         MethodPool *p = &(clazz->methodPool);
         for (i = 0; i < p->method_used; i++) {
-            //jvm_printf("%s,%s\n", utf8_cstr(p->methodRef[i].name), utf8_cstr(p->methodRef[i].descriptor));
             MethodInfo *mi = &(p->method[i]);
             if (utf8_equals_c(mi->name, STR_METHOD_CLINIT)) {
-                s32 ret = execute_method_impl(mi, runtime);
-                if (ret == RUNTIME_STATUS_EXCEPTION) {
-                    print_exception(runtime);
+                status = execute_method_impl(mi, runtime);
+                if (status == RUNTIME_STATUS_EXCEPTION) {
+                    status = class_init_exception(runtime);
                 }
-                //jvm_printf("clinit %s.%s\n", utf8_cstr(clazz->name), utf8_cstr(mi->name));
                 break;
             }
         }
-#if _JVM_DEBUG_LOG_LEVEL > 2
-        //jvm_printf("hold class %s\n", utf8_cstr(clazz->name));
-#endif
-        clazz->status = CLASS_STATUS_CLINITED;
     }
-    runtime->thrd_info->no_pause--;
-    vm_share_unlock(runtime->jvm);
+    vm_share_relock(jvm, vm_share_depth);
+    vm_share_wait_gc_class_gate(runtime);
+publish_init:
+    ATOMIC_STORE_RELEASE32(&clazz->status,
+                           status ? CLASS_STATUS_CLINIT_FAILED : CLASS_STATUS_CLINITED);
+    clazz->clinit_owner = NULL;
+    vm_share_notifyall(jvm);
+    vm_share_unlock(jvm);
+    check_suspend_and_pause(runtime);
+    return status;
 }
 
 
@@ -1052,7 +1209,7 @@ u8 isSonOfInterface(JClass *clazz, JClass *son, Runtime *runtime) {
     s32 i;
     for (i = 0; i < son->interfacePool.clasz_used; i++) {
         ConstantClassRef *ccr = (son->interfacePool.clasz + i);
-        JClass *other = classes_load_get_with_clinit(son->jloader, class_get_constant_utf8(son, ccr->stringIndex)->utfstr, runtime);
+        JClass *other = classes_load_get_with_resolve(son->jloader, class_get_constant_utf8(son, ccr->stringIndex)->utfstr, runtime);
         if (clazz == other) {
             return 1;
         } else {
@@ -1067,8 +1224,11 @@ u8 assignable_from(JClass *clazzParent, JClass *clazzSon) {
     if (!clazzParent || !clazzSon) return 0;
     if (clazzParent == clazzSon) return 1;
 
-    u8 parent_is_array = clazzParent->name && utf8_char_at(clazzParent->name, 0) == '[';
-    u8 son_is_array = clazzSon->name && utf8_char_at(clazzSon->name, 0) == '[';
+    /* Array classes always carry their immediate component class. This is
+     * cheaper and uses the class metadata directly instead of re-reading the
+     * first byte of each descriptor on every type check. */
+    u8 parent_is_array = clazzParent->component_class != NULL;
+    u8 son_is_array = clazzSon->component_class != NULL;
     if (son_is_array) {
         if (!parent_is_array) {
             return utf8_equals_c(clazzParent->name, STR_CLASS_JAVA_LANG_OBJECT)
@@ -1086,8 +1246,46 @@ u8 assignable_from(JClass *clazzParent, JClass *clazzSon) {
     }
     if (parent_is_array) return 0;
 
+    /* A prepared class's itable is already a compact, immutable list of its
+     * interfaces.  Checking interface assignability through it avoids
+     * walking class entries and testing ACC_INTERFACE on every entry in the
+     * wider supers closure.  During preparation (before the itable exists),
+     * or when the source itself is an interface, retain the supers fallback. */
+    if ((clazzParent->cff.access_flags & ACC_INTERFACE)
+        && !(clazzSon->cff.access_flags & ACC_INTERFACE)
+        && !(clazzSon->is_primitive)) {
+        if (clazzSon->itable) {
+            if (_itable_find_row(clazzSon->itable, clazzSon->itable_length,
+                                 clazzParent)) {
+                return 1;
+            }
+            /* Incomplete rows sort first. Preserve the superclass-closure
+             * fallback when any interface layout could not be prepared. */
+            if (!clazzSon->itable_length
+                || clazzSon->itable->rows[0].interface_class) {
+                return 0;
+            }
+        }
+        if (!clazzSon->itable && clazzSon->status >= CLASS_STATUS_PREPARED) return 0;
+    }
+
+    /* Class parents can only match the superclass chain. The flattened
+     * supers list also contains every interface, so scanning it for a class
+     * parent needlessly walks unrelated interfaces on common type checks. */
+    if (!(clazzParent->cff.access_flags & ACC_INTERFACE)
+        && !(clazzSon->cff.access_flags & ACC_INTERFACE)) {
+        JClass *super = clazzSon->superclass;
+        while (super) {
+            if (clazzParent == super) {
+                return 1;
+            }
+            super = super->superclass;
+        }
+        return 0;
+    }
+
     s32 i, imax;
-    for (i = 0, imax = clazzSon->supers->length; i < imax; i++) {
+    for (i = 1, imax = clazzSon->supers->length; i < imax; i++) {
         JClass *cl = clazzSon->supers->data[i];
         if (clazzParent == cl) {
             return 1;
@@ -1105,11 +1303,22 @@ JClass *getSuperClass(JClass *clazz) {
 
 JClass *getClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime) {
     ConstantClassRef *ccf = class_get_constant_classref(clazz, index);
-    if (!ccf->clazz) {
-        Utf8String *clsName = class_get_utf8_string(clazz, ccf->stringIndex);
-        ccf->clazz = classes_load_get_with_clinit(clazz->jloader, clsName, runtime);
+    JClass *target = ATOMIC_LOAD_ACQUIRE_PTR(&ccf->clazz);
+    if (!target) {
+        target = classes_load_get_with_resolve(clazz->jloader, ccf->name, runtime);
+        if (target) ATOMIC_STORE_RELEASE_PTR(&ccf->clazz, target);
     }
-    return ccf->clazz;
+    return target;
+}
+
+JClass *getArrayClassByConstantClassRef(JClass *clazz, s32 index, Runtime *runtime) {
+    ConstantClassRef *ref = class_get_constant_classref(clazz, index);
+    JClass *array = ATOMIC_LOAD_ACQUIRE_PTR(&ref->array_class);
+    if (!array) {
+        array = array_class_get_by_name(runtime, clazz->jloader, ref->name);
+        if (array) ATOMIC_STORE_RELEASE_PTR(&ref->array_class, array);
+    }
+    return array;
 }
 
 

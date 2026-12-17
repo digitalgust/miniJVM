@@ -21,7 +21,7 @@ Utf8String *utf8_create() {
 
     /* Allocate the data array */
 
-    uni_str->data = jvm_calloc(length * sizeof(utf8_char));
+    uni_str->data = jvm_calloc((length + 1) * sizeof(utf8_char));
 
     if (uni_str->data == NULL) {
         jvm_free(uni_str);
@@ -70,6 +70,7 @@ void utf8_clear(Utf8String *ustr) {
     /* To clear the list, simply set the arr_length to zero */
 
     ustr->length = 0;
+    ustr->data[0] = 0;
     ustr->hash = 0;
 }
 
@@ -80,18 +81,32 @@ void utf8_append(Utf8String *a1, Utf8String *a2) {
 
 void utf8_append_part(Utf8String *a1, Utf8String *a2, int start, int len) {
     if (a1 == NULL || a2 == NULL)return;
-    _utf8_space_require(a1, len);
+    if (len > a1->_alloced - a1->length && !_utf8_space_require(a1, len)) return;
     memcpy(a1->data + a1->length, a2->data + start * sizeof(utf8_char), len * sizeof(utf8_char));
     a1->length += len;
+    a1->data[a1->length] = 0;
+    a1->hash = 0;
 }
 
 void utf8_append_c(Utf8String *a1, char const *a2) {
-    int i = 0;
-    for (i = 0;; i++) {
-        char ch = a2[i];
-        if (ch == 0)break;
-        utf8_pushback(a1, ch);
+    if (a1 == NULL || a2 == NULL) return;
+
+    int append_len = (int) strlen(a2);
+    if (append_len <= 0) return;
+
+    int old_len = a1->length;
+    int available = a1->_alloced - old_len;
+    if (append_len > available && !_utf8_space_require(a1, append_len)) {
+        /* Match the old per-byte loop when expansion fails: append the bytes
+         * that still fit in the existing buffer. */
+        append_len = available;
     }
+    if (append_len <= 0) return;
+
+    memmove(a1->data + old_len, a2, (size_t) append_len);
+    a1->length = old_len + append_len;
+    a1->data[a1->length] = 0;
+    a1->hash = 0;
 }
 
 void utf8_append_data(Utf8String *a1, char const *a2, s32 size) {
@@ -184,8 +199,6 @@ void utf8_substring(Utf8String *a1, int start, int end) {
 }
 
 char const *utf8_cstr(Utf8String *a1) {
-    _utf8_space_require(a1, 1);
-    a1->data[a1->length] = 0;
     return (char *) &(a1->data[0]);
 }
 
@@ -365,6 +378,15 @@ static inline int _utf8_equals_impl(utf8_char *a1, int count1, utf8_char *a2, in
     if (a1 == NULL || a2 == NULL)return 0;
     if (count1 != count2)return 0;
 
+    while (count1 >= 8) {
+        u64 left, right;
+        memcpy(&left, a1, sizeof(left));
+        memcpy(&right, a2, sizeof(right));
+        if (left != right) return 0;
+        a1 += 8;
+        a2 += 8;
+        count1 -= 8;
+    }
     int i = 0;
     for (; i < count1; i++) {
         if (a1[i] != a2[i]) {
@@ -376,6 +398,9 @@ static inline int _utf8_equals_impl(utf8_char *a1, int count1, utf8_char *a2, in
 
 int utf8_equals(Utf8String *a1, Utf8String *a2) {
     if (a1 && a2) {
+        if (a1 == a2) return 1;
+        if (a1->length != a2->length) return 0;
+        if (a1->data && a1->data == a2->data) return 1;
         if (_utf8_hashCode(a1) != _utf8_hashCode(a2))return 0;
         return _utf8_equals_impl(a1->data, a1->length, a2->data, a2->length);
     }
@@ -429,13 +454,14 @@ int _utf8_space_require(Utf8String *ustr, int need) {
 
     /* Reallocate the array to the new size */
 
-    data = jvm_malloc(sizeof(utf8_char) * newsize);
+    data = jvm_malloc(sizeof(utf8_char) * (newsize + 1));
     if (data == NULL) {
         return 0;
     }
 
     /* Copy existing data to new memory */
     memmove(data, ustr->data, sizeof(utf8_char) * ustr->length);
+    data[ustr->length] = 0;
 
     /* Free old memory */
     jvm_free(ustr->data);
@@ -454,6 +480,7 @@ int utf8_expand(Utf8String *ustr, int newlen) {
         }
     }
     ustr->length = newlen;
+    ustr->data[newlen] = 0;
     ustr->hash = 0;
     return 1;
 }
@@ -484,6 +511,7 @@ int utf8_insert(Utf8String *ustr, int index, utf8_char data) {
 
     ustr->data[index] = data;
     ++ustr->length;
+    ustr->data[ustr->length] = 0;
     ustr->hash = 0;
     return 1;
 }
@@ -512,6 +540,7 @@ void utf8_remove_range(Utf8String *ustr, int index, int length) {
     /* Decrease the counter */
 
     ustr->length -= length;
+    ustr->data[ustr->length] = 0;
     ustr->hash = 0;
 }
 
@@ -520,9 +549,27 @@ void utf8_remove(Utf8String *ustr, int index) {
 }
 
 int utf8_index_of(Utf8String *ustr, utf8_char data) {
-    int i;
+    int i = 0;
+    const u64 ones = 0x0101010101010101ULL;
+    const u64 high_bits = 0x8080808080808080ULL;
+    u64 repeated = (u64) data * ones;
 
-    for (i = 0; i < ustr->length; ++i) {
+    if (!ustr || !ustr->data) return -1;
+    while (ustr->length - i >= 8) {
+        u64 word;
+        u64 matches;
+        memcpy(&word, ustr->data + i, sizeof(word));
+        matches = word ^ repeated;
+        if (((matches - ones) & ~matches & high_bits) != 0) {
+            int end = i + 8;
+            for (; i < end; i++) {
+                if (ustr->data[i] == data) return i;
+            }
+        } else {
+            i += 8;
+        }
+    }
+    for (; i < ustr->length; ++i) {
         if (ustr->data[i] == data)
             return i;
     }
@@ -574,6 +621,16 @@ s32 utf8_2_unicode(Utf8String *ustr, u16 *jchar_arr, s32 jchar_arr_u16_len) {
     c8 *pOutput = (c8 *) &codepoint;
 
     while (*pInput) {
+        /* ASCII is overwhelmingly common in Java source and class names.
+         * Avoid the UTF-8 length decoder and switch for this one-byte case. */
+        if ((u8) *pInput < 0x80u) {
+            if (outputSize < jchar_arr_u16_len) {
+                *jchar_arr++ = (u16) (u8) *pInput;
+            }
+            outputSize++;
+            pInput++;
+            continue;
+        }
         //*Unic = 0x0; // 把 *Unic 初始化为全零
         s32 utfbytes = enc_get_utf8_size(pInput);
         if (utfbytes < 1) {

@@ -174,12 +174,20 @@ public class SHA1 extends MessageDigest {
 
     @Override
     public int digest(byte[] buf, int offset, int len) throws DigestException {
-        return 0;
+        byte[] sha1 = digest();
+        if (len >= sha1.length) {
+            System.arraycopy(sha1, 0, buf, offset, sha1.length);
+            return sha1.length;
+        } else {
+            System.arraycopy(sha1, 0, buf, offset, len);
+            return len;
+        }
     }
 
     @Override
     public byte[] digest(byte[] input) {
-        return new byte[0];
+        update(input);
+        return digest();
     }
 
 

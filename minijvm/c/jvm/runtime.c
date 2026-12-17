@@ -13,6 +13,7 @@ RuntimeStack *stack_create(s32 entry_size) {
     stack->store = (StackEntry *) jvm_calloc(sizeof(StackEntry) * entry_size);
     stack->sp = stack->store;
     stack->max_size = entry_size;
+    stack->store_end = stack->store + entry_size;
     return stack;
 }
 
@@ -126,7 +127,7 @@ Runtime *runtime_create(MiniJVM *jvm) {
     return runtime;
 }
 
-void runtime_destroy(Runtime *runtime) {
+void runtime_detach_mutator(Runtime *runtime) {
     //top runtimes own the per-thread Immix allocation context
     if (runtime->thrd_info && runtime->thrd_info->top_runtime == runtime &&
         runtime->jvm && runtime->jvm->collector) {
@@ -135,6 +136,10 @@ void runtime_destroy(Runtime *runtime) {
             runtime->thrd_info->immix_mutator = NULL;
         }
     }
+}
+
+void runtime_destroy(Runtime *runtime) {
+    runtime_detach_mutator(runtime);
     runtime_destroy_inl(runtime);
 }
 

@@ -44,6 +44,7 @@ public class GList extends GContainer {
 
     protected String preicon;
     protected List<Integer> selected = new ArrayList();
+    protected int keyboardIndex = -1;
     protected boolean pulldown;
     private float popupWidth;
     private float popupMaxWidth;
@@ -191,14 +192,25 @@ public class GList extends GContainer {
 
     public void add(int index, GObject gli) {
         if (gli != null && gli instanceof GListItem) {
+            int insertIndex = Math.max(0, Math.min(index, getElementSize()));
             popView.addImpl(index, gli);
             ((GListItem) gli).list = this;
+            if (keyboardIndex >= insertIndex) keyboardIndex++;
             sizeAdjust();
         }
     }
 
     public void remove(int index) {
+        int oldKeyboardIndex = keyboardIndex;
         popView.removeImpl(index);
+        int size = getElementSize();
+        if (size == 0) {
+            keyboardIndex = -1;
+        } else if (oldKeyboardIndex == index) {
+            keyboardIndex = Math.min(index, size - 1);
+        } else if (oldKeyboardIndex > index) {
+            keyboardIndex = oldKeyboardIndex - 1;
+        }
         sizeAdjust();
     }
 
@@ -206,8 +218,8 @@ public class GList extends GContainer {
         if (!(go instanceof GListItem)) {
             throw new IllegalArgumentException("need GListItem");
         }
-        popView.removeImpl(go);
-        sizeAdjust();
+        int index = getItemIndex((GListItem) go);
+        if (index >= 0) remove(index);
     }
 
     public GListItem[] getItems() {
@@ -241,6 +253,7 @@ public class GList extends GContainer {
         // Selection is stored as item indices. Keeping those indices after the
         // items are replaced makes unrelated new items appear selected.
         selected.clear();
+        keyboardIndex = -1;
         popView.clearImpl();
         sizeAdjust();
     }
@@ -450,35 +463,103 @@ public class GList extends GContainer {
         this.selected.clear();
         if (i >= 0 && i < this.popView.getElementsImpl().size()) {
             this.selected.add(i);
-            float viewHeight = this.popView.getH();
-            float itemHeight = this.list_item_heigh;
-            float currentScrollY = this.popView.getScrollY();
-            float totalContentHeight = (float) this.getElementSize() * itemHeight;
-            float visibleTopY = currentScrollY * (totalContentHeight - viewHeight);
-            float visibleBottomY = visibleTopY + viewHeight;
-            float itemTopY = (float) i * itemHeight;
-            float itemBottomY = itemTopY + itemHeight;
-            boolean itemVisible = itemTopY >= visibleTopY && itemBottomY <= visibleBottomY;
-            if (!itemVisible) {
-                float targetScrollY;
-                if (itemTopY < visibleTopY) {
-                    targetScrollY = itemTopY / (totalContentHeight - viewHeight);
-                } else {
-                    targetScrollY = (itemBottomY - viewHeight) / (totalContentHeight - viewHeight);
-                }
-
-                if (targetScrollY < 0.0F) {
-                    targetScrollY = 0.0F;
-                }
-
-                if (targetScrollY > 1.0F) {
-                    targetScrollY = 1.0F;
-                }
-
-                this.popView.setScrollY(targetScrollY);
-            }
+            keyboardIndex = i;
+            ensureItemVisible(i);
+        } else {
+            keyboardIndex = -1;
         }
 
+    }
+
+    private void ensureItemVisible(int index) {
+        float viewHeight = popView.getH();
+        float itemHeight = list_item_heigh;
+        float maxScroll = getElementSize() * itemHeight - viewHeight;
+        if (viewHeight <= 0 || itemHeight <= 0 || maxScroll <= 0) return;
+
+        float visibleTop = popView.getScrollY() * maxScroll;
+        float visibleBottom = visibleTop + viewHeight;
+        float itemTop = index * itemHeight;
+        float itemBottom = itemTop + itemHeight;
+        if (itemTop < visibleTop) {
+            popView.setScrollY(Math.max(0f, Math.min(1f, itemTop / maxScroll)));
+        } else if (itemBottom > visibleBottom) {
+            popView.setScrollY(Math.max(0f, Math.min(1f, (itemBottom - viewHeight) / maxScroll)));
+        }
+    }
+
+    private boolean moveKeyboardCursor(int direction) {
+        int size = getElementSize();
+        if (size == 0) return false;
+
+        int index = keyboardIndex;
+        if (index < 0 || index >= size) {
+            int selectedIndex = getSelectedIndex();
+            if (selectedIndex >= 0 && selectedIndex < size) {
+                index = selectedIndex;
+            } else {
+                index = direction > 0 ? -1 : 0;
+            }
+        }
+        index += direction;
+        if (index < 0) index = size - 1;
+        else if (index >= size) index = 0;
+
+        keyboardIndex = index;
+        if (selectMode == MODE_SINGLE_SELECT) {
+            setSelectedIndex(index);
+        } else {
+            ensureItemVisible(index);
+        }
+        GForm.flush();
+        return true;
+    }
+
+    private void activateKeyboardItem() {
+        int size = getElementSize();
+        if (size == 0) return;
+
+        if (keyboardIndex < 0 || keyboardIndex >= size) {
+            int selectedIndex = getSelectedIndex();
+            keyboardIndex = selectedIndex >= 0 && selectedIndex < size ? selectedIndex : 0;
+        }
+        GListItem item = getItem(keyboardIndex);
+        if (item != null) {
+            item.select();
+            doAction();
+        }
+    }
+
+    private boolean handleGlfwListKey(int key, int action) {
+        if (key == Glfw.GLFW_KEY_UP || key == Glfw.GLFW_KEY_DOWN) {
+            if (action == Glfw.GLFW_PRESS || action == Glfw.GLFW_REPEAT) {
+                moveKeyboardCursor(key == Glfw.GLFW_KEY_UP ? -1 : 1);
+            }
+            return true;
+        }
+        if (key == Glfw.GLFW_KEY_ENTER || key == Glfw.GLFW_KEY_KP_ENTER) {
+            if (action == Glfw.GLFW_PRESS) activateKeyboardItem();
+            return true;
+        }
+        return false;
+    }
+
+    private boolean handleGlfmListKey(int key, int action) {
+        if (key == Glfm.GLFMKeyUp || key == Glfm.GLFMKeyDown) {
+            if (action == Glfm.GLFMKeyActionPressed || action == Glfm.GLFMKeyActionRepeated) {
+                moveKeyboardCursor(key == Glfm.GLFMKeyUp ? -1 : 1);
+            }
+            return true;
+        }
+        if (key == Glfm.GLFMKeyEnter || key == Glfm.GLFMKeyNavSelect) {
+            if (action == Glfm.GLFMKeyActionPressed) activateKeyboardItem();
+            return true;
+        }
+        return false;
+    }
+
+    boolean isKeyboardIndex(int index) {
+        return keyboardIndex == index;
     }
 
 
@@ -495,6 +576,14 @@ public class GList extends GContainer {
         selected.clear();
         for (int i = 0; i < s.length; i++) {
             selected.add(s[i]);
+        }
+        keyboardIndex = -1;
+        for (int i = 0; i < selected.size(); i++) {
+            int index = selected.get(i);
+            if (index >= 0 && index < getElementSize()) {
+                keyboardIndex = index;
+                break;
+            }
         }
     }
 
@@ -520,6 +609,7 @@ public class GList extends GContainer {
     }
 
     void select(int index) {
+        if (index >= 0 && index < getElementSize()) keyboardIndex = index;
         if (selectMode == MODE_SINGLE_SELECT) {
             selected.clear();
             selected.add(Integer.valueOf(index));
@@ -576,7 +666,9 @@ public class GList extends GContainer {
     }
 
     public void sort(Comparator<? super GObject> c) {
+        GListItem cursorItem = getItem(keyboardIndex);
         popView.sort(c);
+        keyboardIndex = getItemIndex(cursorItem);
         sizeAdjust();
     }
 
@@ -607,6 +699,18 @@ public class GList extends GContainer {
     @Override
     public void mouseButtonEvent(int button, boolean pressed, int x, int y) {
         super.mouseButtonEvent(button, pressed, x, y);
+    }
+
+    @Override
+    public void keyEventGlfw(int key, int scanCode, int action, int mods) {
+        if (showMode == MODE_MULTI_SHOW && handleGlfwListKey(key, action)) return;
+        super.keyEventGlfw(key, scanCode, action, mods);
+    }
+
+    @Override
+    public void keyEventGlfm(int key, int action, int mods) {
+        if (showMode == MODE_MULTI_SHOW && handleGlfmListKey(key, action)) return;
+        super.keyEventGlfm(key, action, mods);
     }
 
     /**
@@ -788,36 +892,27 @@ public class GList extends GContainer {
         @Override
         public void keyEventGlfw(int key, int scanCode, int action, int mods) {
             if (parent == null || parent.getCurrent() != this) return;
-            if (action == Glfw.GLFW_PRESS) {
-                if (key == Glfw.GLFW_KEY_ESCAPE) {
-                    closePopup();
-                } else if (key == Glfw.GLFW_KEY_UP) {
-                    if (popView.elements.isEmpty()) return;
-                    int selectIndex = getSelectedIndex();
-                    selectIndex -= 1;
-                    if (selectIndex < 0) selectIndex = popView.getElementSize() - 1;
-                    select(selectIndex);
-                    setCurrent(getSelectedItem());
-                } else if (key == Glfw.GLFW_KEY_DOWN) {
-                    if (popView.elements.isEmpty()) return;
-                    int selectIndex = getSelectedIndex();
-                    selectIndex += 1;
-                    if (selectIndex >= popView.getElementSize()) selectIndex = 0;
-                    select(selectIndex);
-                    setCurrent(getSelectedItem());
-                } else if (action == Glfw.GLFW_PRESS) {
-                    closePopup();
-
-                    if (key == Glfw.GLFW_KEY_ENTER) {
-                        GListItem li = getSelectedItem();
-                        if (li != null) {
-                            li.select();
-                            doAction();
-                        }
-                    }
-                }
+            if (pulldown && showMode == MODE_SINGLE_SHOW && action == Glfw.GLFW_PRESS
+                    && key == Glfw.GLFW_KEY_ESCAPE) {
+                closePopup();
+                return;
             }
+            if (pulldown && showMode == MODE_SINGLE_SHOW && handleGlfwListKey(key, action)) return;
             super.keyEventGlfw(key, scanCode, action, mods);
+        }
+
+        @Override
+        public void keyEventGlfm(int key, int action, int mods) {
+            if (parent == null || parent.getCurrent() != this) return;
+            if (pulldown && showMode == MODE_SINGLE_SHOW) {
+                if ((key == Glfm.GLFMKeyEscape || key == Glfm.GLFMKeyNavBack)
+                        && action == Glfm.GLFMKeyActionPressed) {
+                    closePopup();
+                    return;
+                }
+                if (handleGlfmListKey(key, action)) return;
+            }
+            super.keyEventGlfm(key, action, mods);
         }
 
     }

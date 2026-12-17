@@ -25,6 +25,15 @@ public class GButton extends GObject {
     protected byte[] preicon_arr;
     protected float[] preiconColor;
     protected boolean touched = false;
+    private int badgeCount;
+
+    public void setBadgeCount(int count) {
+        count = Math.max(0, count);
+        if (badgeCount != count) {
+            badgeCount = count;
+            GForm.flush();
+        }
+    }
     float oldX, oldY;
     float lineh;
     float iconWidth, textWidth;
@@ -263,7 +272,13 @@ public class GButton extends GObject {
         nvgFontBlur(vg, 0);
         nvgFillColor(vg, textColor);
         nvgTextJni(vg, textx, texty, text_arr, 0, text_arr.length);
-
+        if (badgeCount > 0) {
+            float badgeRadius = Math.min(9f, Math.max(0f, (Math.min(w, h) - 2f) * 0.5f));
+            if (badgeRadius > 0f) {
+                GToolkit.drawRedPoint(vg, badgeCount > 99 ? "..." : Integer.toString(badgeCount),
+                        x + w - badgeRadius - 1f, y + badgeRadius + 1f, badgeRadius);
+            }
+        }
         return true;
     }
 

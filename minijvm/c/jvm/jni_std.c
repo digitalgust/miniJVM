@@ -83,9 +83,11 @@ s32 java_lang_Class_forName(Runtime *runtime, JClass *clazz) {
         jstring_2_utf8(jstr, ustr, runtime);
         utf8_replace_c(ustr, ".", "/");
         /* Loading/linking a class does not initialize it unless requested. */
-        cl = initialize
-             ? classes_load_get_with_clinit(classloader, ustr, runtime)
-             : classes_load_get_with_resolve(classloader, ustr, runtime);
+        cl = classes_load_get_with_resolve(classloader, ustr, runtime);
+        if (cl && initialize && (ret = class_clinit(cl, runtime)) != RUNTIME_STATUS_NORMAL) {
+            utf8_destroy(ustr);
+            return ret;
+        }
         if (!cl) {
             Instance *exception = exception_create_str(JVM_EXCEPTION_CLASSNOTFOUND, runtime, utf8_cstr(ustr));
             push_ref(stack, (__refer) exception);
@@ -117,6 +119,8 @@ s32 java_lang_Class_newInstance(Runtime *runtime, JClass *clazz) {
         if (cl->cff.access_flags & (ACC_ABSTRACT | ACC_INTERFACE)) {
             //if class is abstract or  interface, can't new
         } else {
+            ret = class_clinit(cl, runtime);
+            if (ret) return ret;
             ins = instance_create(runtime, cl);
             if (ins && instance_hold_to_thread(ins, runtime) == 0) {
                 instance_init(ins, runtime);
@@ -695,7 +699,7 @@ s32 java_lang_Runtime_totalMemory(Runtime *runtime, JClass *clazz) {
 }
 
 s32 java_lang_Runtime_gc(Runtime *runtime, JClass *clazz) {
-    runtime->jvm->collector->lastgc = 0; //active gc now
+    gc_request_explicit(runtime->jvm);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
@@ -1125,10 +1129,11 @@ s32 java_lang_System_loadLibrary0(Runtime *runtime, JClass *clazz) {
     Instance *name_arr = localvar_getRefer(runtime->localvar, 0);
     if (name_arr && jarray_length(name_arr)) {
         Utf8String *lab = utf8_create_c(STR_VM_JAVA_LIBRARY_PATH);
-        Utf8String *v = hashtable_get(runtime->jvm->sys_prop, lab);
+        Utf8String *v = sys_property_copy(runtime->jvm, lab);
         Utf8String *paths = utf8_create();
         if (v) {
             utf8_append(paths, v);
+            utf8_destroy(v);
             utf8_append_c(paths, PATHSEPARATOR);
         }
         if (runtime->jvm->startup_dir) {
@@ -1214,14 +1219,15 @@ s32 java_lang_System_getProperty0(Runtime *runtime, JClass *clazz) {
     Instance *jstr1 = (Instance *) localvar_getRefer(runtime->localvar, 0);
     Utf8String *key = utf8_create();
     jstring_2_utf8(jstr1, key, runtime);
-    Utf8String *val = (Utf8String *) hashtable_get(runtime->jvm->sys_prop, key);
-    if (val) {
-        Instance *jstr = jstring_create(val, runtime);
-        push_ref(stack, jstr);
-    } else {
-        push_ref(stack, (__refer) (intptr_t) NULL);
-    }
+    Utf8String *val = sys_property_copy(runtime->jvm, key);
     utf8_destroy(key);
+    Instance *result = val ? jstring_create(val, runtime) : NULL;
+    if (val && !result) {
+        utf8_destroy(val);
+        return exception_throw_out_of_memory(runtime);
+    }
+    utf8_destroy(val);
+    push_ref(stack, result);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
@@ -1240,14 +1246,25 @@ s32 java_lang_System_setProperty0(Runtime *runtime, JClass *clazz) {
     Instance *jstr2 = (Instance *) localvar_getRefer(runtime->localvar, 1);
     Utf8String *val = utf8_create();
     jstring_2_utf8(jstr2, val, runtime);
-    Utf8String *old_val = (Utf8String *) hashtable_get(jvm->sys_prop, key);
-    if (old_val) {
-        Instance *jstr = jstring_create(old_val, runtime);
-        push_ref(stack, jstr);
-    } else {
-        push_ref(stack, (__refer) (intptr_t) NULL);
+    /* Read the previous value and replace it as one operation. */
+    Hashtable *props = jvm->sys_prop;
+    spin_lock(&props->spinlock);
+    Utf8String *old_val = sys_property_copy(jvm, key);
+    s32 stored = hashtable_put(props, key, val);
+    spin_unlock(&props->spinlock);
+    if (!stored) {
+        utf8_destroy(key);
+        utf8_destroy(val);
+        utf8_destroy(old_val);
+        return exception_throw_out_of_memory(runtime);
     }
-    hashtable_put(jvm->sys_prop, key, val);
+    Instance *result = old_val ? jstring_create(old_val, runtime) : NULL;
+    if (old_val && !result) {
+        utf8_destroy(old_val);
+        return exception_throw_out_of_memory(runtime);
+    }
+    utf8_destroy(old_val);
+    push_ref(stack, result);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
@@ -1508,37 +1525,48 @@ s32 java_io_Throwable_buildStackElement(Runtime *runtime, JClass *clazz) {
 
 s32 java_lang_System_getNativeProperties(Runtime *runtime, JClass *clazz) {
     Hashtable *sys_prop = runtime->jvm->sys_prop;
+    /* Capture size and entries together. Do not hold the property lock
+     * across class loading, Java allocations or GC safepoints. */
+    spin_lock(&sys_prop->spinlock);
+    if (sys_prop->entries > UINT32_MAX / sizeof(Utf8String *)) {
+        spin_unlock(&sys_prop->spinlock);
+        return exception_throw_out_of_memory(runtime);
+    }
     s32 size = (s32) sys_prop->entries;
-    Utf8String *ustr = utf8_create_c(STR_CLASS_JAVA_LANG_STRING);
-    Instance *jarr = jarray_create_by_type_name(runtime, size, ustr, NULL);
-    if (!jarr) {
-        utf8_destroy(ustr);
+    Utf8String **pairs = size ? jvm_calloc((u32) (size * sizeof(*pairs))) : NULL;
+    if (size && !pairs) {
+        spin_unlock(&sys_prop->spinlock);
         return exception_throw_out_of_memory(runtime);
     }
-    if (instance_hold_to_thread(jarr, runtime) != 0) {
-        utf8_destroy(ustr);
-        return exception_throw_out_of_memory(runtime);
-    }
-
-    s32 i = 0;
     HashtableIterator hti;
     hashtable_iterate(sys_prop, &hti);
-
-    for (; hashtable_iter_has_more(&hti);) {
-        utf8_clear(ustr);
-        Utf8String *k = hashtable_iter_next_key(&hti);
-        Utf8String *v = hashtable_get(sys_prop, k);
-        utf8_append(ustr, k);
-        utf8_append_c(ustr, "=");
-        utf8_append(ustr, v);
-        Instance *jstr = jstring_create(ustr, runtime);
-        jarray_set_field(jarr, i, (intptr_t) jstr);
-        i++;
+    s32 count = 0;
+    while (count < size && hashtable_iter_has_more(&hti)) {
+        Utf8String *key = hashtable_iter_next_key(&hti);
+        Utf8String *pair = utf8_create_copy(key);
+        utf8_append_c(pair, "=");
+        utf8_append(pair, hashtable_get(sys_prop, key));
+        pairs[count++] = pair;
     }
-    push_ref(runtime->stack, jarr); //先放入栈，
-    instance_release_from_thread(jarr, runtime);
+    spin_unlock(&sys_prop->spinlock);
 
+    Utf8String *ustr = utf8_create_c(STR_CLASS_JAVA_LANG_STRING);
+    Instance *jarr = jarray_create_by_type_name(runtime, count, ustr, NULL);
     utf8_destroy(ustr);
+    s32 held = jarr && instance_hold_to_thread(jarr, runtime) == 0;
+    s32 ok = held;
+    for (s32 i = 0; i < count; i++) {
+        if (ok) {
+            Instance *jstr = jstring_create(pairs[i], runtime);
+            if (jstr) jarray_set_field(jarr, i, (intptr_t) jstr);
+            else ok = 0;
+        }
+        utf8_destroy(pairs[i]);
+    }
+    if (pairs) jvm_free(pairs);
+    if (ok) push_ref(runtime->stack, jarr);
+    if (held) instance_release_from_thread(jarr, runtime);
+    if (!ok) return exception_throw_out_of_memory(runtime);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);

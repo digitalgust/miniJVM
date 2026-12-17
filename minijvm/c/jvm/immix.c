@@ -19,9 +19,13 @@
 #endif
 
 #include "immix.h"
+#include "garbage.h"
 
 #include <limits.h>
 #include <string.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
@@ -106,6 +110,9 @@ struct ImmixHeap {
 
     ImmixChunk *chunks;
     ImmixChunk *chunk_lookup_hint;
+    ImmixChunk **chunk_index; /* sorted by block_base for fast address lookup */
+    u32 chunk_index_count;
+    u32 chunk_index_capacity;
     ImmixLargeObject *large_objects;
     ImmixLargeObject *large_object_buckets[IMMIX_LOS_BUCKET_COUNT];
     ImmixBlockList free_blocks;
@@ -118,6 +125,10 @@ struct ImmixHeap {
     ImmixMutator *mutators; /* registry of attached mutators */
     u32 lines_per_block;
     u32 start_bitmap_bytes;
+    u8 block_size_shift;
+    u8 line_size_shift;
+    u8 object_alignment_shift;
+    u64 java_tracked; /* Java bytes included in pri_alloc, under heap->lock */
     u64 managed_capacity_bytes; /* usable block bytes + live LOS storage */
 
     ImmixStats stats;
@@ -148,10 +159,14 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
 static ImmixResult immix_block_mutator_initialize(ImmixMutator *mutator);
 static void immix_block_mutator_flush(ImmixMutator *mutator);
 static void immix_block_mutator_release(ImmixMutator *mutator);
+typedef enum {
+    IMMIX_FAST, IMMIX_SLOW_ASYNC, IMMIX_SLOW_SAFEPOINT
+} ImmixAllocMode;
+
 static void *immix_block_allocate(ImmixMutator *mutator,
                                   size_t size,
                                   ImmixObjectKind kind,
-                                  s32 slow_path);
+                                  ImmixAllocMode mode);
 static ImmixResult immix_block_mark_object(ImmixHeap *heap,
                                            MemoryBlock *object,
                                            size_t object_size);
@@ -160,6 +175,8 @@ static ImmixResult immix_block_object_size(const ImmixHeap *heap,
                                            const u8 *address,
                                            size_t raw_size,
                                            size_t *out_aligned_size);
+static inline size_t immix_block_aligned_size_at_start_bit(
+        const ImmixHeap *heap, u32 bit, s32 raw_size);
 static ImmixResult immix_block_mark_range(ImmixHeap *heap,
                                           ImmixBlock *block,
                                           const u8 *address,
@@ -276,13 +293,75 @@ static s32 immix_is_power_of_two(size_t value) {
     return value != 0 && (value & (value - 1)) == 0;
 }
 
-static size_t immix_align_up(size_t value, size_t alignment) {
+static inline size_t immix_align_up(size_t value, size_t alignment) {
     size_t mask;
 
-    if (!immix_is_power_of_two(alignment)) return 0;
+    /* Alignment is validated when the heap is created. */
     mask = alignment - 1;
     if (value > SIZE_MAX - mask) return 0;
     return (value + mask) & ~mask;
+}
+
+static u8 immix_log2_power_of_two(size_t value) {
+    u8 shift = 0;
+    while (value > 1) {
+        value >>= 1;
+        shift++;
+    }
+    return shift;
+}
+
+static ImmixResult immix_chunk_index_reserve(ImmixHeap *heap, u32 required) {
+    ImmixChunk **index;
+    u32 capacity;
+    size_t old_bytes, new_bytes;
+
+    if (required <= heap->chunk_index_capacity) return IMMIX_OK;
+    capacity = heap->chunk_index_capacity ? heap->chunk_index_capacity : 8u;
+    while (capacity < required) {
+        if (capacity > UINT32_MAX / 2u) {
+            capacity = required;
+            break;
+        }
+        capacity *= 2u;
+    }
+    new_bytes = (size_t) capacity * sizeof(*heap->chunk_index);
+    if (new_bytes > UINT_MAX) return IMMIX_ERR_OUT_OF_MEMORY;
+    index = (ImmixChunk **) jvm_realloc(heap->chunk_index, (u32) new_bytes);
+    if (!index) return IMMIX_ERR_OUT_OF_MEMORY;
+
+    old_bytes = (size_t) heap->chunk_index_capacity * sizeof(*heap->chunk_index);
+    heap->chunk_index = index;
+    heap->chunk_index_capacity = capacity;
+    heap->stats.metadata_bytes += (u64) (new_bytes - old_bytes);
+    return IMMIX_OK;
+}
+
+static void immix_chunk_index_insert(ImmixHeap *heap, ImmixChunk *chunk) {
+    u32 low = 0, high = heap->chunk_index_count;
+    uintptr_t base = (uintptr_t) chunk->block_base;
+
+    while (low < high) {
+        u32 mid = low + ((high - low) >> 1);
+        if ((uintptr_t) heap->chunk_index[mid]->block_base < base) low = mid + 1;
+        else high = mid;
+    }
+    memmove(heap->chunk_index + low + 1, heap->chunk_index + low,
+            (size_t) (heap->chunk_index_count - low) * sizeof(*heap->chunk_index));
+    heap->chunk_index[low] = chunk;
+    heap->chunk_index_count++;
+}
+
+static void immix_chunk_index_remove(ImmixHeap *heap, ImmixChunk *chunk) {
+    u32 i;
+    for (i = 0; i < heap->chunk_index_count; i++) {
+        if (heap->chunk_index[i] == chunk) {
+            memmove(heap->chunk_index + i, heap->chunk_index + i + 1,
+                    (size_t) (heap->chunk_index_count - i - 1) * sizeof(*heap->chunk_index));
+            heap->chunk_index_count--;
+            return;
+        }
+    }
 }
 
 static s32 immix_heap_is_valid(const ImmixHeap *heap) {
@@ -290,7 +369,7 @@ static s32 immix_heap_is_valid(const ImmixHeap *heap) {
 }
 
 static u32 immix_line_of(const ImmixHeap *heap, const u8 *block_start, const u8 *address) {
-    return (u32) ((size_t) (address - block_start) / heap->config.line_size);
+    return (u32) ((size_t) (address - block_start) >> heap->line_size_shift);
 }
 
 static const u8 *immix_line_address(const ImmixHeap *heap, const ImmixBlock *block, u32 line) {
@@ -299,16 +378,46 @@ static const u8 *immix_line_address(const ImmixHeap *heap, const ImmixBlock *blo
 
 static u32 immix_start_index_of(const ImmixHeap *heap, const ImmixBlock *block,
                                 const u8 *address) {
-    return (u32) ((size_t) (address - block->start) / heap->config.object_alignment);
+    return (u32) ((size_t) (address - block->start) >> heap->object_alignment_shift);
 }
 
 static u32 immix_ctz8(u8 value) {
+#if defined(_MSC_VER)
+    unsigned long index;
+    _BitScanForward(&index, (unsigned long) value);
+    return (u32) index;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (u32) __builtin_ctz((unsigned int) value);
+#else
     u32 count = 0;
     while ((value & 1u) == 0u) {
         value >>= 1;
         count++;
     }
     return count;
+#endif
+}
+
+static inline u32 immix_ctz64(u64 value) {
+#if defined(_MSC_VER)
+    unsigned long index;
+    u32 low = (u32) value;
+    if (low) {
+        _BitScanForward(&index, (unsigned long) low);
+        return (u32) index;
+    }
+    _BitScanForward(&index, (unsigned long) (value >> 32));
+    return 32u + (u32) index;
+#elif defined(__GNUC__) || defined(__clang__)
+    return (u32) __builtin_ctzll((unsigned long long) value);
+#else
+    u32 count = 0;
+    while ((value & 1u) == 0u) {
+        value >>= 1;
+        count++;
+    }
+    return count;
+#endif
 }
 
 /* Finds the next set object-start bit without testing every alignment slot. */
@@ -319,6 +428,39 @@ static s32 immix_next_start_bit(const ImmixHeap *heap,
     u32 byte_index = from_bit >> 3;
     u32 bit_in_byte = from_bit & 7u;
 
+#if defined(_WIN32) || defined(_WIN64) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    /* The bitmap stores the first byte in the low bits of a little-endian
+     * word. Skip eight empty bytes at a time, while memcpy keeps the loads
+     * valid for every alignment and strict-aliasing mode. */
+    if (bit_in_byte != 0 && byte_index < heap->start_bitmap_bytes) {
+        u8 value = block->object_starts[byte_index] &
+                   (u8) (0xffu << bit_in_byte);
+        if (value != 0) {
+            *out_bit = (byte_index << 3) + immix_ctz8(value);
+            return 1;
+        }
+        byte_index++;
+        bit_in_byte = 0;
+    }
+    while (byte_index < heap->start_bitmap_bytes && (byte_index & 7u) != 0) {
+        u8 value = block->object_starts[byte_index];
+        if (value != 0) {
+            *out_bit = (byte_index << 3) + immix_ctz8(value);
+            return 1;
+        }
+        byte_index++;
+    }
+    while (byte_index + sizeof(u64) <= heap->start_bitmap_bytes) {
+        u64 value;
+        memcpy(&value, block->object_starts + byte_index, sizeof(value));
+        if (value != 0) {
+            *out_bit = (byte_index << 3) + immix_ctz64(value);
+            return 1;
+        }
+        byte_index += (u32) sizeof(u64);
+    }
+#endif
     while (byte_index < heap->start_bitmap_bytes) {
         u8 value = block->object_starts[byte_index];
         if (bit_in_byte != 0) {
@@ -332,6 +474,46 @@ static s32 immix_next_start_bit(const ImmixHeap *heap,
         bit_in_byte = 0;
     }
     return 0;
+}
+
+typedef struct _ImmixStartBitIterator {
+    u32 next_byte;
+    u32 word_byte;
+    u32 fallback_bit;
+    u64 pending;
+} ImmixStartBitIterator;
+
+/* Reads each bitmap word once, then consumes all of its set bits before
+ * loading the next word. This avoids reloading the same word for every object. */
+static inline s32 immix_start_bit_iterator_next(const ImmixHeap *heap,
+                                                const ImmixBlock *block,
+                                                ImmixStartBitIterator *iterator,
+                                                u32 *out_bit) {
+#if defined(_WIN32) || defined(_WIN64) || \
+    (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    while (iterator->pending == 0 && iterator->next_byte < heap->start_bitmap_bytes) {
+        u32 available = heap->start_bitmap_bytes - iterator->next_byte;
+        iterator->word_byte = iterator->next_byte;
+        iterator->pending = 0;
+        if (available >= sizeof(iterator->pending)) {
+            memcpy(&iterator->pending, block->object_starts + iterator->next_byte,
+                   sizeof(iterator->pending));
+            iterator->next_byte += (u32) sizeof(iterator->pending);
+        } else {
+            memcpy(&iterator->pending, block->object_starts + iterator->next_byte,
+                   available);
+            iterator->next_byte = heap->start_bitmap_bytes;
+        }
+    }
+    if (iterator->pending == 0) return 0;
+    *out_bit = (iterator->word_byte << 3) + immix_ctz64(iterator->pending);
+    iterator->pending &= iterator->pending - 1u;
+    return 1;
+#else
+    if (!immix_next_start_bit(heap, block, iterator->fallback_bit, out_bit)) return 0;
+    iterator->fallback_bit = *out_bit + 1u;
+    return 1;
+#endif
 }
 
 static void immix_start_bit_set(const ImmixHeap *heap, ImmixBlock *block, const u8 *address) {
@@ -353,6 +535,7 @@ static s32 immix_start_bit_test(const ImmixHeap *heap, const ImmixBlock *block,
 static ImmixBlock *immix_block_of_address(ImmixHeap *heap, const void *address) {
     ImmixChunk *chunk;
     uintptr_t addr = (uintptr_t) address;
+    u32 low, high;
 
     if (!address) return NULL;
     chunk = heap->chunk_lookup_hint;
@@ -360,15 +543,23 @@ static ImmixBlock *immix_block_of_address(ImmixHeap *heap, const void *address) 
         uintptr_t base = (uintptr_t) chunk->block_base;
         uintptr_t end = base + (size_t) chunk->block_count * heap->config.block_size;
         if (addr >= base && addr < end) {
-            return &chunk->blocks[(addr - base) / heap->config.block_size];
+            return &chunk->blocks[(addr - base) >> heap->block_size_shift];
         }
     }
-    for (chunk = heap->chunks; chunk; chunk = chunk->next) {
+    low = 0;
+    high = heap->chunk_index_count;
+    while (low < high) {
+        u32 mid = low + ((high - low) >> 1);
+        chunk = heap->chunk_index[mid];
         uintptr_t base = (uintptr_t) chunk->block_base;
         uintptr_t end = base + (size_t) chunk->block_count * heap->config.block_size;
-        if (addr >= base && addr < end) {
+        if (addr < base) {
+            high = mid;
+        } else if (addr >= end) {
+            low = mid + 1;
+        } else {
             heap->chunk_lookup_hint = chunk;
-            return &chunk->blocks[(addr - base) / heap->config.block_size];
+            return &chunk->blocks[(addr - base) >> heap->block_size_shift];
         }
     }
     return NULL;
@@ -661,6 +852,9 @@ ImmixResult immix_heap_create(MiniJVM *jvm,
     heap->platform = platform ? *platform : immix_default_platform_ops();
     if (vm_ops) heap->vm_ops = *vm_ops;
     spin_init(&heap->lock, 0);
+    heap->block_size_shift = immix_log2_power_of_two(local_config.block_size);
+    heap->line_size_shift = immix_log2_power_of_two(local_config.line_size);
+    heap->object_alignment_shift = immix_log2_power_of_two(local_config.object_alignment);
     heap->lines_per_block = local_config.block_size / local_config.line_size;
     heap->start_bitmap_bytes =
             (local_config.block_size / local_config.object_alignment + 7) / 8;
@@ -799,18 +993,10 @@ void *immix_alloc(ImmixMutator *mutator,
         return NULL;
     }
     heap = mutator->heap;
-
-    if (size >= heap->config.large_object_threshold ||
-        kind == IMMIX_OBJECT_LARGE) {
-        if (heap->config.backend == IMMIX_BACKEND_MALLOC) {
-            return immix_malloc_allocate(mutator, size, kind);
-        }
-        return immix_block_allocate(mutator, size, kind, 0);
-    }
     if (heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, kind);
     }
-    return immix_block_allocate(mutator, size, kind, 0);
+    return immix_block_allocate(mutator, size, kind, IMMIX_FAST);
 }
 
 void *immix_alloc_slow(ImmixMutator *mutator,
@@ -822,7 +1008,14 @@ void *immix_alloc_slow(ImmixMutator *mutator,
     if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, kind);
     }
-    return immix_block_allocate(mutator, size, kind, 1);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_ASYNC);
+}
+
+void *immix_alloc_at_safepoint(ImmixMutator *mutator, size_t size, ImmixObjectKind kind) {
+    if (!mutator || !size || !immix_heap_is_valid(mutator->heap)) return NULL;
+    if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC)
+        return immix_malloc_allocate(mutator, size, kind);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_SAFEPOINT);
 }
 
 void *immix_alloc_large(ImmixMutator *mutator,
@@ -834,7 +1027,7 @@ void *immix_alloc_large(ImmixMutator *mutator,
     if (mutator->heap->config.backend == IMMIX_BACKEND_MALLOC) {
         return immix_malloc_allocate(mutator, size, IMMIX_OBJECT_LARGE);
     }
-    return immix_block_allocate(mutator, size, kind, 1);
+    return immix_block_allocate(mutator, size, kind, IMMIX_SLOW_ASYNC);
 }
 
 ImmixResult immix_release(ImmixHeap *heap, void *object, size_t size) {
@@ -1066,6 +1259,59 @@ ImmixResult immix_set_heap_limit(ImmixHeap *heap, size_t heap_limit) {
     return IMMIX_OK;
 }
 
+/* All budget calculations and the two-part Java accounting update run
+ * under heap->lock. Native allocations can still change independently. */
+static u64 immix_budget_locked(ImmixHeap *heap) {
+    MiniJVM *jvm = heap->jvm;
+    if (!jvm || jvm->max_vm_memory <= 0) return heap->config.heap_limit;
+    u64 ceiling = (u64) jvm->max_vm_memory;
+#if __JVM_PRI_ALLOC__
+    u64 tracked = pri_alloc_get_live_bytes();
+    u64 native = tracked > heap->java_tracked ? tracked - heap->java_tracked : 0;
+    ceiling = native < ceiling ? ceiling - native : 0;
+#endif
+    return ceiling > SIZE_MAX ? SIZE_MAX : ceiling;
+}
+
+static void immix_publish_limit_locked(ImmixHeap *heap, u64 next) {
+    heap->config.heap_limit = (size_t) next;
+    heap->jvm->max_heap_size = (s64) next;
+#if __JVM_PRI_ALLOC__
+    pri_alloc_set_max_size((size_t) next);
+#endif
+}
+
+void immix_adjust_after_gc(ImmixHeap *heap, const ImmixStats *stats,
+                           ImmixCollectionReason reason, size_t requested) {
+    const u64 unit = 1024 * 1024;
+    u64 used = stats->live_bytes;
+    spin_lock(&heap->lock);
+#if __JVM_PRI_ALLOC__
+    if (used > heap->java_tracked)
+        pri_alloc_account_allocation((size_t) (used - heap->java_tracked));
+    else if (used < heap->java_tracked)
+        pri_alloc_account_free((size_t) (heap->java_tracked - used));
+    heap->java_tracked = used;
+#endif
+    u64 limit = heap->config.heap_limit;
+    u64 ceiling = immix_budget_locked(heap);
+    if (reason == IMMIX_GC_HEAP_LIMIT) {
+        if (used < heap->managed_capacity_bytes) used = heap->managed_capacity_bytes;
+        used = requested > UINT64_MAX - used ? UINT64_MAX : used + requested;
+    }
+    if (limit && limit < ceiling && used >= limit - limit / 20) {
+        /* Preserve the 95% trigger, 20% growth and 80% target occupancy. */
+        if (used > ceiling) used = ceiling;
+        u64 next = limit + (limit + 4) / 5;
+        u64 fit = used + (used + 3) / 4;
+        if (fit > next) next = fit;
+        next = (next + unit - 1) / unit * unit;
+        if (next > ceiling) next = ceiling;
+        immix_publish_limit_locked(heap, next);
+    }
+    spin_unlock(&heap->lock);
+}
+
 void immix_get_stats(const ImmixHeap *heap, ImmixStats *out_stats) {
     ImmixHeap *mutable_heap;
     ImmixChunk *chunk;
@@ -1153,18 +1399,17 @@ ImmixResult immix_verify(const ImmixHeap *heap) {
         for (i = 0; i < chunk->block_count; i++) {
             ImmixBlock *b = &chunk->blocks[i];
             const u8 *prev_end = b->start;
-            u32 bit = 0;
+            u32 bit;
+            ImmixStartBitIterator iterator = {0};
             if (b->state == IMMIX_BLOCK_DECOMMITTED) continue;
-            while (immix_next_start_bit(heap, b, bit, &bit)) {
+            while (immix_start_bit_iterator_next(heap, b, &iterator, &bit)) {
                 const u8 *addr = b->start +
-                                 (size_t) bit * heap->config.object_alignment;
+                                 ((size_t) bit << heap->object_alignment_shift);
                 MemoryBlock *mb = (MemoryBlock *) addr;
-                size_t size;
-                if (mb->heap_size <= 0 ||
-                    (heap->config.enable_validation && !immix_object_header_valid(mb)) ||
-                    immix_block_object_size(heap, b, addr,
-                                            (size_t) mb->heap_size,
-                                            &size) != IMMIX_OK) {
+                size_t size = immix_block_aligned_size_at_start_bit(
+                        heap, bit, mb->heap_size);
+                if (!size ||
+                    (heap->config.enable_validation && !immix_object_header_valid(mb))) {
                     jvm_printf("[IMMIX] verify: invalid object header %p block=%p\n",
                                addr, b->start);
                     return IMMIX_ERR_INVALID_STATE;
@@ -1175,7 +1420,6 @@ ImmixResult immix_verify(const ImmixHeap *heap) {
                     return IMMIX_ERR_INVALID_STATE;
                 }
                 prev_end = addr + size;
-                bit++;
             }
         }
     }
@@ -1275,6 +1519,10 @@ static void immix_block_backend_shutdown(ImmixHeap *heap) {
     }
     heap->chunks = NULL;
     heap->chunk_lookup_hint = NULL;
+    jvm_free(heap->chunk_index);
+    heap->chunk_index = NULL;
+    heap->chunk_index_count = 0;
+    heap->chunk_index_capacity = 0;
     heap->managed_capacity_bytes = 0;
     memset(&heap->free_blocks, 0, sizeof(ImmixBlockList));
     memset(&heap->recyclable_blocks, 0, sizeof(ImmixBlockList));
@@ -1298,10 +1546,12 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
     /* Caller holds heap->lock (only the allocation slow path grows the heap). */
     if (heap->config.heap_limit != 0) {
         size_t allowed;
-        if (heap->managed_capacity_bytes >= (u64) heap->config.heap_limit) {
+        u64 budget = immix_budget_locked(heap);
+        if (budget > heap->config.heap_limit) budget = heap->config.heap_limit;
+        if (heap->managed_capacity_bytes >= budget) {
             return IMMIX_ERR_OUT_OF_MEMORY;
         }
-        allowed = (size_t) ((u64) heap->config.heap_limit -
+        allowed = (size_t) (budget -
                             heap->managed_capacity_bytes);
         allowed = allowed - (allowed % heap->config.block_size);
         if (allowed < heap->config.block_size) return IMMIX_ERR_OUT_OF_MEMORY;
@@ -1311,6 +1561,10 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
     if (chunk_bytes < heap->config.block_size ||
         chunk_bytes > SIZE_MAX - (heap->config.block_size - 1u) ||
         chunk_bytes / heap->config.block_size > UINT32_MAX) {
+        return IMMIX_ERR_OUT_OF_MEMORY;
+    }
+    if (heap->chunk_index_count == UINT32_MAX ||
+        immix_chunk_index_reserve(heap, heap->chunk_index_count + 1u) != IMMIX_OK) {
         return IMMIX_ERR_OUT_OF_MEMORY;
     }
 
@@ -1399,6 +1653,7 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
     }
     chunk->next = heap->chunks;
     heap->chunks = chunk;
+    immix_chunk_index_insert(heap, chunk);
     heap->stats.reserved_bytes += reserve_total;
     heap->stats.metadata_bytes += metadata_size;
     heap->managed_capacity_bytes += usable;
@@ -1445,6 +1700,7 @@ static void immix_release_empty_chunks_for(ImmixHeap *heap, size_t incoming_byte
             immix_block_list_unlink(&heap->free_blocks, &chunk->blocks[i]);
         }
         *link = chunk->next;
+        immix_chunk_index_remove(heap, chunk);
         if (heap->chunk_lookup_hint == chunk) heap->chunk_lookup_hint = NULL;
         heap->stats.reserved_bytes -= (u64) chunk->reserved_size;
         heap->stats.committed_bytes -= (u64) chunk->committed_size;
@@ -1632,6 +1888,23 @@ static s32 immix_block_try_acquire(ImmixHeap *heap, ImmixMutator *mutator,
     return 1;
 }
 
+/* Caller holds heap->lock. Keep the GC's own emergency reserve intact. */
+static s32 immix_grow_soft_limit_locked(ImmixHeap *heap, size_t needed) {
+    u64 limit = heap->config.heap_limit;
+    u64 ceiling = immix_budget_locked(heap);
+    u64 required, next, increment;
+    if (!limit || limit >= ceiling) return 0;
+    if ((u64) needed > UINT64_MAX - heap->managed_capacity_bytes) return 0;
+    required = heap->managed_capacity_bytes + (u64) needed;
+    if (required <= limit || required > ceiling) return 0;
+    increment = heap->config.growth_chunk_size;
+    if (increment < heap->config.block_size) increment = heap->config.block_size;
+    next = increment > ceiling - limit ? ceiling : limit + increment;
+    if (next < required) next = required;
+    immix_publish_limit_locked(heap, next);
+    return 1;
+}
+
 static void *immix_block_allocate_large(ImmixMutator *mutator,
                                         size_t aligned_size,
                                         ImmixObjectKind kind) {
@@ -1640,6 +1913,7 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     void *address;
     uintptr_t aligned;
     size_t reserve_total;
+    s32 grew;
 
     if (aligned_size > SIZE_MAX - (heap->config.object_alignment - 1u)) {
         immix_stats_record_allocation_failure(heap);
@@ -1651,16 +1925,19 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     spin_lock(&heap->lock);
 
     immix_release_empty_chunks_for(heap, aligned_size);
-    if (heap->config.heap_limit != 0 &&
-        (heap->managed_capacity_bytes > (u64) heap->config.heap_limit ||
-         (u64) aligned_size > (u64) heap->config.heap_limit -
-                               heap->managed_capacity_bytes)) {
+    grew = immix_grow_soft_limit_locked(heap, aligned_size);
+    u64 budget = immix_budget_locked(heap);
+    if (budget > heap->config.heap_limit) budget = heap->config.heap_limit;
+    if (heap->config.heap_limit && (heap->managed_capacity_bytes > budget ||
+        aligned_size > budget - heap->managed_capacity_bytes)) {
         spin_unlock(&heap->lock);
+        if (grew) gc_request_explicit(heap->jvm);
         immix_stats_record_allocation_failure(heap);
         return NULL;
     }
     heap->managed_capacity_bytes += (u64) aligned_size;
     spin_unlock(&heap->lock);
+    if (grew) gc_request_explicit(heap->jvm);
 
     los = (ImmixLargeObject *) jvm_calloc((u32) sizeof(ImmixLargeObject));
     if (!los) {
@@ -1734,7 +2011,7 @@ static void *immix_block_bump(ImmixMutator *mutator, ImmixBlock *block,
     return cursor;
 }
 
-static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
+static ImmixResult immix_block_request_collection(ImmixMutator *mutator, ImmixAllocMode mode,
                                                   size_t requested_bytes) {
     ImmixHeap *heap = mutator->heap;
     ImmixCollectionReason reason;
@@ -1742,7 +2019,11 @@ static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
     u64 managed_capacity_bytes;
     u64 heap_limit;
 
-    if (!heap->vm_ops.request_collection) return IMMIX_ERR_OUT_OF_MEMORY;
+    /* A failing GC history/finalizer allocation must not schedule itself
+     * indefinitely when the emergency reserve is exhausted. */
+    if (!heap->vm_ops.request_collection ||
+        (mutator->thread_info && mutator->thread_info->type == THREAD_TYPE_GC))
+        return IMMIX_ERR_OUT_OF_MEMORY;
     spin_lock(&heap->lock);
     live_bytes = heap->stats.live_bytes;
     managed_capacity_bytes = heap->managed_capacity_bytes;
@@ -1757,14 +2038,14 @@ static ImmixResult immix_block_request_collection(ImmixMutator *mutator,
         reason = IMMIX_GC_ALLOCATION_DEBT;
     }
     return heap->vm_ops.request_collection(heap->vm_ops.context,
-                                           mutator->thread_info, reason,
+                                           mode == IMMIX_SLOW_SAFEPOINT ? mutator->thread_info : NULL, reason,
                                            requested_bytes);
 }
 
 static void *immix_block_allocate(ImmixMutator *mutator,
                                   size_t size,
                                   ImmixObjectKind kind,
-                                  s32 slow_path) {
+                                  ImmixAllocMode mode) {
     ImmixHeap *heap = mutator->heap;
     size_t aligned_size;
     s32 gc_retried = 0;
@@ -1778,8 +2059,8 @@ static void *immix_block_allocate(ImmixMutator *mutator,
             mutator->thread_info->type == THREAD_TYPE_GC) ||
           aligned_size >= heap->config.block_size))) {
         void *large = immix_block_allocate_large(mutator, aligned_size, kind);
-        if (!large && slow_path &&
-            immix_block_request_collection(mutator, aligned_size) == IMMIX_OK) {
+        if (!large && mode != IMMIX_FAST &&
+            immix_block_request_collection(mutator, mode, aligned_size) == IMMIX_OK) {
             large = immix_block_allocate_large(mutator, aligned_size, kind);
         }
         return large;
@@ -1790,12 +2071,13 @@ static void *immix_block_allocate(ImmixMutator *mutator,
         mutator->cursor + aligned_size <= mutator->limit) {
         return immix_block_bump(mutator, mutator->block, aligned_size);
     }
-    if (!slow_path) return NULL;
+    if (mode == IMMIX_FAST) return NULL;
 
     immix_publish_mutator_stats(heap, mutator);
 
     for (;;) {
         u32 first_line = 0, last_line = 0;
+        s32 grew;
 
         spin_lock(&heap->lock);
 
@@ -1824,27 +2106,36 @@ static void *immix_block_allocate(ImmixMutator *mutator,
             return immix_block_bump(mutator, mutator->block, aligned_size);
         }
 
+        /* Raise the soft limit before creating a block, within the VM budget. */
+        grew = immix_grow_soft_limit_locked(heap, heap->config.block_size);
         /* Grow by one bounded chunk. */
         if (immix_chunk_create(heap, heap->config.growth_chunk_size, 0) == IMMIX_OK &&
             immix_block_try_acquire(heap, mutator, aligned_size)) {
             spin_unlock(&heap->lock);
+            if (grew) gc_request_explicit(heap->jvm);
             return immix_block_bump(mutator, mutator->block, aligned_size);
         }
 
         spin_unlock(&heap->lock);
+        if (grew) gc_request_explicit(heap->jvm);
 
         /* Ask the VM for a collection, then retry exactly once. */
         if (!gc_retried) {
-            gc_retried = 1;
-            if (immix_block_request_collection(mutator, aligned_size) == IMMIX_OK) {
+            size_t needed = heap->config.block_size;
+            if (immix_block_request_collection(mutator, mode, needed) == IMMIX_OK) {
+                gc_retried = 1;
                 continue;
             }
         }
-        jvm_printf("[IMMIX] alloc failed size=%llu live=%llu committed=%llu limit=%llu\n",
-                   (unsigned long long) aligned_size,
-                   (unsigned long long) heap->stats.live_bytes,
-                   (unsigned long long) heap->stats.committed_bytes,
-                   (unsigned long long) heap->config.heap_limit);
+        spin_lock(&heap->lock);
+        u64 live = heap->stats.live_bytes, committed = heap->stats.committed_bytes;
+        u64 capacity = heap->managed_capacity_bytes, limit = heap->config.heap_limit;
+        u64 budget = immix_budget_locked(heap);
+        spin_unlock(&heap->lock);
+        jvm_printf("[IMMIX] alloc failed size=%llu live=%llu committed=%llu limit=%llu capacity=%llu budget=%llu retried=%d\n",
+                   (unsigned long long) aligned_size, (unsigned long long) live,
+                   (unsigned long long) committed, (unsigned long long) limit,
+                   (unsigned long long) capacity, (unsigned long long) budget, gc_retried);
         immix_stats_record_allocation_failure(heap);
         return NULL;
     }
@@ -1902,6 +2193,27 @@ static ImmixResult immix_block_object_size(const ImmixHeap *heap,
     return IMMIX_OK;
 }
 
+/* The bitmap iterator already identifies an aligned address inside this
+ * block. Keep the size validation, but avoid repeating generic pointer and
+ * alignment checks for every object visited during a sweep. */
+static inline size_t immix_block_aligned_size_at_start_bit(
+        const ImmixHeap *heap, u32 bit, s32 raw_size) {
+    size_t offset;
+    size_t aligned_size;
+    size_t alignment = heap->config.object_alignment;
+
+    if (raw_size < (s32) sizeof(MemoryBlock) ||
+        bit >= (heap->config.block_size >> heap->object_alignment_shift)) {
+        return 0;
+    }
+    offset = (size_t) bit << heap->object_alignment_shift;
+    aligned_size = ((size_t) raw_size + alignment - 1u) & ~(alignment - 1u);
+    if (aligned_size > heap->config.block_size - offset) {
+        return 0;
+    }
+    return aligned_size;
+}
+
 static ImmixResult immix_block_mark_range(ImmixHeap *heap,
                                           ImmixBlock *block,
                                           const u8 *address,
@@ -1910,10 +2222,7 @@ static ImmixResult immix_block_mark_range(ImmixHeap *heap,
     u32 last_line;
     u32 line;
 
-    if (immix_block_object_size(heap, block, address, aligned_size,
-                                &aligned_size) != IMMIX_OK) {
-        return IMMIX_ERR_INVALID_STATE;
-    }
+    /* Both callers validate and align the object range before calling us. */
     first_line = immix_line_of(heap, block->start, address);
     last_line = immix_line_of(heap, block->start,
                               address + aligned_size - 1u);
@@ -1975,16 +2284,15 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
     u32 block_live_objects = 0;
     u64 block_reclaimed_bytes = 0;
     u32 block_reclaimed_objects = 0;
-    u32 bit = 0;
-    while (immix_next_start_bit(heap, b, bit, &bit)) {
-        u8 *addr = b->start + (size_t) bit * heap->config.object_alignment;
+    u32 bit;
+    ImmixStartBitIterator iterator = {0};
+    while (immix_start_bit_iterator_next(heap, b, &iterator, &bit)) {
+        u8 *addr = b->start + ((size_t) bit << heap->object_alignment_shift);
         MemoryBlock *mb = (MemoryBlock *) addr;
         size_t size;
         s32 live;
-        if (mb->heap_size <= 0 ||
-            immix_block_object_size(heap, b, addr,
-                                    (size_t) mb->heap_size,
-                                    &size) != IMMIX_OK) {
+        size = immix_block_aligned_size_at_start_bit(heap, bit, mb->heap_size);
+        if (!size) {
             return IMMIX_ERR_INVALID_STATE;
         }
         live = ops->is_live(ops->context, mb);
@@ -2007,7 +2315,6 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
             block_reclaimed_bytes += (u64) size;
             block_reclaimed_objects++;
         }
-        bit++;
     }
     if (out_live_bytes) *out_live_bytes = block_live_bytes;
     if (out_live_objects) *out_live_objects = block_live_objects;
@@ -2123,7 +2430,6 @@ static ImmixResult immix_block_sweep(ImmixHeap *heap, const ImmixSweepOps *ops) 
         for (i = 0; i < chunk->block_count; i++) {
             ImmixBlock *b = &chunk->blocks[i];
             u32 line;
-            u32 bit;
             u32 block_live_bytes = 0;
             u32 block_live_objects = 0;
 
@@ -2251,26 +2557,24 @@ static ImmixResult immix_block_visit_objects(ImmixHeap *heap,
         u32 i;
         for (i = 0; i < chunk->block_count; i++) {
             ImmixBlock *b = &chunk->blocks[i];
-            u32 bit = 0;
+            u32 bit;
+            ImmixStartBitIterator iterator = {0};
             if (b->state == IMMIX_BLOCK_DECOMMITTED) continue;
-            while (immix_next_start_bit(heap, b, bit, &bit)) {
-                u8 *addr = b->start + (size_t) bit * heap->config.object_alignment;
+            while (immix_start_bit_iterator_next(heap, b, &iterator, &bit)) {
+                u8 *addr = b->start + ((size_t) bit << heap->object_alignment_shift);
                 MemoryBlock *mb = (MemoryBlock *) addr;
                 ImmixObjectKind kind = mb->type == MEM_TYPE_ARR
                                        ? IMMIX_OBJECT_ARRAY
                                        : IMMIX_OBJECT_INSTANCE;
-                size_t size;
-                if (mb->heap_size <= 0 ||
-                    (heap->config.enable_validation && !immix_object_header_valid(mb)) ||
-                    immix_block_object_size(heap, b, addr,
-                                            (size_t) mb->heap_size,
-                                            &size) != IMMIX_OK) {
+                size_t size = immix_block_aligned_size_at_start_bit(
+                        heap, bit, mb->heap_size);
+                if (!size ||
+                    (heap->config.enable_validation && !immix_object_header_valid(mb))) {
                     return IMMIX_ERR_INVALID_STATE;
                 }
                 if (visitor(context, mb, size, kind) != 0) {
                     return IMMIX_ERR_VISITOR_STOPPED;
                 }
-                bit++;
             }
         }
     }

@@ -1,24 +1,42 @@
 import Foundation
-import Darwin // 引入Darwin库以使用strdup和free函数
+import Darwin
 
-// 假设这个函数已经在其他地方定义
-// void call_jvm(char *path);
+private func runtimeDirectory() -> URL? {
+    var candidates: [URL] = []
 
-func execjvm() {
-    let mainBundle = Bundle.main.bundlePath
-    var appPath: UnsafeMutablePointer<CChar>? = nil
-    mainBundle.withCString { originalPath in
-        appPath = strdup(originalPath)
+    if let executableURL = Bundle.main.executableURL {
+        candidates.append(executableURL.deletingLastPathComponent())
     }
-    
-    if let validAppPath = appPath {
-        call_jvm(validAppPath)
-        // 使用完后释放内存
-        free(validAppPath)
-    } else {
-        print("Failed to convert the bundle path to a C string.")
+    if let executablePath = CommandLine.arguments.first {
+        candidates.append(URL(fileURLWithPath: executablePath).standardizedFileURL.deletingLastPathComponent())
+    }
+    candidates.append(URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+
+    return candidates.first { candidate in
+        let root = candidate.standardizedFileURL
+        return FileManager.default.fileExists(atPath: root.appendingPathComponent("lib/minijvm_rt.jar").path)
+            && FileManager.default.fileExists(atPath: root.appendingPathComponent("libex/glfw_gui.jar").path)
     }
 }
 
-print("Hello, World!")
+func execjvm() {
+    guard let appDirectory = runtimeDirectory() else {
+        fputs("Could not find the JVM runtime resources next to the executable.\n", stderr)
+        return
+    }
+
+    guard FileManager.default.changeCurrentDirectoryPath(appDirectory.path) else {
+        fputs("Could not set the working directory to \(appDirectory.path).\n", stderr)
+        return
+    }
+
+    guard let appPath = strdup(appDirectory.path) else {
+        fputs("Could not convert the runtime directory to a C string.\n", stderr)
+        return
+    }
+    defer { free(appPath) }
+
+    _ = call_jvm(appPath)
+}
+
 execjvm()

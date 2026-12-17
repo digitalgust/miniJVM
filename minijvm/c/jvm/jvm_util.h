@@ -71,6 +71,8 @@ s32 sys_properties_load(MiniJVM *jvm);
 
 void sys_properties_dispose(MiniJVM *jvm);
 
+/* Owned snapshot, or NULL for a missing property. */
+Utf8String *sys_property_copy(MiniJVM *jvm, Utf8String *key);
 void sys_properties_set_c(MiniJVM *jvm, c8 const *key, c8 const *val);
 
 void instance_release_from_thread(Instance *ref, Runtime *runtime);
@@ -256,9 +258,17 @@ void vm_share_lock(MiniJVM *jvm);
 
 void vm_share_unlock(MiniJVM *jvm);
 
+/* Temporarily release and later restore the caller's full recursive depth. */
+u32 vm_share_unlock_all(MiniJVM *jvm);
+void vm_share_relock(MiniJVM *jvm, u32 depth);
+
 void vm_share_wait(MiniJVM *jvm);
 
 void vm_share_timedwait(MiniJVM *jvm, s64 ms);
+
+/* Caller holds vm_share_lock(). Waits out a GC world-stop gate while exposing
+ * this Runtime as safely blocked to the collector. */
+void vm_share_wait_gc_class_gate(Runtime *runtime);
 
 void vm_share_notify(MiniJVM *jvm);
 
@@ -361,10 +371,10 @@ static inline Runtime *runtime_create_inl(Runtime *parent) {
         runtime->thrd_info = threadinfo_create();
         runtime->thrd_info->top_runtime = runtime;
     } else {
-        Runtime *top_runtime = parent->thrd_info->top_runtime;
-        runtime = top_runtime->runtime_pool_header;
+        JavaThreadInfo *thrd_info = parent->thrd_info;
+        runtime = thrd_info->runtime_pool_head;
         if (runtime) {
-            top_runtime->runtime_pool_header = runtime->next;
+            thrd_info->runtime_pool_head = runtime->next;
         } else {
             runtime = _runtime_alloc();
             runtime->jvm = parent->jvm;
@@ -380,12 +390,13 @@ static inline Runtime *runtime_create_inl(Runtime *parent) {
 
 
 static inline void runtime_destroy_inl(Runtime *runtime) {
-    Runtime *top_runtime = runtime->thrd_info->top_runtime;
+    JavaThreadInfo *thrd_info = runtime->thrd_info;
+    Runtime *top_runtime = thrd_info->top_runtime;
     if (top_runtime != runtime) {
-        runtime->next = top_runtime->runtime_pool_header;
-        top_runtime->runtime_pool_header = runtime;
+        runtime->next = thrd_info->runtime_pool_head;
+        thrd_info->runtime_pool_head = runtime;
     } else {
-        Runtime *next = top_runtime->runtime_pool_header;
+        Runtime *next = thrd_info->runtime_pool_head;
         while (next) {
             Runtime *r = next;
             next = r->next;
@@ -393,8 +404,8 @@ static inline void runtime_destroy_inl(Runtime *runtime) {
         }
 
         stack_destroy(runtime->stack);
-        threadinfo_destroy(runtime->thrd_info);
-        runtime->runtime_pool_header = NULL;
+        thrd_info->runtime_pool_head = NULL;
+        threadinfo_destroy(thrd_info);
         jvm_free(runtime);
     }
 }
@@ -405,6 +416,11 @@ static inline void runtime_clear_stacktrack(Runtime *runtime) {
 }
 
 ////======================= array =============================
+
+/* Only for bytecode allocation sites with a published operand stack. */
+Instance *instance_create_at_safepoint(Runtime *runtime, JClass *clazz);
+Instance *jarray_create_by_class_at_safepoint(Runtime *runtime, s32 count, JClass *clazz);
+Instance *jarray_create_by_type_index_at_safepoint(Runtime *runtime, s32 count, s32 typeIdx);
 
 Instance *jarray_create_by_class(Runtime *runtime, s32 count, JClass *clazz);
 

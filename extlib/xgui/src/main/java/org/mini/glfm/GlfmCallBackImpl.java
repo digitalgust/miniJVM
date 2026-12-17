@@ -182,6 +182,9 @@ public class GlfmCallBackImpl extends GCallBack {
             try {
                 setOpenglThread(gapp.getClass().getClassLoader());
                 desktop.checkAppRun(gapp);
+                if (gapp instanceof org.mini.apploader.AppManager) {
+                    ((org.mini.apploader.AppManager) gapp).pollSharedFiles();
+                }
             } catch (Exception e) {
                 gapp.closeApp();
                 GDesktop.addMessage("Init error : " + e.getMessage());

@@ -494,8 +494,9 @@
                                         <tr w="100%">
                                             <td w="float"></td>
                                             <td w="100">
+                                                <button name="BT_SHARE" w="50" h="30" preicon="📥"></button>
                                                 <button name="BT_STYLE" w="50" h="30" preicon="⚙"></button>
-                                                <button name="BT_PLUGINDOWN" onclick="showPlugDownload()" w="50" h="30" preicon="📥"></button>
+                                                <!-- <button name="BT_PLUGINDOWN" onclick="showPlugDownload()" w="50" h="30" preicon="📤"></button> -->
                                             </td>
                                         </tr>
                                     </table>
@@ -577,12 +578,14 @@
                             <input name="INPUT_HTTP_PROXY_HOST" w="100%" h="30" hint="127.0.0.1"></input>
                             <label name="LAB_HTTP_PROXY_PORT" w="100%" h="25" align="left,vcenter">{STR_PROXY_PORT}</label>
                             <input name="INPUT_HTTP_PROXY_PORT" w="100%" h="30" hint="7897"></input>
+                            <br/>
                             <button name="BT_HTTP_PROXY_APPLY" w="100%" h="35" onclick="updateHttpProxy()">{STR_PROXY_APPLY}</button>
                             <label name="LAB_HTTP_PROXY_STATUS" w="100%" h="30" align="left,vcenter">{STR_PROXY_DISABLED}</label>
                             <br/>
                             <label w="100%" h="20"></label>
 
                             <button name="BT_DEV" w="100%" h="40" align="left,vcenter" onclick="showDevPanel()" preicon="📄">{STR_DEV_OPS}</button>
+                            <br/>
                             <button name="BT_PRIVACY" w="100%" h="40" align="left,vcenter" onclick="showPrivacy()" preicon="📄">{STR_PRIVACY}</button>
                             <br/>
                             <button name="BT_ABOUT" w="100%" h="40" align="left,vcenter" onclick="showAbout()" preicon="📄">{STR_ABOUT}</button>
@@ -671,6 +674,28 @@
             invokeStatic("org.mini.vm.RefNative","dumpHeap(Ljava/lang/String;I)I","dump.hprof",0)
         ret
 
+        sub browseFiles()
+            showFileChooser("{STR_FILE_BROWSER}","DEV_FRAME.onFileSelected")
+        ret
+
+        sub onFileSelected(path)
+            if(equals(path,""))
+                showMsg("{STR_SELECT_FILE_TO_SHARE}")
+            else
+                def("DEV_SHARE_PATH",path)
+                showConfirm("{STR_CONFIRM_SHARE_FILE} "+path,"DEV_FRAME.onShareFileConfirm")
+            eif
+        ret
+
+        sub onShareFileConfirm(op)
+            if(op = 1)
+                accepted=invokeStatic("org.mini.glfm.Glfm","glfmShareFile(Ljava/lang/String;Ljava/lang/String;)Z",DEV_SHARE_PATH,"")
+                if(!accepted)
+                    showMsg("{STR_SHARE_FILE_FAILED}")
+                eif
+            eif
+        ret
+
         sub openWebForUpload()
             #执行java语句  AppManager.getInstance().getWebServer()==null
             ins=invokeStatic("org.mini.apploader.AppManager","getInstance()Lorg.mini.apploader.AppManager;")
@@ -702,6 +727,8 @@
         <button name="BT_STARTWEB" onclick="openWebForUpload()" w="100%" h="30" preicon="📤">{STR_START}</button>
         <label w="100%" h="20"></label>
         <button name="BT_DUMP" onclick="dump()" w="100%" h="30" preicon="📤">{STR_DUMP}</button>
+        <br/>
+        <button name="BT_FILE_BROWSER" onclick="browseFiles()" w="100%" h="30" preicon="📁">{STR_FILE_SHARE}</button>
         <label w="100%" h="20"></label>
         <br/>
         <input name="INPUT_LOG" w="100%" h="200" edit="0" multiline="1">{STR_MESSAGE}</input>

@@ -7,6 +7,7 @@ import org.mini.layout.loader.XmlExtAssist;
 import org.mini.util.SysLog;
 
 import java.io.InputStream;
+import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLConnection;
@@ -27,12 +28,14 @@ public class XuiResourceLoader implements XmlExtAssist.XLoader {
             "    ret\n" +
             "    ]]>\n" +
             "</script>" +
-            "<label>not found:</label>" +
+            "<label>Unable to load page {ERROR}:</label>" +
             "<br/>" +
             "<label color=\"3333aaff\" name=\"LB_URL\" multiline=\"1\" onclick=\"copyurl()\">{URL}</label>" +
+            "<br/><button onclick=\"refreshPage()\">Retry</button>" +
             "</panel>";
 
     Map<String, XuiResource> resources = new HashMap<>();
+    String lastError = "";
 
     public XuiResourceLoader() {
         this(true);
@@ -60,21 +63,34 @@ public class XuiResourceLoader implements XmlExtAssist.XLoader {
             URLConnection conn = u.openConnection();
             if (conn instanceof HttpURLConnection) {
                 HttpURLConnection http = (HttpURLConnection) conn;
-                http.setUseCaches(useCaches);
+                http.setUseCaches(useCaches && post == null);
                 if (post != null) {
                     http.setRequestMethod("POST");
                     http.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
                     http.getOutputStream().write(post.getBytes("utf-8"));
+                }
+                int status = http.getResponseCode();
+                if (status >= 400) {
+                    lastError = "(HTTP " + status + ")";
+                    try { http.getInputStream().close(); } catch (IOException ignored) { }
+                    throw new IOException("HTTP " + status);
                 }
             }
             conn.connect();
             String type = conn.getContentType();
             InputStream o = (InputStream) conn.getContent();
             if (o != null) {
-                byte[] data = new byte[o.available()];
-                int read = 0;
-                while (read < data.length) {
-                    read += o.read(data, read, data.length - read);
+                byte[] data;
+                try {
+                    data = new byte[o.available()];
+                    int read = 0;
+                    while (read < data.length) {
+                        int count = o.read(data, read, data.length - read);
+                        if (count < 0) throw new IOException("Incomplete response");
+                        read += count;
+                    }
+                } finally {
+                    o.close();
                 }
                 XuiResource resource = new XuiResource();
                 resource.url = resUrl;
@@ -115,8 +131,9 @@ public class XuiResourceLoader implements XmlExtAssist.XLoader {
 
     public String loadXml(String pUrl, String post) {
         String resUrl = UrlHelper.normalizeUrl(url, pUrl);
+        lastError = "";
         try {
-            XuiResource res = resources.get(resUrl + post);
+            XuiResource res = useCaches && post == null ? resources.get(resUrl) : null;
             if (res == null) {
                 res = loadResource(resUrl, post);
             }
@@ -124,7 +141,7 @@ public class XuiResourceLoader implements XmlExtAssist.XLoader {
                 if (res.xml == null) {
                     res.xml = new String(res.data, "UTF-8");
                     res.type = XuiResource.TYPE_XML;
-                    resources.put(resUrl + post, res);
+                    if (useCaches && post == null) resources.put(resUrl, res);
                 }
                 return res.xml;
             }
@@ -134,6 +151,6 @@ public class XuiResourceLoader implements XmlExtAssist.XLoader {
         String urlStr = resUrl.replace("&", "&amp;");
         urlStr = urlStr.replace("<", "&lt;");
         urlStr = urlStr.replace(">", "&gt;");
-        return notfoundText.replace("{URL}", urlStr);
+        return notfoundText.replace("{URL}", urlStr).replace("{ERROR}", lastError);
     }
 }

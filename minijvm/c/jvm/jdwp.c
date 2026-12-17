@@ -127,7 +127,11 @@ void netlock_wait_time(JdwpServer *jdwpserver, s64 ms) {
     timespec_get(&t, TIME_UTC);
     t.tv_sec += ms / 1000;
     t.tv_nsec += (ms % 1000) * 1000000;
-    s32 ret = cnd_timedwait(&jdwpserver->netlock.thread_cond, &jdwpserver->netlock.mutex_lock, &t);
+    // An invalid absolute deadline makes pthread_cond_timedwait return
+    // immediately, spinning the idle dispatcher across second boundaries.
+    t.tv_sec += t.tv_nsec / 1000000000L;
+    t.tv_nsec %= 1000000000L;
+    cnd_timedwait(&jdwpserver->netlock.thread_cond, &jdwpserver->netlock.mutex_lock, &t);
 }
 
 void netlock_notify(JdwpServer *jdwpserver) {
@@ -2536,11 +2540,11 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                 //classpath from java.class.path property
                 {
                     Utf8String *key = utf8_create_c(STR_VM_JAVA_CLASS_PATH);
-                    Utf8String *cp = (Utf8String *) hashtable_get(jvm->sys_prop, key);
+                    Utf8String *cp = sys_property_copy(jvm, key);
                     utf8_destroy(key);
                     Utf8String *part = utf8_create();
                     s32 cnt = 0, i;
-                    for (i = 0;; i++) {
+                    for (i = 0; cp; i++) {
                         utf8_clear(part);
                         utf8_split_get_part(cp, PATHSEPARATOR, i, part);
                         if (!part->length)break;
@@ -2553,6 +2557,7 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                         jdwppacket_write_utf(res, part);
                     }
                     utf8_destroy(part);
+                    utf8_destroy(cp);
                 }
                 //bootclasspath from boot classloader entries
                 {

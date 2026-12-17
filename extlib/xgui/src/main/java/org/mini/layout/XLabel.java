@@ -34,6 +34,25 @@ public class XLabel
                 && (align & NVG_ALIGN_LEFT) != 0 && (align & NVG_ALIGN_TOP) != 0;
     }
 
+    private boolean hasAutoWidth() {
+        return raw_width == XDef.NODEF && raw_widthPercent == XDef.NODEF;
+    }
+
+    private boolean hasAutoHeight() {
+        return raw_height == XDef.NODEF && raw_heightPercent == XDef.NODEF;
+    }
+
+    private XContainer getReflowRoot() {
+        // A frame is an independent layout surface. Reflowing the form that
+        // owns every frame also resets unrelated frames and view slots.
+        XContainer container = parent;
+        while (container != null) {
+            if (container instanceof XFrame) return container;
+            container = container.parent;
+        }
+        return getRoot();
+    }
+
     @Override
     public int getFontSize() {
         return label == null ? super.getFontSize() : (int) Math.ceil(label.getFontSize());
@@ -98,7 +117,7 @@ public class XLabel
     protected <T extends GObject> T createGuiImpl() {
         return (T) new GLabel(getAssist().getForm(), text, x, y, width, height) {
             private void reflow() {
-                XContainer root = XLabel.this.getRoot();
+                XContainer root = XLabel.this.getReflowRoot();
                 if (root != null && root.getGui() != null) {
                     GObject rootGui = root.getGui();
                     float left = rootGui.getLocationLeft();
@@ -114,11 +133,13 @@ public class XLabel
             public void setText(String value) {
                 String previous = getText();
                 super.setText(value);
-                boolean autoWidth = raw_width == XDef.NODEF && raw_widthPercent == XDef.NODEF;
-                boolean autoHeight = raw_height == XDef.NODEF && raw_heightPercent == XDef.NODEF;
                 if (initialized && !getText().equals(previous)) {
                     XLabel.this.text = getText();
-                    if (autoWidth || autoHeight) reflow();
+                    // Text changes affect an automatic width directly. They
+                    // affect automatic height only for multiline labels; a
+                    // single-line label's height is independent of its text.
+                    if (XLabel.this.hasAutoWidth()
+                            || (multiLine && XLabel.this.hasAutoHeight())) reflow();
                 }
             }
 
@@ -126,9 +147,8 @@ public class XLabel
             public void setFontSize(float value) {
                 float previous = getFontSize();
                 super.setFontSize(value);
-                boolean autoWidth = raw_width == XDef.NODEF && raw_widthPercent == XDef.NODEF;
-                boolean autoHeight = raw_height == XDef.NODEF && raw_heightPercent == XDef.NODEF;
-                if (initialized && getFontSize() != previous && (autoWidth || autoHeight)) reflow();
+                if (initialized && getFontSize() != previous
+                        && (XLabel.this.hasAutoWidth() || XLabel.this.hasAutoHeight())) reflow();
             }
 
             @Override
@@ -136,9 +156,7 @@ public class XLabel
                 float previous = getLineSpacing();
                 super.setLineSpacing(value);
                 XLabel.this.lineSpacing = value;
-                boolean autoWidth = raw_width == XDef.NODEF && raw_widthPercent == XDef.NODEF;
-                boolean autoHeight = raw_height == XDef.NODEF && raw_heightPercent == XDef.NODEF;
-                if (initialized && value != previous && (autoWidth || autoHeight)) reflow();
+                if (initialized && value != previous && multiLine && XLabel.this.hasAutoHeight()) reflow();
             }
 
             @Override

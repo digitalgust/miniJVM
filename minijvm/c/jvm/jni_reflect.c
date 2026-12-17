@@ -102,10 +102,12 @@ s32 org_mini_vm_RefNative_getBootstrapClassByName(Runtime *runtime, JClass *claz
     Utf8String *ustr = utf8_create();
     jstring_2_utf8(jstr, ustr, runtime);
     utf8_replace_c(ustr, ".", "/");
-    JClass *cl = classes_load_get_with_clinit(NULL, ustr, runtime);
+    JClass *cl = classes_load_get_with_resolve(NULL, ustr, runtime);
     utf8_destroy(ustr);
     s32 ret = 0;
     if (cl) {
+        ret = class_clinit(cl, runtime);
+        if (ret) return ret;
         push_ref(runtime->stack, insOfJavaLangClass_create_get(runtime, cl));
     } else {
         Instance *exception = exception_create(JVM_EXCEPTION_CLASSNOTFOUND, runtime);
@@ -221,7 +223,8 @@ s32 org_mini_reflect_ReflectField_getFieldVal(Runtime *runtime, JClass *clazz) {
 
     c8 *fptr;
     if (fi->access_flags & ACC_STATIC) {
-        class_clinit(fi->_this_class, runtime);
+        s32 status = class_clinit(fi->_this_class, runtime);
+        if (status) return status;
         fptr = getStaticFieldPtr(fi);
     } else {
         fptr = getInstanceFieldPtr(ins, fi);
@@ -266,7 +269,8 @@ s32 org_mini_reflect_ReflectField_setFieldVal(Runtime *runtime, JClass *clazz) {
 
     c8 *fptr;
     if (fi->access_flags & ACC_STATIC) {
-        class_clinit(fi->_this_class, runtime);
+        s32 status = class_clinit(fi->_this_class, runtime);
+        if (status) return status;
         fptr = getStaticFieldPtr(fi);
     } else {
         fptr = getInstanceFieldPtr(ins, fi);

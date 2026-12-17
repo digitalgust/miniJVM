@@ -53,15 +53,27 @@ typedef struct _SpinLock spinlock_t;
 #define MEMORY_BARRIER() MemoryBarrier()
 #if defined(_M_IX86) || defined(_M_X64)
 /* Aligned x86/x64 loads and stores have acquire/release hardware ordering. */
+#define ATOMIC_LOAD_ACQUIRE8(ptr) ((u8) __iso_volatile_load8((volatile const char *)(ptr)))
+#define ATOMIC_STORE_RELEASE8(ptr, value) __iso_volatile_store8((volatile char *)(ptr), (char)(value))
 #define ATOMIC_LOAD_ACQUIRE32(ptr) ((s32) __iso_volatile_load32((volatile const int *)(ptr)))
 #define ATOMIC_STORE_RELEASE32(ptr, value) __iso_volatile_store32((volatile int *)(ptr), (value))
+#define ATOMIC_LOAD_ACQUIRE_PTR(ptr) (*(void * volatile *)(ptr))
+#define ATOMIC_STORE_RELEASE_PTR(ptr, value) (*(void * volatile *)(ptr) = (void *)(value))
 #elif (defined(_M_ARM) || defined(_M_ARM64)) && !defined(__clang__)
+#define ATOMIC_LOAD_ACQUIRE8(ptr) ((u8) __ldar8((volatile const unsigned char *)(ptr)))
+#define ATOMIC_STORE_RELEASE8(ptr, value) __stlr8((volatile unsigned char *)(ptr), (u8)(value))
 #define ATOMIC_LOAD_ACQUIRE32(ptr) ((s32) __ldar32((volatile const unsigned int *)(ptr)))
 #define ATOMIC_STORE_RELEASE32(ptr, value) __stlr32((volatile unsigned int *)(ptr), (unsigned int)(value))
+#define ATOMIC_LOAD_ACQUIRE_PTR(ptr) InterlockedCompareExchangePointer((PVOID volatile *)(ptr), NULL, NULL)
+#define ATOMIC_STORE_RELEASE_PTR(ptr, value) InterlockedExchangePointer((PVOID volatile *)(ptr), (PVOID)(value))
 #else
 /* Interlocked operations provide acquire/release ordering on remaining MSVC targets. */
+#define ATOMIC_LOAD_ACQUIRE8(ptr) ((u8) _InterlockedCompareExchange8((volatile char *)(ptr), 0, 0))
+#define ATOMIC_STORE_RELEASE8(ptr, value) _InterlockedExchange8((volatile char *)(ptr), (char)(value))
 #define ATOMIC_LOAD_ACQUIRE32(ptr) ((s32) InterlockedCompareExchange((volatile LONG *)(ptr), 0, 0))
 #define ATOMIC_STORE_RELEASE32(ptr, value) InterlockedExchange((volatile LONG *)(ptr), (LONG)(value))
+#define ATOMIC_LOAD_ACQUIRE_PTR(ptr) InterlockedCompareExchangePointer((PVOID volatile *)(ptr), NULL, NULL)
+#define ATOMIC_STORE_RELEASE_PTR(ptr, value) InterlockedExchangePointer((PVOID volatile *)(ptr), (PVOID)(value))
 #endif
 #elif defined(__GNUC__)
 // GCC/Clang
@@ -73,8 +85,12 @@ typedef struct _SpinLock spinlock_t;
 #define ATOMIC_ADD64(ptr, val) __sync_add_and_fetch(ptr, val)
 #define ATOMIC_CAS64(ptr, oldv, newv) __sync_bool_compare_and_swap(ptr, oldv, newv)
 #define MEMORY_BARRIER() __sync_synchronize()
+#define ATOMIC_LOAD_ACQUIRE8(ptr) __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
+#define ATOMIC_STORE_RELEASE8(ptr, value) __atomic_store_n((ptr), (value), __ATOMIC_RELEASE)
 #define ATOMIC_LOAD_ACQUIRE32(ptr) __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
 #define ATOMIC_STORE_RELEASE32(ptr, value) __atomic_store_n((ptr), (value), __ATOMIC_RELEASE)
+#define ATOMIC_LOAD_ACQUIRE_PTR(ptr) __atomic_load_n((ptr), __ATOMIC_ACQUIRE)
+#define ATOMIC_STORE_RELEASE_PTR(ptr, value) __atomic_store_n((ptr), (value), __ATOMIC_RELEASE)
 #else
 // Generic implementation using mutex for unsupported platforms
 #include <pthread.h>
@@ -151,6 +167,19 @@ static inline s32 atomic_sub(volatile s32 *ptr, s32 val) {
     return result;
 }
 
+static inline u8 atomic_load_acquire8(volatile const u8 *ptr) {
+    pthread_mutex_lock(&atomic_mutex);
+    u8 result = *ptr;
+    pthread_mutex_unlock(&atomic_mutex);
+    return result;
+}
+
+static inline void atomic_store_release8(volatile u8 *ptr, u8 value) {
+    pthread_mutex_lock(&atomic_mutex);
+    *ptr = value;
+    pthread_mutex_unlock(&atomic_mutex);
+}
+
 static inline s32 atomic_load_acquire32(volatile const s32 *ptr) {
     s32 result;
     pthread_mutex_lock(&atomic_mutex);
@@ -165,6 +194,20 @@ static inline void atomic_store_release32(volatile s32 *ptr, s32 value) {
     pthread_mutex_unlock(&atomic_mutex);
 }
 
+static inline void *atomic_load_acquire_ptr(void * volatile *ptr) {
+    void *result;
+    pthread_mutex_lock(&atomic_mutex);
+    result = *ptr;
+    pthread_mutex_unlock(&atomic_mutex);
+    return result;
+}
+
+static inline void atomic_store_release_ptr(void * volatile *ptr, void *value) {
+    pthread_mutex_lock(&atomic_mutex);
+    *ptr = value;
+    pthread_mutex_unlock(&atomic_mutex);
+}
+
 #define ATOMIC_CAS(ptr, old, new) atomic_cas(ptr, old, new)
 #define ATOMIC_INC(ptr) atomic_inc(ptr)
 #define ATOMIC_DEC(ptr) atomic_dec(ptr)
@@ -172,8 +215,12 @@ static inline void atomic_store_release32(volatile s32 *ptr, s32 value) {
 #define ATOMIC_SUB(ptr, val) atomic_sub(ptr, val)
 #define ATOMIC_ADD64(ptr, val) atomic_add64(ptr, val)
 #define ATOMIC_CAS64(ptr, oldv, newv) atomic_cas64(ptr, oldv, newv)
+#define ATOMIC_LOAD_ACQUIRE8(ptr) atomic_load_acquire8(ptr)
+#define ATOMIC_STORE_RELEASE8(ptr, value) atomic_store_release8((ptr), (value))
 #define ATOMIC_LOAD_ACQUIRE32(ptr) atomic_load_acquire32((volatile const s32 *)(ptr))
 #define ATOMIC_STORE_RELEASE32(ptr, value) atomic_store_release32((volatile s32 *)(ptr), (s32)(value))
+#define ATOMIC_LOAD_ACQUIRE_PTR(ptr) atomic_load_acquire_ptr((void * volatile *)(ptr))
+#define ATOMIC_STORE_RELEASE_PTR(ptr, value) atomic_store_release_ptr((void * volatile *)(ptr), (void *)(value))
 #define MEMORY_BARRIER()               \
     pthread_mutex_lock(&atomic_mutex); \
     pthread_mutex_unlock(&atomic_mutex)

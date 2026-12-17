@@ -20,6 +20,8 @@ public class GuiSecurityManager extends SecurityManager {
     // 允许访问的文件路径
     // 允许访问的线程名称
     private final Set<String> allowedThreadNames = new HashSet<>();
+    // File.getCanonicalPath() checks existence through this SecurityManager.
+    private final ThreadLocal<Boolean> resolvingSharedPath = new ThreadLocal<>();
 
     // 允许访问的类名
     private final Set<String> allowedCaller = new HashSet<>();
@@ -79,6 +81,7 @@ public class GuiSecurityManager extends SecurityManager {
     }
 
     private void checkRestrictedFile(String filePath) {
+        if (Boolean.TRUE.equals(resolvingSharedPath.get())) return;
         StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
         if (isAccessAllowed(stackTrace)) {
             return;
@@ -106,6 +109,23 @@ public class GuiSecurityManager extends SecurityManager {
             String absAppSaveRoot = appSaveRootFile.getAbsolutePath();
             File file = new File(filePath);
             String absolutePath = file.getAbsolutePath();
+
+            // Canonicalize only candidates lexically inside share, preventing
+            // traversal and sibling-prefix matches. The guard is needed because
+            // miniJVM's canonicalize() itself performs checked file reads.
+            String sharedPath = new File(AppLoader.getShareDirPath()).getAbsolutePath();
+            if (absolutePath.equals(sharedPath) || absolutePath.startsWith(sharedPath + File.separator)) {
+                try {
+                    resolvingSharedPath.set(Boolean.TRUE);
+                    String shared = new File(sharedPath).getCanonicalPath();
+                    String candidate = file.getCanonicalPath();
+                    if (candidate.equals(shared) || candidate.startsWith(shared + File.separator)) return;
+                } catch (java.io.IOException e) {
+                    throw new SecurityException("Cannot resolve shared file: " + filePath);
+                } finally {
+                    resolvingSharedPath.remove();
+                }
+            }
 
             File tmpFile = new File(AppLoader.getTmpDirPath());
             String absTmp = tmpFile.getAbsolutePath();

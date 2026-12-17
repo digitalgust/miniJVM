@@ -17,6 +17,7 @@ void JNI_OnLoad_mini(MiniJVM *jvm) {
     refers.runtime_registry_shutting_down = 0;
     refers.runtime_list_lock_initialized = ma_mutex_init(&refers.runtime_list_lock) == MA_SUCCESS;
 
+    glfm_init_callbacks();
     env->native_reg_lib(jvm, ptr_GlfmFuncTable(), count_GlfmFuncTable());
     env->native_reg_lib(jvm, ptr_GLFuncTable(), count_GLFuncTable());
     env->native_reg_lib(jvm, ptr_NanovgFuncTable(), count_NanovgFuncTable());
@@ -25,6 +26,7 @@ void JNI_OnLoad_mini(MiniJVM *jvm) {
 
 void JNI_OnUnload_mini(MiniJVM *jvm) {
     JniEnv *env = jvm->env;
+    glfm_unload_callbacks();
     env->native_remove_lib(jvm, ptr_GlfmFuncTable());
     env->native_remove_lib(jvm, ptr_GLFuncTable());
     env->native_remove_lib(jvm, ptr_NanovgFuncTable());
@@ -82,9 +84,11 @@ static CallbackRuntimeEntry *get_or_create_runtime(CallbackRuntimeEntry **entrie
     Runtime *runtime = env->runtime_create(refers.jvm);
     if (!runtime) return NULL;
     env->thread_boundle(runtime);
-    if (runtime->thrd_info && runtime->thrd_info->jthread) {
-        env->jthread_set_daemon_value(runtime->thrd_info->jthread, runtime, 1);
+    if (!runtime->thrd_info->jthread) {
+        env->runtime_destory(runtime);
+        return NULL;
     }
+    env->jthread_set_daemon_value(runtime->thrd_info->jthread, runtime, 1);
 
     entry = (CallbackRuntimeEntry *) calloc(1, sizeof(CallbackRuntimeEntry));
     if (!entry) {
@@ -92,6 +96,9 @@ static CallbackRuntimeEntry *get_or_create_runtime(CallbackRuntimeEntry **entrie
         env->runtime_destory(runtime);
         return NULL;
     }
+    // An audio lease alone does not execute Java. Start in the same idle
+    // state that execute_method restores when the outer callback returns.
+    if (entries == &refers.audio_runtime_list) env->jthread_block_enter(runtime);
     entry->key = key;
     entry->thread_key = thread_key;
     entry->runtime = runtime;

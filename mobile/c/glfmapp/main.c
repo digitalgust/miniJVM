@@ -27,10 +27,24 @@ extern void JNI_OnLoad_mini(MiniJVM *jvm);
 extern void JNI_OnUnload_mini(MiniJVM *jvm);
 static GLFMDisplay *glfm_display;
 
+static void register_display(GLFMDisplay *display) {
+    Runtime *runtime = getRuntimeCurThread(&jnienv);
+    if (!runtime) return;
+    jthread_block_exit(runtime);
+    glfm_display = display;
+    push_long(runtime->stack, (s64)(intptr_t)display);
+    call_method(refers.jvm, "org/mini/glfm/GlfmCallBackImpl", "glinit", "(J)V", runtime);
+    jthread_block_enter(runtime);
+}
+
 
 // Main entry point
 void glfmMain(GLFMDisplay *display) {
-    glfm_display=display;
+    // Reattach the Java singleton without creating another VM.
+    if (refers.jvm) {
+        if (get_jvm_state(refers.jvm) == JVM_STATUS_RUNNING) register_display(display);
+        return;
+    }
     setlocale(LC_ALL, "");
     //
     jvm_init_mem_alloc();
@@ -75,22 +89,19 @@ void glfmMain(GLFMDisplay *display) {
         utf8_substring(buf, 0, i);
     }
     sys_properties_set_c(refers.jvm, "user.language", utf8_cstr(buf));
-    
-    Runtime *runtime=getRuntimeCurThread(&jnienv);
 
     utf8_destroy(buf);
     utf8_destroy(classpath);
     utf8_destroy(bootclasspath);
-    c8* p_classname="org/mini/glfm/GlfmCallBackImpl";
-    c8* p_methodname="glinit";
-    c8* p_methodtype="(J)V";
-    push_long(runtime->stack,(s64)(intptr_t)display);
-    call_method(refers.jvm, p_classname,p_methodname,p_methodtype,runtime);
+    register_display(display);
 }
 
 void glfmDestroy(GLFMDisplay *display){
+    if (!refers.jvm || display != glfm_display) return;
     JNI_OnUnload_mini(refers.jvm);
     jvm_destroy(refers.jvm);
+    refers.jvm = NULL;
+    glfm_display = NULL;
 
     jvm_destroy_mem_alloc();
 
