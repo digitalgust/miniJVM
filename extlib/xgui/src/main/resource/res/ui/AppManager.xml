@@ -578,12 +578,14 @@
                             <input name="INPUT_HTTP_PROXY_HOST" w="100%" h="30" hint="127.0.0.1"></input>
                             <label name="LAB_HTTP_PROXY_PORT" w="100%" h="25" align="left,vcenter">{STR_PROXY_PORT}</label>
                             <input name="INPUT_HTTP_PROXY_PORT" w="100%" h="30" hint="7897"></input>
+                            <br/>
                             <button name="BT_HTTP_PROXY_APPLY" w="100%" h="35" onclick="updateHttpProxy()">{STR_PROXY_APPLY}</button>
                             <label name="LAB_HTTP_PROXY_STATUS" w="100%" h="30" align="left,vcenter">{STR_PROXY_DISABLED}</label>
                             <br/>
                             <label w="100%" h="20"></label>
 
                             <button name="BT_DEV" w="100%" h="40" align="left,vcenter" onclick="showDevPanel()" preicon="📄">{STR_DEV_OPS}</button>
+                            <br/>
                             <button name="BT_PRIVACY" w="100%" h="40" align="left,vcenter" onclick="showPrivacy()" preicon="📄">{STR_PRIVACY}</button>
                             <br/>
                             <button name="BT_ABOUT" w="100%" h="40" align="left,vcenter" onclick="showAbout()" preicon="📄">{STR_ABOUT}</button>
@@ -725,6 +727,7 @@
         <button name="BT_STARTWEB" onclick="openWebForUpload()" w="100%" h="30" preicon="📤">{STR_START}</button>
         <label w="100%" h="20"></label>
         <button name="BT_DUMP" onclick="dump()" w="100%" h="30" preicon="📤">{STR_DUMP}</button>
+        <br/>
         <button name="BT_FILE_BROWSER" onclick="browseFiles()" w="100%" h="30" preicon="📁">{STR_FILE_SHARE}</button>
         <label w="100%" h="20"></label>
         <br/>

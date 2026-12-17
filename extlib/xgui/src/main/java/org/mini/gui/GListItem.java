@@ -204,6 +204,7 @@ public class GListItem extends GContainer {
     void select() {
         if (visible && enable) {
             int index = getIndex();
+            list.keyboardIndex = index;
             list.select(index);
             list.closePopup();
             list.doStateChanged(list);
@@ -251,7 +252,7 @@ public class GListItem extends GContainer {
         Nanovg.nvgIntersectScissor(vg, tx, ty, tw, th);
 
 
-        if (list.isSelected(getIndex()) || touched) {
+        if (list.isSelected(getIndex()) || list.isKeyboardIndex(getIndex()) || touched) {
             GToolkit.drawRect(vg, tx, ty, tw, th, GToolkit.getStyle().getSelectedColor());
         } else {
             GToolkit.drawRect(vg, tx, ty, tw, th, GToolkit.getStyle().getUnselectedColor());
