@@ -30,21 +30,15 @@ extern "C" {
 #define JIT_CODE_DUMP 0
 
 enum {
-    LOCAL_METHOD = 0,
-    LOCAL_RUNTIME,
-    LOCAL_STACK_SP,
-    LOCAL_RUNTIME_PC,
+    LOCAL_RUNTIME = 0,
     LOCAL_STACK,
-    LOCAL_THREADINFO,
     LOCAL_R0, //for save_ip_sp
     LOCAL_R2, //for check_suspend
     /* JIT->JIT direct call scratch: survive the machine-code call, unlike
      * R0..R5 which the callee may clobber.  Never reuse LOCAL_R0/LOCAL_R2:
      * save_ip_sp and the safepoint helper own them. */
-    LOCAL_CALL_CHILD,   //temporary CodeAttribute*, then pooled callee Runtime
-    LOCAL_CALL_TARGET,  //callee MethodInfo*
+    LOCAL_CALL_CHILD,   //pooled callee Runtime
     LOCAL_CALL_ENTRY,   //callee direct_entry, acquire-loaded
-    LOCAL_CALL_STATUS,  //temporary max_locals for dynamic direct-call capacity
     LOCAL_COUNT,
 };
 
