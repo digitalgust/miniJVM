@@ -381,8 +381,8 @@ void thread_stop_all(MiniJVM *jvm) {
 
 void thread_lock_init(ThreadLock *lock) {
     if (lock) {
-        cnd_init(&lock->thread_cond);
-        mtx_init(&lock->mutex_lock, mtx_recursive | mtx_timed);
+        lock->cond_ready = cnd_init(&lock->thread_cond) == thrd_success;
+        mtx_init(&lock->mutex_lock, mtx_recursive);
         lock->owner_thread = NULL;
         lock->recursion_count = 0;
     }
@@ -390,7 +390,7 @@ void thread_lock_init(ThreadLock *lock) {
 
 void thread_lock_dispose(ThreadLock *lock) {
     if (lock) {
-        cnd_destroy(&lock->thread_cond);
+        if (lock->cond_ready) cnd_destroy(&lock->thread_cond);
         mtx_destroy(&lock->mutex_lock);
     }
 }
@@ -923,34 +923,40 @@ void jthread_set_daemon_value(Instance *ins, Runtime *runtime, s32 daemon) {
 }
 
 void jthreadlock_create(Runtime *runtime, MemoryBlock *mb) {
-    /* lazy object-monitor creation. mtx_timed (non-recursive): the java
-     * re-entry lives in recursion_count; timedlock needs the timed flag
-     * on this tinycthread build. */
+    /* Java recursion is tracked separately. On Windows a plain mutex uses
+     * a critical section, so uncontended calls stay in user space. */
     spin_lock(&runtime->jvm->monitor_create_lock);
     if (!mb->thread_lock) {
         ThreadLock *tl = jvm_calloc(sizeof(ThreadLock));
         if (tl) {
-            cnd_init(&tl->thread_cond);
-            mtx_init(&tl->mutex_lock, mtx_timed);
-            spin_init(&tl->metadata_lock, 0);
-            tl->object = mb;
-            mb->thread_lock = tl;
+#if defined(_TTHREAD_WIN32_)
+            s32 status = mtx_init(&tl->mutex_lock, mtx_plain);
+#else
+            s32 status = mtx_init(&tl->mutex_lock, mtx_timed);
+#endif
+            if (status == thrd_success) {
+                spin_init(&tl->metadata_lock, 0);
+                tl->object = mb;
+                ATOMIC_STORE_RELEASE_PTR(&mb->thread_lock, tl);
+            } else {
+                jvm_free(tl);
+            }
         }
     }
     spin_unlock(&runtime->jvm->monitor_create_lock);
 }
 
 static ThreadLock *jthreadlock_get_or_create(Runtime *runtime, MemoryBlock *mb) {
-    ThreadLock *tl = mb->thread_lock;
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
     if (!tl) {
         jthreadlock_create(runtime, mb);
-        tl = mb->thread_lock;
+        tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
     }
     return tl; //NULL only on monitor OOM: callers must fail closed
 }
 
 void jthreadlock_destroy(MemoryBlock *mb) {
-    ThreadLock *tl = mb->thread_lock;
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
     if (tl) {
         if (tl->owner_thread || tl->recursion_count || tl->enter_waiter_count ||
             tl->wait_waiter_count || tl->owner_prev || tl->owner_next) {
@@ -985,6 +991,40 @@ static void owned_lock_unlink(JavaThreadInfo *ti, ThreadLock *lock) {
 
 //=====================  monitorenter / monitorexit  =====================
 
+/* Bound blocking to allow GC and stop checks even under contention. */
+static s32 monitor_timed_lock(ThreadLock *tl, s32 ms) {
+#if defined(_TTHREAD_WIN32_)
+    LARGE_INTEGER start, now, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    do {
+        if (mtx_trylock(&tl->mutex_lock) == thrd_success) return thrd_success;
+        if (!SwitchToThread()) Sleep(1);
+        QueryPerformanceCounter(&now);
+    } while (now.QuadPart - start.QuadPart < frequency.QuadPart * ms / 1000);
+    return thrd_timedout;
+#else
+    struct timespec t;
+    timespec_get(&t, TIME_UTC);
+    t.tv_nsec += ms * NANO_2_MILLS_SCALE;
+    if (t.tv_nsec >= 1000000000L) {
+        t.tv_nsec -= 1000000000L;
+        t.tv_sec++;
+    }
+    return mtx_timedlock(&tl->mutex_lock, &t);
+#endif
+}
+
+/* The OS mutex serializes writers. Non-owners only test the owner pointer
+ * for re-entry. JDWP also reads the depth, so serialize its snapshots. */
+static inline void monitor_set_owner(ThreadLock *tl, Runtime *runtime, JavaThreadInfo *owner, u32 depth) {
+    s32 debug = IS_JDWP_ENABLED(runtime);
+    if (debug) spin_lock(&tl->metadata_lock);
+    tl->recursion_count = depth;
+    ATOMIC_STORE_RELEASE_PTR(&tl->owner_thread, owner);
+    if (debug) spin_unlock(&tl->metadata_lock);
+}
+
 s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
     //flat OS mutex held once; java re-entry is recursion_count only
     if (mb == NULL)return -1;
@@ -993,13 +1033,12 @@ s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
         return -1; //monitor OOM: fail closed, never run synchronized code unlocked
     }
     JavaThreadInfo *ti = runtime->thrd_info;
-    if (tl->owner_thread == ti) {
+    if (ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) == ti) {
         //re-entry fast path (owner reads its own writes)
-        tl->recursion_count++;
+        monitor_set_owner(tl, runtime, ti, tl->recursion_count + 1);
         return 0;
     }
-    {
-        struct timespec t;
+    if (mtx_trylock(&tl->mutex_lock) != thrd_success) {
         spin_lock(&ti->lock);
         ti->entering_lock = tl; //root + stop visibility while blocked
         spin_unlock(&ti->lock);
@@ -1007,17 +1046,10 @@ s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
         tl->enter_waiter_count++;
         spin_unlock(&tl->metadata_lock);
         while (1) {
-            // Refresh the deadline before every attempt, including after a GC pause.
-            timespec_get(&t, TIME_UTC);
-            t.tv_nsec += 2 * NANO_2_MILLS_SCALE;
-            if (t.tv_nsec >= 1000000000L) {
-                t.tv_nsec -= 1000000000L;
-                t.tv_sec += 1;
-            }
-            if (mtx_timedlock(&tl->mutex_lock, &t) == thrd_success) break;
+            if (monitor_timed_lock(tl, 2) == thrd_success) break;
             check_suspend_and_pause(runtime);
             if (IS_JDWP_ENABLED(runtime)) {
-                JavaThreadInfo *owner_snap = tl->owner_thread;
+                JavaThreadInfo *owner_snap = (JavaThreadInfo *) ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread);
                 Runtime *lock_holder = owner_snap ? owner_snap->top_runtime : NULL;
                 if (lock_holder && lock_holder != runtime &&
                     lock_holder->thrd_info->suspend_count > 0) {
@@ -1044,10 +1076,7 @@ s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
         spin_unlock(&ti->lock);
     }
     //acquired: publish owner, then link (chain read by GC under STW)
-    spin_lock(&tl->metadata_lock);
-    tl->owner_thread = ti;
-    tl->recursion_count = 1;
-    spin_unlock(&tl->metadata_lock);
+    monitor_set_owner(tl, runtime, ti, 1);
     owned_lock_link(ti, tl);
     thread_add_held_lock(runtime, mb); //JDWP debug view (phase A)
     return 0;
@@ -1055,10 +1084,10 @@ s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
 
 s32 jthread_unlock(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = mb->thread_lock; //never create on unlock
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock); //never create on unlock
     if (!tl) return -1;
     JavaThreadInfo *ti = runtime->thrd_info;
-    if (tl->owner_thread != ti || tl->recursion_count == 0) {
+    if (ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != ti || tl->recursion_count == 0) {
         if (jdwp_is_ignore_sync(runtime->jvm->jdwpserver, runtime)) {
             //invoke skips monitorenter, so a stray unlock here is expected
             //(e.g. an exception-unwind path releasing a never-taken monitor).
@@ -1066,21 +1095,18 @@ s32 jthread_unlock(MemoryBlock *mb, Runtime *runtime) {
             return 0;
         }
         jvm_printf("[ERROR]Thread %p trying to unlock a mutex owned by %p\n",
-                   (void *) ti, (void *) tl->owner_thread);
+                   (void *) ti, (void *) ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread));
         print_runtime_stack(runtime);
         return -1;
     }
     if (tl->recursion_count > 1) {
-        tl->recursion_count--;
+        monitor_set_owner(tl, runtime, ti, tl->recursion_count - 1);
         return 0;
     }
     //full release: clear chain/owner state FIRST, then the OS mutex, so the
     //next owner never observes stale metadata
     owned_lock_unlink(ti, tl);
-    spin_lock(&tl->metadata_lock);
-    tl->owner_thread = NULL;
-    tl->recursion_count = 0;
-    spin_unlock(&tl->metadata_lock);
+    monitor_set_owner(tl, runtime, NULL, 0);
     s32 ret = mtx_unlock(&tl->mutex_lock);
     if (ret != thrd_success) {
         jvm_printf("[ERROR] unlocking mutex in jthread_unlock. Thread: %llx\n",
@@ -1093,21 +1119,21 @@ s32 jthread_unlock(MemoryBlock *mb, Runtime *runtime) {
 
 s32 jthread_notify(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = mb->thread_lock;
-    if (!tl || tl->owner_thread != runtime->thrd_info || tl->recursion_count == 0) {
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != runtime->thrd_info || tl->recursion_count == 0) {
         return -1; //not owner: IllegalMonitorState
     }
-    cnd_signal(&tl->thread_cond);
+    if (tl->cond_ready) cnd_signal(&tl->thread_cond);
     return 0;
 }
 
 s32 jthread_notifyAll(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = mb->thread_lock;
-    if (!tl || tl->owner_thread != runtime->thrd_info || tl->recursion_count == 0) {
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != runtime->thrd_info || tl->recursion_count == 0) {
         return -1; //not owner: IllegalMonitorState
     }
-    cnd_broadcast(&tl->thread_cond);
+    if (tl->cond_ready) cnd_broadcast(&tl->thread_cond);
     return 0;
 }
 
@@ -1161,33 +1187,29 @@ s32 jthread_resume(Runtime *runtime) {
 
 s32 jthread_waitTime(MemoryBlock *mb, Runtime *runtime, s64 waitms) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = mb->thread_lock;
+    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
     JavaThreadInfo *ti = runtime->thrd_info;
-    if (!tl) {
-        /* miniJVM semantic: synchronized METHODS are lock-free without a
-         * JDWP session (jdwp_is_ignore_sync), so Thread.join()'s
-         * synchronized wait() legitimately arrives at a never-locked
-         * object. Adopt the monitor implicitly instead of failing. */
-        tl = jthreadlock_get_or_create(runtime, mb);
-        if (!tl) return -1;
+    /* A condition wait must actually own the underlying mutex. */
+    if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != ti || tl->recursion_count == 0) {
+        push_ref(runtime->stack, exception_create(JVM_EXCEPTION_ILLEGALMONITORSTATE, runtime));
+        return RUNTIME_STATUS_EXCEPTION;
     }
-    if (tl->owner_thread != ti || tl->recursion_count == 0) {
-        if (tl->owner_thread == NULL && tl->wait_waiter_count + tl->enter_waiter_count == 0) {
-            /* free monitor adopted by a lock-free synchronized-method waiter */
-            spin_lock(&tl->metadata_lock);
-            tl->owner_thread = ti;
-            tl->recursion_count = 1;
-            spin_unlock(&tl->metadata_lock);
-            owned_lock_link(ti, tl);
-        } else {
-            return -1; //genuinely owned by someone else: IllegalMonitorState
+    /* Only the monitor owner can start a wait. Avoid allocating two
+     * Windows events for every object used solely for synchronization. */
+    if (!tl->cond_ready) {
+        if (cnd_init(&tl->thread_cond) != thrd_success) {
+#if defined(_TTHREAD_WIN32_)
+            cnd_destroy(&tl->thread_cond);
+#endif
+            return RUNTIME_STATUS_ERROR;
         }
+        tl->cond_ready = 1;
     }
     u32 saved_recursion = tl->recursion_count;
     //fully release the java monitor for the park
     owned_lock_unlink(ti, tl);
     spin_lock(&tl->metadata_lock);
-    tl->owner_thread = NULL;
+    ATOMIC_STORE_RELEASE_PTR(&tl->owner_thread, NULL);
     tl->recursion_count = 0;
     tl->wait_waiter_count++;
     spin_unlock(&tl->metadata_lock);
@@ -1236,7 +1258,7 @@ s32 jthread_waitTime(MemoryBlock *mb, Runtime *runtime, s64 waitms) {
     ti->thread_status = thread_status;
     //cnd_wait returned holding the flat mutex: restore the monitor fully
     spin_lock(&tl->metadata_lock);
-    tl->owner_thread = ti;
+    ATOMIC_STORE_RELEASE_PTR(&tl->owner_thread, ti);
     tl->recursion_count = saved_recursion;
     tl->wait_waiter_count--;
     spin_unlock(&tl->metadata_lock);
@@ -1272,18 +1294,9 @@ s32 jthread_wakeup(Runtime *runtime) {
     if (!tl) {
         return 0;
     }
-    {
-        struct timespec t;
-        timespec_get(&t, TIME_UTC);
-        t.tv_nsec += 20 * NANO_2_MILLS_SCALE;
-        if (t.tv_nsec >= 1000000000L) {
-            t.tv_nsec -= 1000000000L;
-            t.tv_sec += 1;
-        }
-        if (mtx_timedlock(&tl->mutex_lock, &t) == thrd_success) {
-            cnd_broadcast(&tl->thread_cond);
-            mtx_unlock(&tl->mutex_lock);
-        }
+    if (monitor_timed_lock(tl, 20) == thrd_success) {
+        if (tl->cond_ready) cnd_broadcast(&tl->thread_cond);
+        mtx_unlock(&tl->mutex_lock);
     }
     return 0;
 }
@@ -1298,11 +1311,11 @@ void jthread_release_all_owned(Runtime *runtime) {
         ThreadLock *next = tl->owner_next;
         owned_lock_unlink(ti, tl);
         spin_lock(&tl->metadata_lock);
-        tl->owner_thread = NULL;
+        ATOMIC_STORE_RELEASE_PTR(&tl->owner_thread, NULL);
         tl->recursion_count = 0;
         spin_unlock(&tl->metadata_lock);
+        if (tl->cond_ready) cnd_broadcast(&tl->thread_cond);
         mtx_unlock(&tl->mutex_lock); //flat mutex: one unlock regardless of depth
-        cnd_broadcast(&tl->thread_cond); //wake enter/exit competitors
         tl = next;
     }
     ti->owned_lock_head = NULL;
@@ -2756,8 +2769,9 @@ s32 thread_owns_lock(Runtime *runtime, MemoryBlock *lock) {
 Runtime *find_thread_holding_lock(MiniJVM *jvm, MemoryBlock *lock) {
     // 注意：这里需要遍历所有线程，实际实现中应该维护一个线程列表
     // 这里作为简化实现，直接检查锁的拥有者
-    if (lock && lock->thread_lock) {
-        JavaThreadInfo *owner_info = (JavaThreadInfo *) lock->thread_lock->owner_thread;
+    ThreadLock *tl = lock ? (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&lock->thread_lock) : NULL;
+    if (tl) {
+        JavaThreadInfo *owner_info = (JavaThreadInfo *) ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread);
         if (owner_info) {
             return owner_info->top_runtime;
         }

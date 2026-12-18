@@ -2607,11 +2607,7 @@ static s32 _jit_try_emit_accessor_invoke(struct sljit_compiler *C, JClass *clazz
  */
 
 static s32 _jit_direct_call_target_ok(MethodInfo *m) {
-    if (!m || !m->converted_code || m->is_native
-        || m->is_sync || (m->access_flags & ACC_SYNCHRONIZED)) {
-        return 0;
-    }
-    return 1;
+    return m && m->converted_code && !m->is_native;
 }
 
 /* A failed compilation is terminal for this CodeAttribute. Do not emit the
@@ -2636,6 +2632,205 @@ static s32 _jit_direct_return_is_reference(MethodInfo *m) {
         return 0;
     }
     return -1;
+}
+
+enum { INLINE_LEAF_LIMIT = 16 };
+
+/* A leaf trace is speculative until its return. Its arguments stay intact
+ * in the caller's stack, so any failed check can execute the original invoke
+ * (including class/exception handling) exactly once. Never speculate stores,
+ * volatile loads, allocations, calls, or a backwards edge. */
+typedef struct {
+    u8 op;
+    s32 arg;
+    FieldInfo *field;
+} InlineOp;
+
+typedef struct {
+    InlineOp ops[INLINE_LEAF_LIMIT];
+    s32 count;
+} InlineLeaf;
+
+static s32 _jit_plan_leaf(MethodInfo *m, InlineLeaf *plan) {
+    CodeAttribute *ca = m->converted_code;
+    const u8 *code;
+    s32 pc = 0, depth = 0;
+    u8 refs[4];
+    if (!ca || ca->exception_table_length || !ca->bytecode_for_jit
+        || ca->code_length > 64 || m->return_slots > 1 || m->is_native
+        || !m->returnType || !m->returnType->length || utf8_char_at(m->returnType, 0) == 'F'
+        || m->is_sync || (m->access_flags & (ACC_SYNCHRONIZED | ACC_ABSTRACT))
+        || m->para_slots != m->para_count_with_this || m->para_slots > 4
+        || !class_is_initialized(m->_this_class)) return 0;
+    code = ca->bytecode_for_jit;
+    plan->count = 0;
+    while (pc < ca->code_length && plan->count < INLINE_LEAF_LIMIT) {
+        InlineOp *ins = &plan->ops[plan->count++];
+        u8 op = ins->op = code[pc++];
+        if (op == op_return) return !depth && m->return_slots == 0 && utf8_char_at(m->returnType, 0) == 'V';
+        if (op == op_ireturn || op == op_areturn) {
+            return depth == 1 && m->return_slots == 1
+                   && refs[0] == (op == op_areturn)
+                   && _jit_direct_return_is_reference(m) == refs[0];
+        }
+        if ((op >= op_iload_0 && op <= op_iload_3)
+            || (op >= op_aload_0 && op <= op_aload_3)) {
+            s32 ref = op >= op_aload_0;
+            s32 slot = op - (ref ? op_aload_0 : op_iload_0);
+            s32 param = slot - !m->is_static;
+            if (depth == 4 || slot >= m->para_slots) return 0;
+            if (ref != (param < 0 || utf8_char_at(m->paraType, param) == 'R')) return 0;
+            refs[depth++] = (u8) ref;
+            ins->arg = slot - m->para_slots;
+        } else if (op >= op_aconst_null && op <= op_iconst_5) {
+            if (depth == 4) return 0;
+            refs[depth++] = op == op_aconst_null;
+            ins->arg = op == op_aconst_null ? 0 : op - op_iconst_0;
+        } else if (op == op_bipush) {
+            if (depth == 4 || pc >= ca->code_length) return 0;
+            refs[depth++] = 0;
+            ins->arg = (s8) code[pc++];
+        } else if (op == op_getfield) {
+            u16 idx;
+            ConstantFieldRef *cfr;
+            FieldInfo *f;
+            if (!depth || !refs[depth - 1] || pc + 2 > ca->code_length) return 0;
+            memcpy(&idx, code + pc, 2);
+            pc += 2;
+            if (!idx || idx >= m->_this_class->cff.constant_pool_count) return 0;
+            cfr = class_get_constant_fieldref(m->_this_class, idx);
+            if (!cfr || cfr->item.tag != CONSTANT_FIELD_REF) return 0;
+            f = field_ref_load(cfr);
+            if (!f || (f->access_flags & ACC_STATIC) || f->isvolatile
+                || (!f->isrefer && (f->datatype_bytes > 4 || f->datatype_idx == DATATYPE_FLOAT))) return 0;
+            ins->field = f;
+            refs[depth - 1] = f->isrefer != 0;
+        } else if (op == op_caload) {
+            /* A terminal char[] read consumes the entire expression stack.
+             * A failed check replays the original invoke with intact arguments. */
+            if (depth != 2 || !refs[0] || refs[1] || pc + 1 != ca->code_length
+                || code[pc] != op_ireturn) return 0;
+            refs[0] = 0;
+            depth = 1;
+        } else if (op == op_arraylength) {
+            if (!depth || !refs[depth - 1]) return 0;
+            refs[depth - 1] = 0;
+        } else if (op == op_iadd || op == op_isub || op == op_imul
+                   || op == op_iand || op == op_ior || op == op_ixor) {
+            if (depth < 2 || refs[depth - 1] || refs[depth - 2]) return 0;
+            --depth;
+            switch (op) {
+                case op_iadd: ins->arg = SLJIT_ADD32; break;
+                case op_isub: ins->arg = SLJIT_SUB32; break;
+                case op_imul: ins->arg = SLJIT_MUL32; break;
+                case op_iand: ins->arg = SLJIT_AND32; break;
+                case op_ior: ins->arg = SLJIT_OR32; break;
+                default: ins->arg = SLJIT_XOR32; break;
+            }
+        } else if ((op >= op_ifeq && op <= op_if_acmpne)
+                   || op == op_ifnull || op == op_ifnonnull) {
+            static const sljit_s32 cond[] = {
+                SLJIT_EQUAL, SLJIT_NOT_EQUAL, SLJIT_SIG_LESS, SLJIT_SIG_GREATER_EQUAL,
+                SLJIT_SIG_GREATER, SLJIT_SIG_LESS_EQUAL
+            };
+            s16 off;
+            s32 target;
+            if (pc + 2 > ca->code_length) return 0;
+            memcpy(&off, code + pc, 2);
+            target = pc - 1 + off;
+            if (off < 3 || target >= ca->code_length) return 0;
+            pc += 2;
+            if (op == op_ifnull || op == op_ifnonnull) {
+                if (!depth || !refs[--depth]) return 0;
+                ins->arg = op == op_ifnull ? SLJIT_EQUAL : SLJIT_NOT_EQUAL;
+            } else if (op <= op_ifle) {
+                if (!depth || refs[--depth]) return 0;
+                ins->arg = cond[op - op_ifeq] | SLJIT_32;
+            } else {
+                s32 ref = op >= op_if_acmpeq;
+                if (depth < 2 || refs[depth - 1] != ref || refs[depth - 2] != ref) return 0;
+                depth -= 2;
+                ins->arg = ref ? cond[op - op_if_acmpeq] : (cond[op - op_if_icmpeq] | SLJIT_32);
+            }
+            /* Follow the path which skips a throw or a default value. */
+            if (code[pc] == op_new || code[pc] == op_getstatic) {
+                pc = target;
+                ins->arg ^= 1;
+            } else if (code[target] != op_new) return 0;
+        } else return 0;
+    }
+    return 0;
+}
+
+/* Caller has flushed TOS. R0..R3 act as a small expression stack; all
+ * successful exits commit just once and no safepoint observes a partial result. */
+static struct sljit_jump *_jit_inline_leaf(struct sljit_compiler *C, MethodInfo *m) {
+    InlineLeaf plan;
+    /* One miss per op, two thread checks and a second check for terminal caload. */
+    struct sljit_jump *miss[INLINE_LEAF_LIMIT + 3];
+    s32 n = 0, depth = 0;
+    if (!_jit_plan_leaf(m, &plan)) return NULL;
+    sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R5, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, suspend_count));
+    miss[n++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R5, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(C, SLJIT_MOV_U8, SLJIT_R5, 0, SLJIT_MEM1(REGISTER_THREADINFO),
+                   SLJIT_OFFSETOF(JavaThreadInfo, is_stop));
+    miss[n++] = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R5, 0, SLJIT_IMM, 0);
+    if (!m->is_static) {
+        _gen_stack_peek_ref(C, -m->para_slots, SLJIT_R4, 0);
+        _gen_exception_check_throw_handle(C, SLJIT_EQUAL, SLJIT_R4, 0, SLJIT_IMM, 0,
+                                          JVM_EXCEPTION_NULLPOINTER, 0);
+    }
+    for (s32 i = 0; i < plan.count; ++i) {
+        InlineOp *ins = &plan.ops[i];
+        u8 op = ins->op;
+        sljit_s32 top = SLJIT_R0 + depth - 1;
+        if (op >= op_iload_0 && op <= op_iload_3) {
+            _gen_stack_peek_int(C, ins->arg, top + 1, 0);
+            depth++;
+        } else if (op >= op_aload_0 && op <= op_aload_3) {
+            if (!m->is_static && op == op_aload_0)
+                sljit_emit_op1(C, SLJIT_MOV_P, top + 1, 0, SLJIT_R4, 0);
+            else _gen_stack_peek_ref(C, ins->arg, top + 1, 0);
+            depth++;
+        } else if (op >= op_aconst_null && op <= op_bipush) {
+            sljit_emit_op1(C, SLJIT_MOV, top + 1, 0, SLJIT_IMM, ins->arg);
+            depth++;
+        } else if (op == op_getfield || op == op_arraylength) {
+            if (m->is_static || !i || plan.ops[i - 1].op != op_aload_0)
+                miss[n++] = sljit_emit_cmp(C, SLJIT_EQUAL, top, 0, SLJIT_IMM, 0);
+            if (op == op_getfield) _jit_emit_load_instance_field(C, ins->field, top, top);
+            else sljit_emit_op1(C, SLJIT_MOV_S32, top, 0, SLJIT_MEM1(top), JVM_ARRAY_LENGTH_OFFSET);
+        } else if (op == op_caload) {
+            /* R0 is the array, R1 is a Java int. Normalize it before the
+             * unsigned bounds check and scaled pointer-width address. */
+            miss[n++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R0, 0, SLJIT_IMM, 0);
+            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R1, 0, SLJIT_R1, 0);
+            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R2, 0, SLJIT_MEM1(SLJIT_R0), JVM_ARRAY_LENGTH_OFFSET);
+            miss[n++] = sljit_emit_cmp(C, SLJIT_GREATER_EQUAL, SLJIT_R1, 0, SLJIT_R2, 0);
+            sljit_emit_op2(C, SLJIT_ADD, SLJIT_R0, 0, SLJIT_R0, 0, SLJIT_IMM, JVM_ARRAY_BODY_OFFSET);
+            sljit_emit_op1(C, SLJIT_MOV_U16, SLJIT_R0, 0, SLJIT_MEM2(SLJIT_R0, SLJIT_R1), 1);
+            depth = 1;
+        } else if (op >= op_if_icmpeq && op <= op_if_acmpne) {
+            miss[n++] = sljit_emit_cmp(C, ins->arg, top - 1, 0, top, 0);
+            depth -= 2;
+        } else if ((op >= op_ifeq && op <= op_ifle) || op == op_ifnull || op == op_ifnonnull) {
+            miss[n++] = sljit_emit_cmp(C, ins->arg, top, 0, SLJIT_IMM, 0);
+            depth--;
+        } else if (op == op_ireturn || op == op_areturn || op == op_return) {
+            if (op == op_ireturn) _gen_stack_set_int(C, -m->para_slots, top, 0);
+            if (op == op_areturn) _gen_stack_set_ref(C, -m->para_slots, top, 0);
+            _gen_stack_size_modify(C, m->return_slots - m->para_slots);
+            _gen_sp_apply(C);
+        } else {
+            sljit_emit_op2(C, ins->arg, top - 1, 0, top - 1, 0, top, 0);
+            depth--;
+        }
+    }
+    struct sljit_jump *done = sljit_emit_jump(C, SLJIT_JUMP);
+    struct sljit_label *slow = sljit_emit_label(C);
+    for (s32 i = 0; i < n; ++i) sljit_set_label(miss[i], slow);
+    return done;
 }
 
 /* S0 survives both JIT and native calls and still points past the arguments.
@@ -2715,6 +2910,11 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
     struct sljit_jump *jump_exact_static = NULL, *jump_exact_done = NULL;
     struct sljit_label *label_slow, *label_fast_done;
 
+    struct sljit_jump *leaf_done = NULL;
+
+    if (!target_dynamic && !!m->is_static == (opcode != op_invokevirtual && !is_special)) {
+        leaf_done = _jit_inline_leaf(C, m);
+    }
     if (ca) {
         /* baked geometry is only meaningful for a declared target with a
          * body; the dynamic path reads the runtime target's own values */
@@ -3079,6 +3279,7 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
     for (i = 0; i < slow_count; i++) {
         sljit_set_label(to_slow[i], label_slow);
     }
+    if (leaf_done) sljit_set_label(leaf_done, label_fast_done);
     if (jump_exact_static) {
         struct sljit_label *label_exact_static, *label_exact_done;
         /* Dynamic target completion falls through this skip. The exact
@@ -6244,16 +6445,16 @@ s32 gen_jit_bytecode_func(struct sljit_compiler *C, MethodInfo *method, Runtime 
  * release store orders the publication; the generated call sites read the
  * slot acquire-ordered. A non-NULL entry also guarantees class initialization
  * completed: methods compiled while their class is CLINITING are published
- * later from execute_method_impl. Synchronized methods keep the generic entry.
+ * later from execute_method_impl. Synchronized calls use a locking wrapper.
  */
 void jit_publish_direct_entry(MethodInfo *method) {
     if (!method || !method->converted_code || !method->_this_class
-        || !class_is_initialized(method->_this_class)
-        || method->is_sync || (method->access_flags & ACC_SYNCHRONIZED)) {
+        || !class_is_initialized(method->_this_class) || method->is_native) {
         return;
     }
     ATOMIC_STORE_RELEASE_PTR(&method->converted_code->jit.direct_entry,
-                             (__refer) method->converted_code->jit.func);
+                             (__refer) ((method->is_sync || (method->access_flags & ACC_SYNCHRONIZED))
+                                       ? jit_synchronized_entry : method->converted_code->jit.func));
 }
 
 

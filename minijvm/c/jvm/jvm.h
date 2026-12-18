@@ -2304,11 +2304,12 @@ typedef struct _ShortCut {
  * Flat OS mutex held ONCE across the whole synchronized region; java
  * re-entry is recursion_count only. The owner chain is an intrusive
  * doubly-linked list on JavaThreadInfo so a force-stopped thread can
- * release every monitor it still owns. metadata_lock publishes owner /
- * counts / chain state (never block on mutex_lock while holding it). */
+ * release every monitor it still owns. The owner pointer is atomic.
+ * metadata_lock protects waiter counts and JDWP snapshots. */
 struct _ThreadLock {
     cnd_t thread_cond;
-    mtx_t mutex_lock; //held once per synchronized region (mtx_timed, non-recursive)
+    mtx_t mutex_lock; //held once per synchronized region (non-recursive)
+    u8 cond_ready; //object monitors create their condition on first wait
 
     JavaThreadInfo *owner_thread; //current owner (NULL when free/waiting)
     u32 recursion_count; //java re-entry depth
@@ -2320,7 +2321,7 @@ struct _ThreadLock {
 
     u32 enter_waiter_count; //threads blocked in monitorenter
     u32 wait_waiter_count; //threads parked in Object.wait()
-    spinlock_t metadata_lock; //publishes owner/counts/chain
+    spinlock_t metadata_lock; //never block on mutex_lock while holding it
 };
 
 typedef struct _SlowCallProfile {
@@ -2423,6 +2424,7 @@ s32 call_main(MiniJVM *jvm, c8 *p_mainclass, ArrayList *java_para);
 s32 call_method(MiniJVM *jvm, c8 *p_classname, c8 *p_methodname, c8 *p_methoddesc, Runtime *p_runtime);
 
 s32 execute_method_impl(MethodInfo *method, Runtime *runtime);
+s32 jit_synchronized_entry(Runtime *runtime, JClass *unused);
 
 s32 execute_method(MethodInfo *method, Runtime *runtime);
 

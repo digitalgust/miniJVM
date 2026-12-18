@@ -370,17 +370,11 @@ public final class String implements java.io.Serializable, Comparable<String>, C
         if ((index < 0) || (index >= count)) {
             throw new ArrayIndexOutOfBoundsException();
         }
-        return charAt0(index);
+        return value[index + offset];
     }
 
     public native char charAt0(int index);
 
-    /**
-     * ****
-     * public char charAt(int index) { if ((index < 0) || (index >= count)) {
-     * throw new StringIndexOutOfBoundsException(index); } return value[index +
-     * offset]; } ***
-     */
     /**
      * Copies characters from this string into the destination character array.
      * <p>

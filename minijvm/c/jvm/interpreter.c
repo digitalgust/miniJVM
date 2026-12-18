@@ -418,6 +418,25 @@ static inline void _synchronized_unlock_method(MethodInfo *method, Runtime *runt
     }
 }
 
+/* A direct caller has already linked the child and reserved its locals.
+ * Contended entry can reach a safepoint before the JIT prologue clears
+ * non-argument roots. Clear them here as localvar_init would. */
+s32 jit_synchronized_entry(Runtime *r, JClass *unused) {
+    MethodInfo *method = r->method;
+    s32 status;
+    (void) unused;
+    for (s32 i = method->para_slots; i < method->converted_code->max_locals; ++i) {
+        r->localvar[i].rvalue = NULL;
+    }
+    if (_synchronized_lock_method(method, r) != RUNTIME_STATUS_NORMAL) {
+        return RUNTIME_STATUS_ERROR;
+    }
+    status = r->thrd_info->is_stop ? RUNTIME_STATUS_ERROR
+                                    : method->converted_code->jit.func(r, r->clazz);
+    _synchronized_unlock_method(method, r);
+    return status;
+}
+
 static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
     RuntimeStack *stack = runtime->stack;
     FieldInfo *fi = field_ref_load(class_get_constant_fieldref(clazz, cfrIdx));
@@ -639,7 +658,6 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
      * acquire load avoids locking after the entry is already visible. */
     CodeAttribute *jit_ca = method->converted_code;
     if (JIT_ENABLE && jit_ca && !method->is_native
-        && !method->is_sync && !(method->access_flags & ACC_SYNCHRONIZED)
         && class_is_initialized(clazz)
         && jit_ca->jit.state == JIT_GEN_SUCCESS
         && !ATOMIC_LOAD_ACQUIRE_PTR(&jit_ca->jit.direct_entry)) {

@@ -1079,6 +1079,37 @@ s32 org_mini_fs_InnerFile_flush0(Runtime *runtime, JClass *clazz) {
     return 0;
 }
 
+/* InnerFileStat metadata belongs to the actual loader. Walk the declaring
+ * class once instead of resolving a class and allocating UTF-8 strings for
+ * every field. A subclass may hide fields, so do not start at its offsets. */
+static void fill_file_stat(Instance *fd, const MiniFileStat *st) {
+    JClass *c = fd->mb.clazz;
+    while (c && !utf8_equals_c(c->name, "org/mini/fs/InnerFileStat")) c = c->superclass;
+    if (!c) return;
+    for (s32 i = 0; i < c->fieldPool.field_used; ++i) {
+        FieldInfo *f = &c->fieldPool.field[i];
+        if (f->access_flags & ACC_STATIC) continue;
+        c8 *ptr = getInstanceFieldPtr(fd, f);
+        if (utf8_equals_c(f->descriptor, "J")) {
+            if (utf8_equals_c(f->name, "st_size")) setFieldLong(ptr, st->st_size);
+            else if (utf8_equals_c(f->name, "st_atime")) setFieldLong(ptr, st->st_atime);
+            else if (utf8_equals_c(f->name, "st_mtime")) setFieldLong(ptr, st->st_mtime);
+            else if (utf8_equals_c(f->name, "st_ctime")) setFieldLong(ptr, st->st_ctime);
+        } else if (utf8_equals_c(f->descriptor, "S")) {
+            if (utf8_equals_c(f->name, "st_ino")) setFieldShort(ptr, st->st_ino);
+            else if (utf8_equals_c(f->name, "st_mode")) setFieldShort(ptr, st->st_mode);
+            else if (utf8_equals_c(f->name, "st_nlink")) setFieldShort(ptr, st->st_nlink);
+            else if (utf8_equals_c(f->name, "st_uid")) setFieldShort(ptr, st->st_uid);
+            else if (utf8_equals_c(f->name, "st_gid")) setFieldShort(ptr, st->st_gid);
+            else if (utf8_equals_c(f->name, "st_rdev")) setFieldShort(ptr, st->st_rdev);
+        } else if (utf8_equals_c(f->name, "st_dev") && utf8_equals_c(f->descriptor, "I")) {
+            setFieldInt(ptr, st->st_dev);
+        } else if (utf8_equals_c(f->name, "exists") && utf8_equals_c(f->descriptor, "Z")) {
+            setFieldByte(ptr, 1);
+        }
+    }
+}
+
 s32 org_mini_fs_InnerFile_loadFS(Runtime *runtime, JClass *clazz) {
     Instance *name_arr = localvar_getRefer(runtime->localvar, 0);
     Instance *fd = localvar_getRefer(runtime->localvar, 1);
@@ -1087,34 +1118,7 @@ s32 org_mini_fs_InnerFile_loadFS(Runtime *runtime, JClass *clazz) {
         Utf8String *filepath = utf8_create_part_c(jarray_body(name_arr), 0, jarray_length(name_arr));
         MiniFileStat buf;
         s32 state = mini_fs_stat(utf8_cstr(filepath), &buf);
-        if (state == 0) {
-            c8 *className = "org/mini/fs/InnerFileStat";
-            c8 *ptr;
-            ptr = getFieldPtr_byName_c(fd, className, "st_dev", "I", runtime);
-            setFieldInt(ptr, buf.st_dev);
-            ptr = getFieldPtr_byName_c(fd, className, "st_ino", "S", runtime);
-            setFieldShort(ptr, buf.st_ino);
-            ptr = getFieldPtr_byName_c(fd, className, "st_mode", "S", runtime);
-            setFieldShort(ptr, buf.st_mode);
-            ptr = getFieldPtr_byName_c(fd, className, "st_nlink", "S", runtime);
-            setFieldShort(ptr, buf.st_nlink);
-            ptr = getFieldPtr_byName_c(fd, className, "st_uid", "S", runtime);
-            setFieldShort(ptr, buf.st_uid);
-            ptr = getFieldPtr_byName_c(fd, className, "st_gid", "S", runtime);
-            setFieldShort(ptr, buf.st_gid);
-            ptr = getFieldPtr_byName_c(fd, className, "st_rdev", "S", runtime);
-            setFieldShort(ptr, buf.st_rdev);
-            ptr = getFieldPtr_byName_c(fd, className, "st_size", "J", runtime);
-            setFieldLong(ptr, buf.st_size);
-            ptr = getFieldPtr_byName_c(fd, className, "st_atime", "J", runtime);
-            setFieldLong(ptr, buf.st_atime);
-            ptr = getFieldPtr_byName_c(fd, className, "st_mtime", "J", runtime);
-            setFieldLong(ptr, buf.st_mtime);
-            ptr = getFieldPtr_byName_c(fd, className, "st_ctime", "J", runtime);
-            setFieldLong(ptr, buf.st_ctime);
-            ptr = getFieldPtr_byName_c(fd, className, "exists", "Z", runtime);
-            setFieldByte(ptr, 1);
-        }
+        if (state == 0 && fd) fill_file_stat(fd, &buf);
         utf8_destroy(filepath);
         push_int(runtime->stack, state);
     }
