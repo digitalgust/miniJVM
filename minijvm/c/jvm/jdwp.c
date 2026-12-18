@@ -142,13 +142,14 @@ void netlock_notify_all(JdwpServer *jdwpserver) {
     cnd_broadcast(&jdwpserver->netlock.thread_cond);
 }
 
-void jdwp_put_client(ArrayList *clients, JdwpClient *client) {
-    arraylist_push_back(clients, client);
+// Publish changes under netlock so readers never walk the mutable client list.
+static void jdwp_publish_client_count(JdwpServer *jdwpserver) {
+    ATOMIC_STORE_RELEASE32(&jdwpserver->jvm->jdwp_clients, jdwpserver->clients->length);
 }
 
 s32 jdwp_client_count(JdwpServer *jdwpserver) {
     if (!jdwpserver)return 0;
-    return jdwpserver->clients->length;
+    return ATOMIC_LOAD_ACQUIRE32(&jdwpserver->jvm->jdwp_clients);
 }
 
 s32 jdwp_thread_listener(void *para) {
@@ -174,7 +175,8 @@ s32 jdwp_thread_listener(void *para) {
         //push_back racing a locked iteration can walk a reallocating array
         netlock_lock(jdwpserver);
         {
-            jdwp_put_client(jdwpserver->clients, client);
+            arraylist_push_back(jdwpserver->clients, client);
+            jdwp_publish_client_count(jdwpserver);
             netlock_notify(jdwpserver);
         }
         netlock_unlock(jdwpserver);
@@ -197,7 +199,7 @@ s32 jdwp_thread_dispacher(void *para) {
             }
             netlock_unlock(jdwpserver);
         }
-        for (i = 0; i < jdwpserver->clients->length; i++) {
+        for (i = 0; i < jdwp_client_count(jdwpserver); i++) {
             JdwpClient *client = arraylist_get_value(jdwpserver->clients, i);
             s32 received = jdwp_client_process(jdwpserver, client);
             s32 sent = jdwp_send_packets(client);
@@ -211,6 +213,7 @@ s32 jdwp_thread_dispacher(void *para) {
                 //here would deadlock.
                 netlock_lock(jdwpserver);
                 arraylist_remove(jdwpserver->clients, client);
+                jdwp_publish_client_count(jdwpserver);
                 netlock_unlock(jdwpserver);
                 jdwp_eventset_remove_on_client_close(jdwpserver, client);
                 jdwp_client_destroy(jdwpserver, client);
@@ -234,6 +237,11 @@ s32 jdwp_thread_dispacher(void *para) {
 
 s32 jdwp_start_server(MiniJVM *jvm) {
     if (!jvm->jdwp_enable)return 0;
+    if (!MINI_JVM_ENABLE_JDWP) {
+        jvm_printf("[WARN] JDWP disabled at build time, ignoring debugger request.\n");
+        jvm->jdwp_enable = 0;
+        return 0;
+    }
     JdwpServer *jdwpserver = jvm_calloc(sizeof(JdwpServer));
     jdwpserver->jvm = jvm;
     jdwpserver->ip = "0.0.0.0"; //bind to all ip
@@ -261,7 +269,7 @@ s32 jdwp_stop_server(MiniJVM *jvm) {
     JdwpServer *jdwpserver = jvm->jdwpserver;
     //notify attached debuggers before tearing the connection down,
     //otherwise jdb reports a raw disconnect instead of VM exit
-    if (jdwpserver->clients->length) {
+    if (jdwp_client_count(jdwpserver)) {
         event_on_vmdeath(jdwpserver);
         threadSleep(150); //let the dispatcher flush the packet
     }
@@ -270,6 +278,7 @@ s32 jdwp_stop_server(MiniJVM *jvm) {
     while (jdwpserver->mode != 0) {
         threadSleep(10);
     }
+    ATOMIC_STORE_RELEASE32(&jvm->jdwp_clients, 0);
     s32 i;
     //
     for (i = 0; i < jdwpserver->clients->length; i++) {

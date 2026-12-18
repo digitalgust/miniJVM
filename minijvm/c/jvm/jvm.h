@@ -36,6 +36,11 @@ extern "C" {
 #define _JVM_DEBUG_SLOW_CALL_PROFILE _JVM_DEBUG_METHOD_PROFILE
 #define _JVM_DEBUG_GARBAGE 0
 
+// Embedded builds can omit debugger probes from the interpreter loop.
+#ifndef MINI_JVM_ENABLE_JDWP
+#define MINI_JVM_ENABLE_JDWP 1
+#endif
+
 
 #define GARBAGE_OVERLOAD_DEFAULT 80  // overload of max heap size ,will active garbage collection
 #define GARBAGE_PERIOD_MS_DEFAULT 10 * 1000
@@ -327,6 +332,34 @@ enum {
     CONSTANT_INVOKE_DYNAMIC = 18,
 };
 
+// Class loading converts operands to host byte order. A bytecode operand
+// can start at any byte, even on targets requiring aligned integer access.
+static inline u16 bc_read_u16(const u8 *p) {
+    u16 value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static inline s16 bc_read_s16(const u8 *p) {
+    s16 value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static inline s32 bc_read_s32(const u8 *p) {
+    s32 value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
+static inline void bc_write_u16(u8 *p, u16 value) {
+    memcpy(p, &value, sizeof(value));
+}
+
+static inline void bc_write_s32(u8 *p, s32 value) {
+    memcpy(p, &value, sizeof(value));
+}
+
 //=======================  typedef  =============================
 
 #if __JVM_LITTLE_ENDIAN__
@@ -381,6 +414,7 @@ typedef union _Long2Double {
 #elif __JVM_BIG_ENDIAN__
 typedef union _Short2Char {
     s16 s;
+    u16 us;
 
     struct {
         c8 c1;
@@ -2402,6 +2436,7 @@ struct _MiniJVM {
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     SlowCallProfile slow_call_profile;
 #endif
+    s32 jdwp_clients; // Atomic snapshot of the JDWP server's client count.
 };
 
 

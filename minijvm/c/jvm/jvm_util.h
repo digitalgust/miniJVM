@@ -362,39 +362,43 @@ static inline Runtime *_runtime_alloc() {
  * @param parent runtime of parent
  * @return runtime
  */
-static inline Runtime *runtime_create_inl(Runtime *parent) {
-    Runtime *runtime;
-
-    if (!parent) {
-        runtime = _runtime_alloc();
-        runtime->stack = stack_create(MAX_STACK_SIZE_DEFAULT);
-        runtime->thrd_info = threadinfo_create();
-        runtime->thrd_info->top_runtime = runtime;
+static inline Runtime *runtime_create_child_inl(Runtime *parent) {
+    JavaThreadInfo *thrd_info = parent->thrd_info;
+    Runtime *runtime = thrd_info->runtime_pool_head;
+    if (runtime) {
+        thrd_info->runtime_pool_head = runtime->next;
     } else {
-        JavaThreadInfo *thrd_info = parent->thrd_info;
-        runtime = thrd_info->runtime_pool_head;
-        if (runtime) {
-            thrd_info->runtime_pool_head = runtime->next;
-        } else {
-            runtime = _runtime_alloc();
-            runtime->jvm = parent->jvm;
-            runtime->stack = parent->stack;
-            runtime->thrd_info = parent->thrd_info;
-        }
-        runtime->parent = parent;
-        parent->son = runtime;
+        runtime = _runtime_alloc();
+        runtime->jvm = parent->jvm;
+        runtime->stack = parent->stack;
+        runtime->thrd_info = thrd_info;
     }
+    runtime->parent = parent;
+    parent->son = runtime;
     runtime->jdwp_bp_skip_pc = NULL; //pooled runtime may carry a stale skip pc
     return runtime;
 }
 
+static inline Runtime *runtime_create_inl(Runtime *parent) {
+    if (parent) return runtime_create_child_inl(parent);
+    Runtime *runtime = _runtime_alloc();
+    runtime->stack = stack_create(MAX_STACK_SIZE_DEFAULT);
+    runtime->thrd_info = threadinfo_create();
+    runtime->thrd_info->top_runtime = runtime;
+    return runtime;
+}
+
+static inline void runtime_recycle_child_inl(Runtime *runtime) {
+    JavaThreadInfo *thrd_info = runtime->thrd_info;
+    runtime->next = thrd_info->runtime_pool_head;
+    thrd_info->runtime_pool_head = runtime;
+}
 
 static inline void runtime_destroy_inl(Runtime *runtime) {
     JavaThreadInfo *thrd_info = runtime->thrd_info;
     Runtime *top_runtime = thrd_info->top_runtime;
     if (top_runtime != runtime) {
-        runtime->next = thrd_info->runtime_pool_head;
-        thrd_info->runtime_pool_head = runtime;
+        runtime_recycle_child_inl(runtime);
     } else {
         Runtime *next = thrd_info->runtime_pool_head;
         while (next) {

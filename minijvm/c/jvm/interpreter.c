@@ -8,13 +8,6 @@
 /* ==================================opcode implementation =============================*/
 
 
-// Field operands follow a one-byte opcode and can be unaligned.
-static inline u16 field_offset(const u8 *pc) {
-    u16 offset;
-    memcpy(&offset, pc + 1, sizeof(offset));
-    return offset;
-}
-
 void _op_notsupport(u8 *opCode, Runtime *runtime) {
     invoke_deepth(runtime);
     jvm_printf("not support instruct [%x]\n", opCode[0]);
@@ -25,7 +18,9 @@ void _op_notsupport(u8 *opCode, Runtime *runtime) {
 
 
 s32 exception_handle(RuntimeStack *stack, Runtime *runtime) {
-    Instance *ins = pop_ref(stack);
+    // Resolving a catch type may load a class. Keep the exception rooted
+    // until the handler or unwind path resets the operand stack.
+    Instance *ins = stack->sp[-1].rvalue;
     CodeAttribute *ca = runtime->method->converted_code;
 
 #if _JVM_DEBUG_LOG_LEVEL > 3
@@ -50,8 +45,7 @@ s32 exception_handle(RuntimeStack *stack, Runtime *runtime) {
                 index = i;
                 break;
             }
-            ConstantClassRef *ccr = class_get_constant_classref(runtime->clazz, (e + i)->catch_type);
-            JClass *catchClass = classes_load_get_with_resolve(runtime->clazz->jloader, ccr->name, runtime);
+            JClass *catchClass = getClassByConstantClassRef(runtime->clazz, e[i].catch_type, runtime);
             if (instance_of(ins, catchClass)) {
                 et = e + i;
                 index = i;
@@ -147,7 +141,7 @@ static s32 filterClassName(Utf8String *clsName) {
     }\
     /* OSR probe: the heat test stays inline so cold loops pay only the\n\
      * counter increment; the call happens past the threshold only */\
-    if (offset < 0 && JIT_ENABLE\
+    if (offset < 0 && JIT_ENABLE && !jdwp_enabled\
         && ca->jit.interpreted_count++ > JIT_COMPILE_THRESHOLD(ca)\
         && osr_hot_backedge(r, ca, (s32)(offset), sp, &ret)) goto label_osr_exit;\
 }
@@ -169,9 +163,6 @@ static s32 osr_hot_backedge(Runtime *r, CodeAttribute *ca, s32 offset, StackEntr
 
     if (offset == -1 || !ca) {
         /* -1 is the jdwp per-instruction probe */
-        return 0;
-    }
-    if (r->jvm->jdwp_enable) {
         return 0;
     }
     if (ca->jit.state == JIT_GEN_ERROR) {
@@ -605,7 +596,17 @@ static s32 _finish_compiled_call(MethodInfo *method, Runtime *r, s32 ret) {
     return ret;
 }
 
-s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
+/* Specialize the loop for the two constant arguments in execute_method_impl.
+ * A local copy of jdwp_enable alone still leaves a branch on every opcode.
+ * Plain C99 inline is a correctness-preserving fallback on other compilers. */
+#if defined(_MSC_VER)
+static __forceinline
+#elif defined(__GNUC__) && defined(__OPTIMIZE__)
+static inline __attribute__((always_inline))
+#else
+static inline
+#endif
+s32 execute_method_mode(MethodInfo *method, Runtime *pruntime, s32 jdwp_enabled) {
 #if _JVM_DEBUG_METHOD_PROFILE || _JVM_DEBUG_SLOW_CALL_PROFILE
     s64 start_time = nanoTime();
 #endif
@@ -634,7 +635,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
         }
         if (ret) return ret;
     }
-    r = runtime_create_inl(pruntime);
+    r = runtime_create_child_inl(pruntime);
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     r->slow_profile_start_at = start_time;
     r->slow_profile_child_spent = 0;
@@ -718,7 +719,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                     ret = _finish_compiled_call(method, r, ret);
                 }
             } else {
-                if (JIT_ENABLE && ca->jit.state == JIT_GEN_UNKNOW) {
+                if (JIT_ENABLE && !jdwp_enabled && ca->jit.state == JIT_GEN_UNKNOW) {
                     if (ca->jit.interpreted_count++ > JIT_COMPILE_THRESHOLD(ca)) {
                         spin_lock(&ca->compile_lock);
                         if (ca->jit.state == JIT_GEN_UNKNOW) {
@@ -730,12 +731,13 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                     }
                 }
 
+                MiniJVM *const vm = r->jvm;
                 localvar = r->localvar;
                 sp = r->stack->sp;
 
                 do {
-                    s32 debugging = r->jvm->jdwp_enable && jdwp_client_count(r->jvm->jdwpserver);
-                    if (debugging) {
+                    // A client may attach or detach while this method is running.
+                    if (jdwp_enabled && ATOMIC_LOAD_ACQUIRE32(&vm->jdwp_clients)) {
                         stack->sp = sp;
 
                         if (!r->thrd_info->no_pause) {
@@ -911,9 +913,9 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_sipush: {
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("sipush value %d\n", *((s16 *) (r->pc + 1)));
+                            jvm_printf("sipush value %d\n", bc_read_s16(r->pc + 1));
 #endif
-                            stack_store_i(sp++, *((s16 *) (r->pc + 1)));
+                            stack_store_i(sp++, bc_read_s16(r->pc + 1));
                             r->pc += 3;
 
                             break;
@@ -921,27 +923,21 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_ldc:
                         case op_ldc_w: {
-                            if (*r->pc == op_ldc) {
-                                r->idx = r->pc[1];
-                                r->pc += 2;
-                            } else {
-                                r->idx = *((u16 *) (r->pc + 1));
-                                r->pc += 3;
-                            }
-                            ConstantItem *item = class_get_constant_item(clazz, r->idx);
+                            u16 index = opcode == op_ldc ? r->pc[1] : bc_read_u16(r->pc + 1);
+                            ConstantItem *item = class_get_constant_item(clazz, index);
                             switch (item->tag) {
                                 case CONSTANT_INTEGER:
                                 case CONSTANT_FLOAT: {
-                                    r->ival1 = class_get_constant_integer(clazz, r->idx);
-                                    stack_store_i(sp++, r->ival1);
+                                    s32 value = class_get_constant_integer(clazz, index);
+                                    stack_store_i(sp++, value);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                     invoke_deepth(r);
-                                    jvm_printf("ldc: [%x] \n", r->ival1);
+                                    jvm_printf("ldc: [%x] \n", value);
 #endif
                                     break;
                                 }
                                 case CONSTANT_STRING_REF: {
-                                    ConstantUTF8 *cutf = class_get_constant_utf8(clazz, class_get_constant_stringref(clazz, r->idx)->stringIndex);
+                                    ConstantUTF8 *cutf = class_get_constant_utf8(clazz, class_get_constant_stringref(clazz, index)->stringIndex);
                                     (sp++)->rvalue = cutf->jstr;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
@@ -952,29 +948,40 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 }
                                 case CONSTANT_CLASS: {
                                     stack->sp = sp;
-                                    r->other = classes_load_get_with_resolve(clazz->jloader, class_get_constant_classref(clazz, r->idx)->name, r);
-                                    if (!r->other->ins_class) {
-                                        r->other->ins_class = insOfJavaLangClass_create_get(r, r->other);
+                                    // A class literal resolves its type without running <clinit>.
+                                    JClass *target = getClassByConstantClassRef(clazz, index, r);
+                                    if (!target) {
+                                        if (stack->sp == sp) {
+                                            Instance *error = exception_create_str(JVM_ERROR_NOCLASSDEFFOUND, r,
+                                                utf8_cstr(class_get_constant_classref(clazz, index)->name));
+                                            if (!error) goto label_outofmemory_throw;
+                                            push_ref(stack, error);
+                                        }
+                                        goto label_exception_handle;
                                     }
+                                    Instance *mirror = target->ins_class;
+                                    if (!mirror) mirror = insOfJavaLangClass_create_get(r, target);
                                     sp = stack->sp;
-                                    (sp++)->rvalue = r->other->ins_class;
+                                    if (!mirror) goto label_outofmemory_throw;
+                                    (sp++)->rvalue = mirror;
                                     break;
                                 }
                                 default: {
                                     jvm_printf("ldc: something not implemention \n");
                                 }
                             }
+                            r->pc += opcode == op_ldc ? 2 : 3;
                             break;
                         }
 
 
                         case op_ldc2_w: {
-                            r->lval1 = class_get_constant_long(clazz, *((u16 *) (r->pc + 1))); //long or double
+                            r->lval1 = class_get_constant_long(clazz, bc_read_u16(r->pc + 1)); //long or double
                             stack_store_l(sp++, r->lval1);
                             sp++;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ldc2_w: push a constant(%d) [%llx] onto the stack \n", *((u16 *) (r->pc + 1)), (sp - 2)->lvalue);
+                            jvm_printf("ldc2_w: push a constant(%d) [%llx] onto the stack \n", bc_read_u16(r->pc + 1), (sp - 2)->lvalue);
 #endif
                             r->pc += 3;
 
@@ -1094,19 +1101,20 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_iaload:
                         case op_faload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            // Array lengths are nonnegative, so one unsigned check also rejects negative indices.
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->ival1 = *((s32 *) (jarray_body(r->ins)) + r->idx);
-                                stack_store_i(sp++, r->ival1);
+                                s32 value = ((s32 *) jarray_body(arr))[idx];
+                                stack_store_i(sp++, value);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("if_aload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) r->ins, r->idx, r->ival1, r->ival1, *(f32 *) &r->ival1);
+                                jvm_printf("if_aload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) arr, idx, value, value, sp[-1].fvalue);
 #endif
                                 r->pc++;
                             }
@@ -1116,19 +1124,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_laload:
                         case op_daload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->lval1 = *(((s64 *) jarray_body(r->ins)) + r->idx);
-                                stack_store_l(sp++, r->lval1);
+                                s64 value = ((s64 *) jarray_body(arr))[idx];
+                                stack_store_l(sp++, value);
                                 (sp++);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("ld_aload push arr[%llx].(%d)=%llx:%lld:%lf into stack\n", (u64) (intptr_t) r->ins, r->idx, r->lval1, r->lval1, *(f64 *) &r->lval1);
+                                jvm_printf("ld_aload push arr[%llx].(%d)=%llx:%lld:%lf into stack\n", (u64) (intptr_t) arr, idx, value, value, sp[-2].dvalue);
 #endif
 
                                 r->pc++;
@@ -1138,19 +1146,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_aaload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->rval1 = *(((__refer *) jarray_body(r->ins)) + r->idx);
-                                (sp++)->rvalue = r->rval1;
+                                __refer value = ((__refer *) jarray_body(arr))[idx];
+                                (sp++)->rvalue = value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("aaload push arr[%llx].(%d)=%llx:%lld into stack\n", (u64) (intptr_t) r->ins, r->idx, (s64) (intptr_t) r->rval1, (s64) (intptr_t) r->rval1);
+                                jvm_printf("aaload push arr[%llx].(%d)=%llx:%lld into stack\n", (u64) (intptr_t) arr, idx, (s64) (intptr_t) value, (s64) (intptr_t) value);
 #endif
 
                                 r->pc++;
@@ -1160,19 +1168,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_baload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->ival1 = *(((s8 *) jarray_body(r->ins)) + r->idx);
-                                stack_store_i(sp++, r->ival1);
+                                s32 value = ((s8 *) jarray_body(arr))[idx];
+                                stack_store_i(sp++, value);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) r->ins, r->idx, r->ival1, r->ival1, *(f32 *) &r->ival1);
+                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) arr, idx, value, value, sp[-1].fvalue);
 #endif
 
                                 r->pc++;
@@ -1182,19 +1190,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_caload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->ival1 = *(((u16 *) jarray_body(r->ins)) + r->idx);
-                                stack_store_i(sp++, r->ival1);
+                                s32 value = ((u16 *) jarray_body(arr))[idx];
+                                stack_store_i(sp++, value);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) r->ins, r->idx, r->ival1, r->ival1, *(f32 *) &r->ival1);
+                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) arr, idx, value, value, sp[-1].fvalue);
 #endif
 
                                 r->pc++;
@@ -1204,19 +1212,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_saload: {
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                r->ival1 = *(((s16 *) jarray_body(r->ins)) + r->idx);
-                                stack_store_i(sp++, r->ival1);
+                                s32 value = ((s16 *) jarray_body(arr))[idx];
+                                stack_store_i(sp++, value);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) r->ins, r->idx, r->ival1, r->ival1, *(f32 *) &r->ival1);
+                                jvm_printf("iaload push arr[%llx].(%d)=%x:%d:%lf into stack\n", (u64) (intptr_t) arr, idx, value, value, sp[-1].fvalue);
 #endif
 
                                 r->pc++;
@@ -1339,19 +1347,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_fastore:
                         case op_iastore: {
-                            r->ival1 = (--sp)->ivalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 value = (--sp)->ivalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                *(((s32 *) jarray_body(r->ins)) + r->idx) = r->ival1;
+                                ((s32 *) jarray_body(arr))[idx] = value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) r->ins, r->idx, r->ival1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) arr, idx, value);
 #endif
 
                                 r->pc++;
@@ -1363,19 +1371,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_dastore:
                         case op_lastore: {
                             --sp;
-                            r->lval1 = (--sp)->lvalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s64 value = (--sp)->lvalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                *(((s64 *) jarray_body(r->ins)) + r->idx) = r->lval1;
+                                ((s64 *) jarray_body(arr))[idx] = value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%lld)\n", (s64) (intptr_t) r->ins, r->idx, r->lval1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%lld)\n", (s64) (intptr_t) arr, idx, value);
 #endif
 
                                 r->pc++;
@@ -1385,21 +1393,21 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_aastore: {
-                            r->rval1 = (--sp)->rvalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            __refer value = (--sp)->rvalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
-                            } else if (!jarray_reference_store_check(r->ins, r->rval1)) {
+                            } else if (!jarray_reference_store_check(arr, value)) {
                                 goto label_arraystore_throw;
                             } else {
-                                *(((__refer *) jarray_body(r->ins)) + r->idx) = r->rval1;
+                                ((__refer *) jarray_body(arr))[idx] = value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%llx)\n", (s64) (intptr_t) r->ins, r->idx, (s64) (intptr_t) r->rval1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%llx)\n", (s64) (intptr_t) arr, idx, (s64) (intptr_t) value);
 #endif
 
                                 r->pc++;
@@ -1409,19 +1417,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_bastore: {
-                            r->ival1 = (--sp)->ivalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 value = (--sp)->ivalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                *(((s8 *) jarray_body(r->ins)) + r->idx) = (s8) r->ival1;
+                                ((s8 *) jarray_body(arr))[idx] = (s8) value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) r->ins, r->idx, r->ival1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) arr, idx, value);
 #endif
 
                                 r->pc++;
@@ -1431,19 +1439,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_castore: {
-                            r->ival1 = (--sp)->ivalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 value = (--sp)->ivalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                *(((u16 *) jarray_body(r->ins)) + r->idx) = (u16) r->ival1;
+                                ((u16 *) jarray_body(arr))[idx] = (u16) value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) r->ins, r->idx, r->ival1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) arr, idx, value);
 #endif
 
                                 r->pc++;
@@ -1453,19 +1461,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_sastore: {
-                            r->ival1 = (--sp)->ivalue;
-                            r->idx = (--sp)->ivalue;
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
+                            s32 value = (--sp)->ivalue;
+                            s32 idx = (--sp)->ivalue;
+                            Instance *arr = (--sp)->rvalue;
+                            if (!arr) {
                                 goto label_null_throw;
-                            } else if (r->idx < 0 || r->idx >= jarray_length(r->ins)) {
+                            } else if ((u32) idx >= (u32) jarray_length(arr)) {
                                 goto label_outofbounds_throw;
                             } else {
-                                *(((s16 *) jarray_body(r->ins)) + r->idx) = (s16) r->ival1;
+                                ((s16 *) jarray_body(arr))[idx] = (s16) value;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                 invoke_deepth(r);
-                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) r->ins, r->idx, r->ival1);
+                                jvm_printf("iastore: save array[%llx].(%d)=%d)\n", (s64) (intptr_t) arr, idx, value);
 #endif
 
                                 r->pc++;
@@ -2149,13 +2157,22 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_iinc: {
-                            localvar[(u8) r->pc[1]].ivalue += (s8) r->pc[2];
-                            r->pc += 3;
+                            u8 index = r->pc[1];
+                            s8 delta = (s8) r->pc[2];
+                            localvar[index].uivalue += (u32) delta;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("iinc: localvar(%d) = %d , inc %d\n", (u8) r->pc[1], r->localvar[(u8) r->pc[1]].ivalue, (s8) r->pc[2]);
+                            jvm_printf("iinc: localvar(%d) = %d, inc %d\n", index, localvar[index].ivalue, delta);
 #endif
-
+                            r->pc += 3;
+#if !_JVM_DEBUG_BYTECODE_PROFILE && _JVM_DEBUG_LOG_LEVEL <= 5
+                            // A javac for-loop commonly ends with iinc followed by goto.
+                            // Use the normal branch handler so GC and OSR still see the backedge.
+                            if ((!jdwp_enabled || !ATOMIC_LOAD_ACQUIRE32(&vm->jdwp_clients))
+                                && ATOMIC_LOAD_ACQUIRE8(r->pc) == op_goto) {
+                                goto label_goto;
+                            }
+#endif
                             break;
                         }
 
@@ -2451,17 +2468,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifeq: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 == 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value == 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifeq: %d != 0  then jump \n", r->ival1);
+                            jvm_printf("ifeq: %d == 0  then jump \n", value);
 #endif
 
 
@@ -2470,17 +2487,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifne: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 != 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value != 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifne: %d != 0  then jump\n", r->ival1);
+                            jvm_printf("ifne: %d != 0  then jump\n", value);
 #endif
 
 
@@ -2489,17 +2506,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_iflt: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 < 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value < 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("iflt: %d < 0  then jump  \n", r->ival1);
+                            jvm_printf("iflt: %d < 0  then jump  \n", value);
 #endif
 
 
@@ -2508,17 +2525,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifge: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 >= 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value >= 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifge: %d >= 0  then jump \n", r->ival1);
+                            jvm_printf("ifge: %d >= 0  then jump \n", value);
 #endif
 
 
@@ -2527,17 +2544,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifgt: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 > 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value > 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifgt: %d > 0  then jump \n", r->ival1);
+                            jvm_printf("ifgt: %d > 0  then jump \n", value);
 #endif
 
 
@@ -2546,17 +2563,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifle: {
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 <= 0) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 value = (--sp)->ivalue;
+                            if (value <= 0) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifle: %d <= 0  then jump \n", r->ival1);
+                            jvm_printf("ifle: %d <= 0  then jump \n", value);
 #endif
 
 
@@ -2565,18 +2582,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmpeq: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 == r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs == rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmpeq: %lld == %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmpeq: %d == %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2584,18 +2601,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmpne: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 != r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs != rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmpne: %lld != %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmpne: %d != %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2603,18 +2620,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmplt: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 < r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs < rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmplt: %lld < %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmplt: %d < %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2622,18 +2639,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmpge: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 >= r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs >= rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmpge: %lld >= %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmpge: %d >= %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2641,18 +2658,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmpgt: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 > r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs > rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmpgt: %lld > %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmpgt: %d > %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2660,18 +2677,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_icmple: {
-                            r->ival2 = (--sp)->ivalue;
-                            r->ival1 = (--sp)->ivalue;
-                            if (r->ival1 <= r->ival2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            s32 rhs = (--sp)->ivalue;
+                            s32 lhs = (--sp)->ivalue;
+                            if (lhs <= rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_icmple: %lld <= %lld \n", (s64) (intptr_t) r->ival1, (s64) (intptr_t) r->ival2);
+                            jvm_printf("if_icmple: %d <= %d \n", lhs, rhs);
 #endif
 
                             break;
@@ -2679,18 +2696,18 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_acmpeq: {
-                            r->rval2 = (--sp)->rvalue;
-                            r->rval1 = (--sp)->rvalue;
-                            if (r->rval1 == r->rval2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            __refer rhs = (--sp)->rvalue;
+                            __refer lhs = (--sp)->rvalue;
+                            if (lhs == rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_acmpeq: %lld == %lld \n", (s64) (intptr_t) r->rval1, (s64) (intptr_t) r->rval2);
+                            jvm_printf("if_acmpeq: %lld == %lld \n", (s64) (intptr_t) lhs, (s64) (intptr_t) rhs);
 #endif
 
                             break;
@@ -2698,39 +2715,40 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_if_acmpne: {
-                            r->rval2 = (--sp)->rvalue;
-                            r->rval1 = (--sp)->rvalue;
-                            if (r->rval1 != r->rval2) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            __refer rhs = (--sp)->rvalue;
+                            __refer lhs = (--sp)->rvalue;
+                            if (lhs != rhs) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_acmpne: %lld != %lld \n", (s64) (intptr_t) r->rval1, (s64) (intptr_t) r->rval2);
+                            jvm_printf("if_acmpne: %lld != %lld \n", (s64) (intptr_t) lhs, (s64) (intptr_t) rhs);
 #endif
 
                             break;
                         }
 
 
-                        case op_goto: {
-                            r->offset = *((s16 *) (r->pc + 1));
-                            r->pc += r->offset;
-                            check_gc_pause(r->offset);
+                        case op_goto:
+                        label_goto: {
+                            s32 offset = bc_read_s16(r->pc + 1);
+                            r->pc += offset;
+                            check_gc_pause(offset);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("goto: %d\n", r->offset);
+                            jvm_printf("goto: %d\n", offset);
 #endif
                             break;
                         }
 
 
                         case op_jsr: {
-                            r->offset = *((s16 *) (r->pc + 1));
+                            r->offset = bc_read_s16(r->pc + 1);
                             (sp++)->rvalue = (r->pc + 3);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -2754,112 +2772,95 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_tableswitch: {
-                            r->idx = (s32) (4 - ((((u64) (intptr_t) r->pc) - (u64) (intptr_t) (ca->code)) % 4)); //4 byte对齐
-
-                            s32 default_offset = *((s32 *) (r->pc + r->idx));
-                            r->idx += 4;
-                            s32 low = *((s32 *) (r->pc + r->idx));
-                            r->idx += 4;
-                            s32 high = *((s32 *) (r->pc + r->idx));
-                            r->idx += 4;
-
-                            r->ival1 = (--sp)->ivalue; // pop an int from the stack
-                            r->offset = 0;
-                            if (r->ival1 < low || r->ival1 > high) {
-                                // if its less than <low> or greater than <high>,
-                                r->offset = default_offset; // branch to default
-                            } else {
-                                // otherwise
-                                r->idx += (r->ival1 - low) * 4;
-
-                                r->offset = *((s32 *) (r->pc + r->idx)); // branch to r->entry in table
-                            }
-
+                            // Switch padding is relative to the start of the method.
+                            const u8 *table = r->pc + (4 - ((r->pc - ca->code) & 3));
+                            s32 low = bc_read_s32(table + 4);
+                            s32 high = bc_read_s32(table + 8);
+                            s32 key = (--sp)->ivalue;
+                            s32 offset = key < low || key > high
+                                ? bc_read_s32(table)
+                                : bc_read_s32(table + 12 + (key - low) * 4);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("tableswitch: val=%d, r->offset=%d\n", r->ival1, r->offset);
+                            jvm_printf("tableswitch: key=%d, offset=%d\n", key, offset);
 #endif
-                            r->pc += r->offset;
-
-
+                            r->pc += offset;
+                            check_gc_pause(offset);
                             break;
                         }
-
 
                         case op_lookupswitch: {
-                            r->idx = (s32) (4 - ((((u64) (intptr_t) r->pc) - (u64) (intptr_t) (ca->code)) % 4)); //4 byte对齐
-
-                            s32 default_offset = *((s32 *) (r->pc + r->idx));
-                            r->idx += 4;
-                            s32 n = *((s32 *) (r->pc + r->idx));
-                            r->idx += 4;
-                            s32 i, key;
-
-                            r->ival1 = (--sp)->ivalue; // pop an int from the stack
-                            r->offset = default_offset;
-                            for (i = 0; i < n; i++) {
-                                key = *((s32 *) (r->pc + r->idx));
-                                r->idx += 4;
-                                if (key == r->ival1) {
-                                    r->offset = *((s32 *) (r->pc + r->idx));
-                                    break;
-                                } else {
-                                    r->idx += 4;
+                            const u8 *table = r->pc + (4 - ((r->pc - ca->code) & 3));
+                            const u8 *pairs = table + 8;
+                            s32 count = bc_read_s32(table + 4);
+                            s32 key = (--sp)->ivalue;
+                            s32 offset = bc_read_s32(table);
+                            // Keys are sorted as signed ints. Scan short lists directly.
+                            if (count < 16) {
+                                for (s32 i = 0; i < count; ++i) {
+                                    if (bc_read_s32(pairs + 8 * i) == key) {
+                                        offset = bc_read_s32(pairs + 8 * i + 4);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                s32 lo = 0, hi = count;
+                                while (lo < hi) {
+                                    s32 mid = lo + (hi - lo) / 2;
+                                    const u8 *pair = pairs + 8 * mid;
+                                    s32 match = bc_read_s32(pair);
+                                    if (match < key) {
+                                        lo = mid + 1;
+                                    } else if (match > key) {
+                                        hi = mid;
+                                    } else {
+                                        offset = bc_read_s32(pair + 4);
+                                        break;
+                                    }
                                 }
                             }
-
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("tableswitch: val=%d, r->offset=%d\n", r->ival1, r->offset);
+                            jvm_printf("lookupswitch: key=%d, offset=%d\n", key, offset);
 #endif
-                            r->pc += r->offset;
-
+                            r->pc += offset;
+                            check_gc_pause(offset);
                             break;
                         }
 
 
+                        // The caller's result replaces the arguments at this frame's base.
+                        // Numeric stores also clear any references in the reused slots.
                         case op_lreturn:
                         case op_dreturn: {
+                            stack_store_l(localvar, sp[-2].lvalue);
 #if _JVM_DEBUG_LOG_LEVEL > 5
-
-                            peek_entry(stack->sp - 1, &r->entry);
                             invoke_deepth(r);
-                            jvm_printf("ld_return=%lld/[%llx]\n", entry_2_long(&r->entry), entry_2_long(&r->entry));
+                            jvm_printf("ld_return=%lld/[%llx]\n", localvar->lvalue, localvar->lvalue);
 #endif
-                            --sp;
-                            r->lval1 = (--sp)->lvalue;
-                            stack->sp = sp;
-                            localvar_dispose(r);
-                            push_long(stack, r->lval1);
+                            stack->sp = localvar + 2;
                             goto label_exit_while;
-                            break;
                         }
 
 
                         case op_ireturn:
                         case op_freturn: {
-                            r->ival1 = (--sp)->ivalue;
+                            stack_store_i(localvar, sp[-1].ivalue);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("if_return=%d/%f\n", r->ival1, *(f32 *) &r->ival1);
+                            jvm_printf("if_return=%d/%f\n", localvar->ivalue, localvar->fvalue);
 #endif
-                            stack->sp = sp;
-                            localvar_dispose(r);
-                            push_int(stack, r->ival1);
+                            stack->sp = localvar + 1;
                             goto label_exit_while;
-                            break;
                         }
                         case op_areturn: {
-                            r->rval1 = (--sp)->rvalue;
+                            localvar->rvalue = sp[-1].rvalue;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("a_return=[%llx]\n", (s64) (intptr_t) r->rval1);
+                            jvm_printf("a_return=[%llx]\n", (s64) (intptr_t) localvar->rvalue);
 #endif
-                            stack->sp = sp;
-                            localvar_dispose(r);
-                            push_ref(stack, r->rval1);
+                            stack->sp = localvar + 1;
                             goto label_exit_while;
-                            break;
                         }
 
 
@@ -2868,16 +2869,14 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             invoke_deepth(r);
                             jvm_printf("return: \n");
 #endif
-                            stack->sp = sp;
-                            localvar_dispose(r);
+                            stack->sp = localvar;
                             goto label_exit_while;
-                            break;
                         }
 
 
                         case op_getstatic: {
                             stack->sp = sp;
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             if (!r->fi) {
                                 r->cfr = class_get_constant_fieldref(clazz, r->idx);
@@ -2934,7 +2933,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putstatic: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
 
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             if (!r->fi) {
@@ -2994,8 +2993,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_putfield: {
                             // Another thread may already have replaced the live operand
                             // with an offset. Resolve from the immutable bytecode instead.
-                            u16 index;
-                            memcpy(&index, ca->bytecode_for_jit + (r->pc - ca->code) + 1, sizeof(index));
+                            u16 index = bc_read_u16(ca->bytecode_for_jit + (r->pc - ca->code) + 1);
                             r->cfr = class_get_constant_fieldref(clazz, index);
                             r->fi = field_ref_load(r->cfr);
                             if (!r->fi) {
@@ -3032,7 +3030,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             // opcode is visible, lock-free readers must see a stable offset.
                             spin_lock(&r->jvm->lock_cloader);
                             if (ATOMIC_LOAD_ACQUIRE8(r->pc) == opcode) {
-                                memcpy(r->pc + 1, &r->fi->offset_instance, sizeof(u16));
+                                bc_write_u16(r->pc + 1, r->fi->offset_instance);
                                 ATOMIC_STORE_RELEASE8(r->pc, fast);
                             }
                             spin_unlock(&r->jvm->lock_cloader);
@@ -3040,7 +3038,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_invokevirtual: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
+                            r->cmr = class_get_constant_method_ref(clazz, bc_read_u16(r->pc + 1));
 
                             r->ins = (sp - 1 - r->cmr->para_slots)->rvalue;
                             if (!r->ins) {
@@ -3054,14 +3052,13 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 {
                                     s32 kind = dispatch_kind_load(r->cmr);
                                     if (kind == DISP_UNRESOLVED) {
-                                        /* first execution: resolve (may load) */
-                                        {
-                                            s32 derr = resolve_dispatch_plan(r, r->cmr, op_invokevirtual);
-                                            if (derr) {
-                                                stack->sp = sp;
-                                                push_ref(stack, exception_create_dispatch(derr, r));
-                                                goto label_exception_handle;
-                                            }
+                                        /* Class loading can pause for GC with the receiver and arguments live. */
+                                        stack->sp = sp;
+                                        s32 derr = resolve_dispatch_plan(r, r->cmr, op_invokevirtual);
+                                        sp = stack->sp;
+                                        if (derr) {
+                                            push_ref(stack, exception_create_dispatch(derr, r));
+                                            goto label_exception_handle;
                                         }
                                         kind = dispatch_kind_load(r->cmr);
                                     }
@@ -3091,13 +3088,10 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                 }
                                 r->m = m;
                                 {
-                                    s8 match = 0;
                                     if (r->m->is_getter) {
                                         //optimize getter eg:  int getSize(){return size;}
-                                        r->ptr = (c8 *) r->m->converted_code->bytecode_for_jit; //must use original bytecode
-                                        match = 1;
                                         //do getter here
-                                        r->idx = *((u16 *) (r->ptr + 2)); //field desc index
+                                        r->idx = bc_read_u16(r->m->converted_code->bytecode_for_jit + 2); //field desc index
                                         r->other = r->m->_this_class;
                                         stack->sp = sp;
                                         ret = _optimize_inline_getter(r->other, r->idx, r);
@@ -3109,10 +3103,8 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         r->pc += 3;
                                     } else if (r->m->is_setter) {
                                         //optimize setter eg: void setSize(int size){this.size=size;}
-                                        r->ptr = (c8 *) r->m->converted_code->bytecode_for_jit; //must use original bytecode
-                                        match = 1;
                                         //do setter here
-                                        r->idx = *((u16 *) (r->ptr + 3)); //field desc index
+                                        r->idx = bc_read_u16(r->m->converted_code->bytecode_for_jit + 3); //field desc index
                                         r->other = r->m->_this_class;
                                         stack->sp = sp;
                                         ret = _optimize_inline_setter(r->other, r->idx, r);
@@ -3122,9 +3114,9 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         }
                                         //jvm_printf("methodcall setter %s.%s  %d  in    %s.%s\n", utf8_cstr(r->m->_this_class->name), utf8_cstr(r->m->name), r->m->_this_class->status, utf8_cstr(clazz->name), utf8_cstr(method->name));
                                         r->pc += 3;
-                                    }
-                                    if (!match) {
+                                    } else {
                                         ATOMIC_STORE_RELEASE8(r->pc, op_invokevirtual_fast);
+                                        goto label_invoke_3;
                                     }
                                 }
                             }
@@ -3135,7 +3127,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_invokespecial_fast:
                         case op_invokestatic:
                         case op_invokestatic_fast: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
+                            r->cmr = class_get_constant_method_ref(clazz, bc_read_u16(r->pc + 1));
                             r->m = r->cmr->methodInfo;
                             if (!r->m) {
                                 r->err_msg = utf8_cstr(r->cmr->name);
@@ -3143,15 +3135,19 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             }
                             // Never rewrite shared invoke operands. The callee's slot
                             // count includes the receiver and both slots of long/double.
+                            // A private method can run without ever reading this.
+                            if (!r->m->is_static && !(sp - r->m->para_slots)->rvalue) {
+                                sp -= r->m->para_slots;
+                                goto label_null_throw;
+                            }
                             if (r->m->is_empty_return && class_is_initialized(r->m->_this_class)
-                                && !debugging) {
-                                if (!r->m->is_static && !(sp - r->m->para_slots)->rvalue) {
-                                    goto label_null_throw;
-                                }
+                                && (!jdwp_enabled || !ATOMIC_LOAD_ACQUIRE32(&vm->jdwp_clients))) {
                                 sp -= r->m->para_slots;
                                 r->pc += 3;
                                 break;
                             }
+                            /* Run the selected target once, keeping the invoking PC until success. */
+                        label_invoke_3:
 #if _JVM_DEBUG_BYTECODE_PROFILE
                             spent = nanoTime() - start_at;
 #endif
@@ -3167,58 +3163,51 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_invokeinterface: {
-                            //s32 paraCount = (u8) r->pc[3];
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
+                            r->cmr = class_get_constant_method_ref(clazz, bc_read_u16(r->pc + 1));
                             r->ins = (sp - 1 - r->cmr->para_slots)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
-                            } else {
+                            }
+                        label_resolve_interface: {
                                 MethodInfo *m = NULL;
-                                s32 kind = dispatch_kind_load(r->cmr);
-                                s32 derr = kind == DISP_UNRESOLVED
-                                               ? select_dispatch_target(r, r->cmr, r->ins,
-                                                                        op_invokeinterface, &m)
-                                               : select_dispatch_target_resolved(
-                                                   r->cmr, r->ins, op_invokeinterface, kind, &m);
+                                stack->sp = sp;
+                                s32 derr = select_dispatch_target(r, r->cmr, r->ins, op_invokeinterface, &m);
+                                sp = stack->sp;
                                 if (derr) {
-                                    stack->sp = sp;
                                     push_ref(stack, exception_create_dispatch(derr, r));
                                     goto label_exception_handle;
                                 }
                                 r->m = m;
                                 ATOMIC_STORE_RELEASE8(r->pc, op_invokeinterface_fast);
+                                goto label_invoke_5;
                             }
-                            break;
                         }
 
 
                         case op_invokedynamic: {
-                            //get r->bootMethod struct
-                            r->cid = class_get_invoke_dynamic(clazz, *((u16 *) (r->pc + 1)));
-                            r->bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[r->cid->bootstrap_method_attr_index]; //Boot
-
-                            if (ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make) == NULL) {
+                            r->cid = class_get_invoke_dynamic(clazz, bc_read_u16(r->pc + 1));
+                            r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
+                            if (!r->m) {
+                                r->bootMethod = &clazz->bootstrapMethodAttr->bootstrap_methods[r->cid->bootstrap_method_attr_index];
                                 stack->sp = sp;
                                 ret = invokedynamic_prepare(r, r->bootMethod, r->cid);
                                 sp = stack->sp;
                                 if (ret) {
                                     goto label_exception_handle;
                                 }
+                                r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
                             }
-                            r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
-
                             if (!r->m) {
                                 r->err_msg = "Lambda generated method err";
                                 goto label_nosuchmethod_throw;
-                            } else {
-                                ATOMIC_STORE_RELEASE8(r->pc, op_invokedynamic_fast);
                             }
-                            break;
+                            ATOMIC_STORE_RELEASE8(r->pc, op_invokedynamic_fast);
+                            goto label_invoke_5;
                         }
 
 
                         case op_new: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
 
                             stack->sp = sp;
                             r->other = getClassByConstantClassRef(clazz, r->idx, r);
@@ -3281,7 +3270,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_anewarray: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
 
                             r->count = (--sp)->ivalue;
                             if (r->count < 0) {
@@ -3307,16 +3296,16 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_arraylength: {
-                            r->ins = (--sp)->rvalue;
+                            Instance *arr = (--sp)->rvalue;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("arraylength  [%llx].arr_body[%llx] len:%d  \n", (s64) (intptr_t) r->ins, (s64) (intptr_t) jarray_body(r->ins), jarray_length(r->ins));
+                            jvm_printf("arraylength  [%llx].arr_body[%llx] len:%d  \n", (s64) (intptr_t) arr, (s64) (intptr_t) jarray_body(arr), jarray_length(arr));
 #endif
-                            if (!r->ins) {
+                            if (!arr) {
                                 goto label_null_throw;
                             } else {
-                                stack_store_i(sp++, jarray_length(r->ins));
+                                stack_store_i(sp++, jarray_length(arr));
                                 r->pc++;
                             }
                             break;
@@ -3337,7 +3326,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_checkcast: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
 
                             r->ins = (--sp)->rvalue;
 
@@ -3360,7 +3349,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
                         case op_instanceof: {
                             r->ins = (--sp)->rvalue;
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
 
                             s8 checkok = 0;
                             if (!r->ins) {
@@ -3438,42 +3427,42 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             switch (*r->pc) {
                                 case op_iload:
                                 case op_fload: {
-                                    stack_store_i(sp++, localvar[*((u16 *) (r->pc + 1))].ivalue);
+                                    stack_store_i(sp++, localvar[bc_read_u16(r->pc + 1)].ivalue);
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_aload: {
-                                    (sp++)->rvalue = localvar[*((u16 *) (r->pc + 1))].rvalue;
+                                    (sp++)->rvalue = localvar[bc_read_u16(r->pc + 1)].rvalue;
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_lload:
                                 case op_dload: {
-                                    stack_store_l(sp++, localvar[*((u16 *) (r->pc + 1))].lvalue);
+                                    stack_store_l(sp++, localvar[bc_read_u16(r->pc + 1)].lvalue);
                                     sp++;
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_istore:
                                 case op_fstore: {
-                                    stack_store_i(&localvar[*((u16 *) (r->pc + 1))], (--sp)->ivalue);
+                                    stack_store_i(&localvar[bc_read_u16(r->pc + 1)], (--sp)->ivalue);
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_astore: {
-                                    localvar[*((u16 *) (r->pc + 1))].rvalue = (--sp)->rvalue;
+                                    localvar[bc_read_u16(r->pc + 1)].rvalue = (--sp)->rvalue;
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_lstore:
                                 case op_dstore: {
                                     --sp;
-                                    stack_store_l(&localvar[*((u16 *) (r->pc + 1))], (--sp)->lvalue);
+                                    stack_store_l(&localvar[bc_read_u16(r->pc + 1)], (--sp)->lvalue);
                                     r->pc += 3;
                                     break;
                                 }
                                 case op_ret: {
-                                    __refer addr = (__refer) (intptr_t) localvar[*((u16 *) (r->pc + 1))].lvalue;
+                                    __refer addr = (__refer) (intptr_t) localvar[bc_read_u16(r->pc + 1)].lvalue;
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                     invoke_deepth(r);
@@ -3483,10 +3472,12 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                     break;
                                 }
                                 case op_iinc: {
-                                    localvar[*((u16 *) (r->pc + 1))].ivalue += *((s16 *) (r->pc + 3));
+                                    u16 index = bc_read_u16(r->pc + 1);
+                                    s16 delta = bc_read_s16(r->pc + 3);
+                                    localvar[index].uivalue += (u32) delta;
 #if _JVM_DEBUG_LOG_LEVEL > 5
                                     invoke_deepth(r);
-                                    jvm_printf("wide iinc: localvar(%d) = %d , inc %d\n", *((u16 *) (r->pc + 1)), r->localvar[*((u16 *) (r->pc + 1))].ivalue, *((u16 *) (r->pc + 3)));
+                                    jvm_printf("wide iinc: localvar(%d) = %d, inc %d\n", index, localvar[index].ivalue, delta);
 #endif
                                     r->pc += 5;
                                     break;
@@ -3501,7 +3492,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         case op_multianewarray: {
                             //data type index
 
-                            r->ustr = class_get_utf8_string(clazz, *((u16 *) (r->pc + 1)));
+                            r->ustr = class_get_utf8_string(clazz, bc_read_u16(r->pc + 1));
                             //array dim
                             r->count = (u8) r->pc[3];
 #ifdef __JVM_OS_VS__
@@ -3536,17 +3527,17 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifnull: {
-                            r->ins = (--sp)->rvalue;
-                            if (!r->ins) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            __refer ref = (--sp)->rvalue;
+                            if (!ref) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifnonnull: %d/%llx != 0  then jump %d \n", (s32) (intptr_t) r->ins, (s64) (intptr_t) r->ins);
+                            jvm_printf("ifnull: %p == NULL then jump\n", ref);
 #endif
 
 
@@ -3555,36 +3546,36 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_ifnonnull: {
-                            r->ins = (--sp)->rvalue;
-                            if (r->ins) {
-                                r->offset = *((s16 *) (r->pc + 1));
-                                r->pc += r->offset;
-                                check_gc_pause(r->offset);
+                            __refer ref = (--sp)->rvalue;
+                            if (ref) {
+                                s32 offset = bc_read_s16(r->pc + 1);
+                                r->pc += offset;
+                                check_gc_pause(offset);
                             } else {
                                 r->pc += 3;
                             }
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("ifnonnull: %d/%llx != 0  then \n", (s32) (intptr_t) r->ins, (s64) (intptr_t) r->ins);
+                            jvm_printf("ifnonnull: %p != NULL then jump\n", ref);
 #endif
                             break;
                         }
 
 
                         case op_goto_w: {
-                            r->offset = *((s32 *) (r->pc + 1));
-                            r->pc += r->offset;
-                            check_gc_pause(r->offset);
+                            s32 offset = bc_read_s32(r->pc + 1);
+                            r->pc += offset;
+                            check_gc_pause(offset);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
-                            jvm_printf("goto: %d\n", r->offset);
+                            jvm_printf("goto: %d\n", offset);
 #endif
                             break;
                         }
 
 
                         case op_jsr_w: {
-                            r->offset = *((s32 *) (r->pc + 1));
+                            r->offset = bc_read_s32(r->pc + 1);
                             (sp++)->rvalue = (r->pc + 5);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -3606,7 +3597,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getstatic_ref: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
 
@@ -3620,7 +3611,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_getstatic_long: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_l(sp++, *((s64 *) r->ptr));
@@ -3634,7 +3625,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_getstatic_int: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s32 *) r->ptr));
@@ -3647,7 +3638,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_getstatic_short: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s16 *) r->ptr));
@@ -3660,7 +3651,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_getstatic_jchar: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((u16 *) r->ptr));
@@ -3673,7 +3664,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_getstatic_byte: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             stack_store_i(sp++, *((s8 *) r->ptr));
@@ -3687,7 +3678,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putstatic_ref: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((__refer *) r->ptr) = (--sp)->rvalue;
@@ -3701,7 +3692,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putstatic_long: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             --sp;
@@ -3715,7 +3706,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_putstatic_int: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s32 *) r->ptr) = (--sp)->ivalue;
@@ -3728,7 +3719,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_putstatic_short: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s16 *) r->ptr) = (s16) (--sp)->ivalue;
@@ -3741,7 +3732,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                         }
 
                         case op_putstatic_byte: {
-                            r->idx = *((u16 *) (r->pc + 1));
+                            r->idx = bc_read_u16(r->pc + 1);
                             r->fi = field_ref_load(class_get_constant_fieldref(clazz, r->idx));
                             r->ptr = getStaticFieldPtr(r->fi);
                             *((s8 *) r->ptr) = (s8) (--sp)->ivalue;
@@ -3755,7 +3746,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_ref: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3774,7 +3765,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_long: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3794,7 +3785,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_int: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3813,7 +3804,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_short: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3832,7 +3823,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_jchar: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3851,7 +3842,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_getfield_byte: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -3870,7 +3861,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_ref: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->rval1 = (--sp)->rvalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3890,7 +3881,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_long: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             --sp;
                             r->lval1 = (--sp)->lvalue;
                             r->ins = (--sp)->rvalue;
@@ -3910,7 +3901,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_int: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3929,7 +3920,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_short: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3948,7 +3939,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_putfield_byte: {
-                            r->offset = field_offset(r->pc);
+                            r->offset = bc_read_u16(r->pc + 1);
                             r->ival1 = (--sp)->ivalue;
                             r->ins = (--sp)->rvalue;
                             if (!r->ins) {
@@ -3967,7 +3958,7 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
 
 
                         case op_invokevirtual_fast: {
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
+                            r->cmr = class_get_constant_method_ref(clazz, bc_read_u16(r->pc + 1));
                             r->ins = (sp - 1 - r->cmr->para_slots)->rvalue;
                             if (!r->ins) {
                                 goto label_null_throw;
@@ -4000,26 +3991,15 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                                         }
                                     }
                                 }
-#if _JVM_DEBUG_BYTECODE_PROFILE
-                                spent = nanoTime() - start_at;
-#endif
                                 r->m = m;
-                                stack->sp = sp;
-                                ret = execute_method_impl(r->m, r);
-                                sp = stack->sp;
-                                if (ret) {
-                                    goto label_exception_handle;
-                                }
-                                r->pc += 3;
+                                goto label_invoke_3;
                             }
-
-                            break;
                         }
 
 
                         case op_invokeinterface_fast: {
                             //此cmr所描述的方法，对于不同的实例，有不同的method
-                            r->cmr = class_get_constant_method_ref(clazz, *((u16 *) (r->pc + 1)));
+                            r->cmr = class_get_constant_method_ref(clazz, bc_read_u16(r->pc + 1));
 
                             r->ins = (sp - 1 - r->cmr->para_slots)->rvalue;
                             if (!r->ins) {
@@ -4027,38 +4007,27 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                             } else {
                                 MethodInfo *m = NULL;
                                 s32 kind = dispatch_kind_load(r->cmr);
-                                s32 derr = kind == DISP_UNRESOLVED
-                                               ? select_dispatch_target(r, r->cmr, r->ins, op_invokeinterface, &m)
-                                               : select_dispatch_target_resolved(r->cmr, r->ins, op_invokeinterface, kind, &m);
+                                if (kind == DISP_UNRESOLVED) goto label_resolve_interface;
+                                s32 derr = select_dispatch_target_resolved(r->cmr, r->ins, op_invokeinterface, kind, &m);
                                 if (derr) {
                                     stack->sp = sp;
                                     push_ref(stack, exception_create_dispatch(derr, r));
                                     goto label_exception_handle;
                                 }
-#if _JVM_DEBUG_BYTECODE_PROFILE
-                                spent = nanoTime() - start_at;
-#endif
                                 r->m = m;
-                                stack->sp = sp;
-                                ret = execute_method_impl(r->m, r);
-                                sp = stack->sp;
-                                if (ret) {
-                                    goto label_exception_handle;
-                                }
-                                r->pc += 5;
+                                goto label_invoke_5;
                             }
-                            break;
                         }
 
 
                         case op_invokedynamic_fast: {
-                            r->cid = class_get_invoke_dynamic(clazz, *((u16 *) (r->pc + 1)));
+                            r->cid = class_get_invoke_dynamic(clazz, bc_read_u16(r->pc + 1));
                             r->m = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
 
+                        label_invoke_5:
 #if _JVM_DEBUG_BYTECODE_PROFILE
                             spent = nanoTime() - start_at;
 #endif
-                            // run make to generate instance of Lambda Class
                             stack->sp = sp;
                             ret = execute_method_impl(r->m, r);
                             sp = stack->sp;
@@ -4267,10 +4236,10 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
     //reaches another interpreter instruction, so the pending step would be
     //lost and the debugger would wait forever. Complete it here instead.
     if (pruntime && pruntime->method == NULL
-        && IS_JDWP_ENABLED(r) && jdwp_client_count(r->jvm->jdwpserver)) {
+        && jdwp_enabled && ATOMIC_LOAD_ACQUIRE32(&r->jvm->jdwp_clients)) {
         jdwp_check_debug_step_on_return(r);
     }
-    runtime_destroy_inl(r);
+    runtime_recycle_child_inl(r);
     pruntime->son = NULL; //must clear , required for getLastSon()
 
 #if _JVM_DEBUG_LOG_LEVEL > 3
@@ -4279,4 +4248,11 @@ s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
                utf8_cstr(method->name), utf8_cstr(method->descriptor));
 #endif
     return ret;
+}
+
+s32 execute_method_impl(MethodInfo *method, Runtime *pruntime) {
+    if (MINI_JVM_ENABLE_JDWP && pruntime->jvm->jdwp_enable) {
+        return execute_method_mode(method, pruntime, 1);
+    }
+    return execute_method_mode(method, pruntime, 0);
 }

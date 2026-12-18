@@ -771,7 +771,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
                 break;
             }
@@ -787,7 +787,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
                 break;
             }
@@ -798,7 +798,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
 
                 break;
@@ -984,7 +984,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((s16 *) addr) = s2c.s;
+                bc_write_u16(addr, s2c.us);
                 s32 jumpto = code_idx + s2c.s;
                 pairlist_putl(method->pos_2_label, jumpto, -1); // save label pos in list
                 pairlist_putl(method->pos_2_label, code_idx + 3, -1); // save label pos in list
@@ -1010,21 +1010,21 @@ void _changeBytesOrder(MethodInfo *method) {
                 i2c.c0 = ip[pos++];
                 s32 default_offset = i2c.i;
                 pairlist_putl(method->pos_2_label, code_idx + i2c.i, -1);
-                *((s32 *) addr) = i2c.i;
+                bc_write_s32(addr, i2c.i);
                 addr += 4;
                 i2c.c3 = ip[pos++];
                 i2c.c2 = ip[pos++];
                 i2c.c1 = ip[pos++];
                 i2c.c0 = ip[pos++];
                 s32 low = i2c.i;
-                *((s32 *) addr) = i2c.i;
+                bc_write_s32(addr, i2c.i);
                 addr += 4;
                 i2c.c3 = ip[pos++];
                 i2c.c2 = ip[pos++];
                 i2c.c1 = ip[pos++];
                 i2c.c0 = ip[pos++];
                 s32 high = i2c.i;
-                *((s32 *) addr) = i2c.i;
+                bc_write_s32(addr, i2c.i);
                 addr += 4;
                 //
                 s32 i = low;
@@ -1033,7 +1033,7 @@ void _changeBytesOrder(MethodInfo *method) {
                     i2c.c2 = ip[pos++];
                     i2c.c1 = ip[pos++];
                     i2c.c0 = ip[pos++];
-                    *((s32 *) addr) = i2c.i;
+                    bc_write_s32(addr, i2c.i);
                     pairlist_putl(method->pos_2_label, code_idx + i2c.i, -1); // save label pos in list
                     addr += 4;
                 }
@@ -1054,14 +1054,14 @@ void _changeBytesOrder(MethodInfo *method) {
                 i2c.c0 = ip[pos++];
                 s32 default_offset = i2c.i;
                 pairlist_putl(method->pos_2_label, code_idx + i2c.i, -1);
-                *((s32 *) addr) = i2c.i;
+                bc_write_s32(addr, i2c.i);
                 i2c.c3 = ip[pos++];
                 i2c.c2 = ip[pos++];
                 i2c.c1 = ip[pos++];
                 i2c.c0 = ip[pos++];
                 s32 n = i2c.i;
                 addr += 4;
-                *((s32 *) addr) = i2c.i;
+                bc_write_s32(addr, i2c.i);
                 s32 i, key;
 
                 s32 offset = default_offset;
@@ -1072,7 +1072,7 @@ void _changeBytesOrder(MethodInfo *method) {
                     i2c.c0 = ip[pos++];
                     key = i2c.i;
                     addr += 4;
-                    *((s32 *) addr) = i2c.i;
+                    bc_write_s32(addr, i2c.i);
                     i2c.c3 = ip[pos++];
                     i2c.c2 = ip[pos++];
                     i2c.c1 = ip[pos++];
@@ -1080,7 +1080,7 @@ void _changeBytesOrder(MethodInfo *method) {
                     offset = i2c.i;
                     pairlist_putl(method->pos_2_label, code_idx + i2c.i, -1); // save label pos in list
                     addr += 4;
-                    *((s32 *) addr) = i2c.i;
+                    bc_write_s32(addr, i2c.i);
                 }
                 ip += pos;
                 break;
@@ -1105,7 +1105,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
                 break;
             }
@@ -1116,7 +1116,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
 
                 ip += 3;
 
@@ -1130,7 +1130,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
 
                 break;
@@ -1142,7 +1142,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
                 break;
             }
@@ -1154,7 +1154,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
 
                 ip += 5;
                 break;
@@ -1166,7 +1166,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 5;
                 break;
             }
@@ -1178,7 +1178,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
 
                 break;
@@ -1195,7 +1195,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
 
                 break;
@@ -1218,7 +1218,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 3;
 
                 break;
@@ -1231,7 +1231,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
 
                 ip += 3;
 
@@ -1265,7 +1265,7 @@ void _changeBytesOrder(MethodInfo *method) {
                         s2c.c1 = ip[1];
                         s2c.c0 = ip[2];
                         u8 *addr = ip + 1;
-                        *((u16 *) addr) = s2c.us;
+                        bc_write_u16(addr, s2c.us);
                         ip += 3;
                         break;
                     }
@@ -1278,9 +1278,9 @@ void _changeBytesOrder(MethodInfo *method) {
                         s2c2.c0 = ip[4];
 
                         u8 *addr = ip + 1;
-                        *((u16 *) addr) = s2c1.us;
+                        bc_write_u16(addr, s2c1.us);
                         addr += 2;
-                        *((u16 *) addr) = s2c2.us;
+                        bc_write_u16(addr, s2c2.us);
                         ip += 5;
                         break;
                     }
@@ -1297,7 +1297,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c0 = ip[2];
 
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
                 ip += 4;
                 break;
             }
@@ -1309,7 +1309,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 s2c.c1 = ip[1];
                 s2c.c0 = ip[2];
                 u8 *addr = ip + 1;
-                *((u16 *) addr) = s2c.us;
+                bc_write_u16(addr, s2c.us);
 
                 s32 jumpto = code_idx + s2c.s;
                 pairlist_putl(method->pos_2_label, jumpto, -1); // save label pos in list
@@ -1332,7 +1332,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 i2f.c0 = ip[4];
 
                 u8 *addr = ip + 1;
-                *((s32 *) addr) = i2f.i;
+                bc_write_s32(addr, i2f.i);
 
                 s32 jumpto = code_idx + i2f.i;
                 pairlist_putl(method->pos_2_label, jumpto, -1); // save label pos in list
@@ -1351,7 +1351,7 @@ void _changeBytesOrder(MethodInfo *method) {
                 i2f.c0 = ip[4];
 
                 u8 *addr = ip + 1;
-                *((s32 *) addr) = i2f.i;
+                bc_write_s32(addr, i2f.i);
 
                 s32 jumpto = code_idx + i2f.i;
                 pairlist_putl(method->pos_2_label, jumpto, -1); // save label pos in list
