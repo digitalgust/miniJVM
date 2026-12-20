@@ -2437,6 +2437,7 @@ struct _MiniJVM {
     SlowCallProfile slow_call_profile;
 #endif
     s32 jdwp_clients; // Atomic snapshot of the JDWP server's client count.
+    const c8 *jdwp_host; // optional bind address, read during jvm_init
 };
 
 

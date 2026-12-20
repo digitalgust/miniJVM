@@ -8,10 +8,16 @@
 
 #include "../utils/https/mbedtls/include/mbedtls/net_sockets.h"
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#endif
+
 struct _JdwpServer {
     MiniJVM *jvm;
-    c8 *ip;
-    s32 port;
+#if defined(_WIN32)
+    u8 winsock_started;
+#endif
     thrd_t pt_listener;
     thrd_t pt_dispacher;
     mbedtls_net_context srvsock;
@@ -32,7 +38,10 @@ struct _JdwpServer {
     s32 jdwp_eventset_commandid;
 
     volatile u8 exit;
-    u8 mode;
+    u8 listener_started, dispatcher_started;
+    s32 startup_ready;
+    s32 exception_requests;
+    Instance *startup_thread;
     u8 thread_sync_ignore; //for jdwp invokemethod , the flag indicate that method need not synchronized ,because all of java thread were suspended.
     volatile u8 invoking; //jdwp invoke in flight: other threads run, swallow bp/step events
 };
@@ -44,8 +53,15 @@ struct _JdwpClient {
     u8 closed;
     u8 close_after_flush; //Dispose must send its reply before disconnecting
     u8 conn_first;
+    u8 vmstart_pending, vmstart_sent;
+    Pairlist *suspensions; // jthread -> outstanding count, under thread_list lock
     JdwpPacket *rcvp; // Used for non-blocking reception, writing bytes into the same packet multiple times
     ArrayList *sendq; //per-client outbound queue: replies unicast here, events broadcast into every queue
+    // Scratch space for a single composite, protected by event_sets_lock.
+    JdwpPacket *composite;
+    JdwpClient *next_event;
+    s32 policy_pos, event_count;
+    u8 policy;
     JdwpPacket *sending; //dispatcher-owned partial write; never requeue a packet prefix
     s32 send_offset;
     s64 send_deadline;
@@ -56,13 +72,11 @@ struct _JdwpClient {
 
 s32 jdwp_send_packets(JdwpClient *client);
 
-void event_on_debug_step(JdwpServer *jdwpserver, Runtime *step_runtime);
-
 EventSet *jdwp_eventset_create(JdwpServer *jdwpserver, JdwpClient *client, JdwpPacket *req);
 
 void jdwp_eventset_destroy(EventSet *set);
 
-void jdwp_eventset_remove_on_client_close(JdwpServer *jdwpserver, JdwpClient *client);
+static void jdwp_clear_requests(JdwpServer *srv, JdwpClient *client, s32 kind);
 
 void jdwppacket_destroy(JdwpPacket *packet);
 
@@ -70,11 +84,9 @@ JdwpClient *jdwp_client_create(JdwpServer *jdwpserver);
 
 void jdwp_client_destroy(JdwpServer *jdwpserver, JdwpClient *client);
 
-void resume_all_thread(MiniJVM *jvm);
+static s32 jdwp_change_suspend(JdwpClient *client, Instance *only, s32 delta);
 
 void thread_stop_all(MiniJVM *jvm);
-
-void suspend_all_thread(MiniJVM *jvm);
 
 s32 is_class_exists(MiniJVM *jvm, JClass *clazz);
 
@@ -154,23 +166,21 @@ s32 jdwp_client_count(JdwpServer *jdwpserver) {
 
 s32 jdwp_thread_listener(void *para) {
     JdwpServer *jdwpserver = (JdwpServer *) para;
-    mbedtls_net_init(&jdwpserver->srvsock);
-    Utf8String *uport = utf8_create();
-    utf8_append_s64(uport, jdwpserver->port, 10);
-    mbedtls_net_bind(&jdwpserver->srvsock, jdwpserver->ip, utf8_cstr(uport), MBEDTLS_NET_PROTO_TCP);
-    utf8_destroy(uport);
-    jdwpserver->mode |= JDWP_MODE_LISTEN;
-
     while (!jdwpserver->exit) {
-        JdwpClient *client = jdwp_client_create(jdwpserver);
-        s32 ret = mbedtls_net_accept(&jdwpserver->srvsock, &client->sockfd, NULL, 0, NULL);
+        mbedtls_net_context peer;
+        mbedtls_net_init(&peer);
+        s32 ret = mbedtls_net_accept(&jdwpserver->srvsock, &peer, NULL, 0, NULL);
         if (ret < 0) {
-            jdwp_client_destroy(jdwpserver, client);
-            jdwpserver->exit = 1;
-            break;
+            if (ret != MBEDTLS_ERR_SSL_WANT_READ) jvm_printf("[JDWP] accept failed (%d)\n", ret);
+            threadSleep(ret == MBEDTLS_ERR_SSL_WANT_READ ? 10 : 100);
+            continue;
         }
-        jvm_printf("[JDWP]accepetd client\n");
-        mbedtls_net_set_nonblock(&client->sockfd);
+        if (mbedtls_net_set_nonblock(&peer)) {
+            mbedtls_net_free(&peer);
+            continue;
+        }
+        JdwpClient *client = jdwp_client_create(jdwpserver);
+        client->sockfd = peer;
         //publish under the same lock broadcasters iterate with: an unlocked
         //push_back racing a locked iteration can walk a reallocating array
         netlock_lock(jdwpserver);
@@ -181,15 +191,12 @@ s32 jdwp_thread_listener(void *para) {
         }
         netlock_unlock(jdwpserver);
     }
-    jdwpserver->mode &= ~JDWP_MODE_LISTEN;
     return 0;
 }
 
 s32 jdwp_thread_dispacher(void *para) {
     JdwpServer *jdwpserver = (JdwpServer *) para;
-    jdwpserver->mode |= JDWP_MODE_DISPATCH;
     s64 last_time = 0;
-    s32 wait = 100;
     s32 i;
     while (!jdwpserver->exit) {
         if (current_timestamp() - last_time > 0) {
@@ -215,7 +222,6 @@ s32 jdwp_thread_dispacher(void *para) {
                 arraylist_remove(jdwpserver->clients, client);
                 jdwp_publish_client_count(jdwpserver);
                 netlock_unlock(jdwpserver);
-                jdwp_eventset_remove_on_client_close(jdwpserver, client);
                 jdwp_client_destroy(jdwpserver, client);
                 i--;
                 continue;
@@ -227,13 +233,53 @@ s32 jdwp_thread_dispacher(void *para) {
             }
         }
     }
-    jdwpserver->mode &= ~JDWP_MODE_DISPATCH;
     return 0;
 }
 
 /**
  * =========================  jdwpserver   ===========================
  */
+
+static int jdwp_bind(JdwpServer *srv, const char *ip, const char *port) {
+    mbedtls_net_init(&srv->srvsock);
+#if defined(_WIN32)
+    // mbedtls_net_bind sets SO_REUSEADDR. On Windows that lets a second
+    // miniJVM steal an active debugger port. Keep this policy local to JDWP.
+    WSADATA data;
+    int err = WSAStartup(MAKEWORD(2, 2), &data);
+    if (err) return err;
+    srv->winsock_started = 1;
+    struct addrinfo hints = {0}, *addresses = NULL;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    err = getaddrinfo(ip, port, &hints, &addresses);
+    if (err) return err;
+    err = WSAEADDRNOTAVAIL;
+    for (struct addrinfo *a = addresses; a; a = a->ai_next) {
+        SOCKET fd = socket(a->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if (fd == INVALID_SOCKET) {
+            err = WSAGetLastError();
+            continue;
+        }
+        BOOL exclusive = TRUE;
+        if (!setsockopt(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *) &exclusive, sizeof(exclusive)) &&
+            !bind(fd, a->ai_addr, (int) a->ai_addrlen) && !listen(fd, SOMAXCONN)) {
+            srv->srvsock.fd = (int) fd;
+            err = 0;
+            break;
+        }
+        err = WSAGetLastError();
+        closesocket(fd);
+    }
+    freeaddrinfo(addresses);
+    return err;
+#else
+    int err = mbedtls_net_bind(&srv->srvsock, ip, port, MBEDTLS_NET_PROTO_TCP);
+    // net_bind closes the descriptor on failure without resetting fd.
+    if (err) mbedtls_net_init(&srv->srvsock);
+    return err;
+#endif
+}
 
 s32 jdwp_start_server(MiniJVM *jvm) {
     if (!jvm->jdwp_enable)return 0;
@@ -244,8 +290,7 @@ s32 jdwp_start_server(MiniJVM *jvm) {
     }
     JdwpServer *jdwpserver = jvm_calloc(sizeof(JdwpServer));
     jdwpserver->jvm = jvm;
-    jdwpserver->ip = "0.0.0.0"; //bind to all ip
-    jdwpserver->port = jvm->jdwp_port;
+    const char *ip = jvm->jdwp_host ? jvm->jdwp_host : "0.0.0.0";
     jdwpserver->exit = 0;
     jdwpserver->clients = arraylist_create(0);
     jdwpserver->event_packets = arraylist_create(0);
@@ -258,9 +303,28 @@ s32 jdwp_start_server(MiniJVM *jvm) {
     netlock_init(jdwpserver);
     jvm->jdwpserver = jdwpserver;
 
-    thrd_create(&jdwpserver->pt_listener, jdwp_thread_listener, jdwpserver);
-    thrd_create(&jdwpserver->pt_dispacher, jdwp_thread_dispacher, jdwpserver);
-
+    // Bind before main can suspend. A nonblocking listener lets shutdown
+    // join both workers before destroying their shared state.
+    char port[16];
+    snprintf(port, sizeof(port), "%d", jvm->jdwp_port);
+    int err = jdwp_bind(jdwpserver, ip, port);
+    if (!err) err = mbedtls_net_set_nonblock(&jdwpserver->srvsock);
+    if (err) {
+        jvm_printf("[JDWP] cannot listen on %s:%s (error %d)\n", ip, port, err);
+        jdwp_stop_server(jvm);
+        return -1;
+    }
+    jdwpserver->dispatcher_started = thrd_create(&jdwpserver->pt_dispacher, jdwp_thread_dispacher, jdwpserver) == thrd_success;
+    if (jdwpserver->dispatcher_started) {
+        jdwpserver->listener_started = thrd_create(&jdwpserver->pt_listener, jdwp_thread_listener, jdwpserver) == thrd_success;
+    }
+    if (!jdwpserver->listener_started) {
+        jvm_printf("[JDWP] cannot start debugger threads\n");
+        jdwp_stop_server(jvm);
+        return -1;
+    }
+    jvm_printf("[JDWP] listening on %s:%s\n", ip, port);
+    fflush(stdout);
     return 0;
 }
 
@@ -274,10 +338,9 @@ s32 jdwp_stop_server(MiniJVM *jvm) {
         threadSleep(150); //let the dispatcher flush the packet
     }
     jdwpserver->exit = 1;
+    if (jdwpserver->listener_started) thrd_join(jdwpserver->pt_listener, NULL);
+    if (jdwpserver->dispatcher_started) thrd_join(jdwpserver->pt_dispacher, NULL);
     mbedtls_net_free(&jdwpserver->srvsock);
-    while (jdwpserver->mode != 0) {
-        threadSleep(10);
-    }
     ATOMIC_STORE_RELEASE32(&jvm->jdwp_clients, 0);
     s32 i;
     //
@@ -286,6 +349,9 @@ s32 jdwp_stop_server(MiniJVM *jvm) {
         jdwp_client_destroy(jdwpserver, client);
     }
     arraylist_destroy(jdwpserver->clients);
+#if defined(_WIN32)
+    if (jdwpserver->winsock_started) WSACleanup();
+#endif
     //
     spin_lock(&jdwpserver->event_packets->spinlock);
     for (i = 0; i < jdwpserver->event_packets->length; i++) {
@@ -311,8 +377,6 @@ s32 jdwp_stop_server(MiniJVM *jvm) {
     //
     runtime_destroy(jdwpserver->runtime_jdwp);
     //
-    thrd_detach(jdwpserver->pt_listener);
-    thrd_detach(jdwpserver->pt_dispacher);
     jvm_free(jdwpserver);
     jvm->jdwpserver = NULL;
     jvm->jdwp_enable = 0;
@@ -326,6 +390,7 @@ JdwpClient *jdwp_client_create(JdwpServer *jdwpserver) {
     client->jdwpserver = jdwpserver;
     client->closed = 0;
     client->conn_first = 1;
+    client->suspensions = pairlist_create(4);
     mbedtls_net_init(&client->sockfd);
     client->rcvp = NULL;
     client->sendq = arraylist_create(8);
@@ -334,6 +399,10 @@ JdwpClient *jdwp_client_create(JdwpServer *jdwpserver) {
 }
 
 void jdwp_client_destroy(JdwpServer *jdwpserver, JdwpClient *client) {
+    // Stop event producers before destroying their queue.
+    jdwp_clear_requests(jdwpserver, client, 0);
+    jdwp_change_suspend(client, NULL, 0);
+    pairlist_destroy(client->suspensions);
     mbedtls_net_free(&client->sockfd);
     if (client->sending) jdwppacket_destroy(client->sending);
     if (client->rcvp) {
@@ -356,8 +425,6 @@ void jdwp_client_destroy(JdwpServer *jdwpserver, JdwpClient *client) {
     }
     hashset_destroy(client->temp_obj_holder);
     client->temp_obj_holder = NULL;
-
-    jdwp_eventset_remove_on_client_close(jdwpserver, client);
 
     jvm_free(client);
 }
@@ -723,28 +790,38 @@ s32 jdwp_writepacket(JdwpClient *client, JdwpPacket *packet) {
 
 //==================================================    toolkit    ==================================================
 
-void suspend_all_thread(MiniJVM *jvm) {
-    spin_lock(&jvm->thread_list->spinlock);
-    {
-        for (s32 i = 0; i < jvm->thread_list->length; i++) {
-            Runtime *t = arraylist_get_value_unsafe(jvm->thread_list, i);
-            if (t)jthread_suspend(t);
-            //jvm_printf("[JDWP]VirtualMachine_Suspend: %lld\n" + (s64) (intptr_t) t);
+// +1 suspends, -1 resumes once, 0 releases the session's remaining holds.
+// Never consume a GC pause or another client's suspension.
+static s32 jdwp_change_suspend(JdwpClient *client, Instance *only, s32 delta) {
+    ArrayList *threads = client->jvm->thread_list;
+    s32 found = 0;
+    spin_lock(&threads->spinlock);
+    for (s32 i = 0; i < threads->length; i++) {
+        Runtime *r = arraylist_get_value_unsafe(threads, i);
+        Instance *thread = r->thrd_info->jthread;
+        if (!thread || (only && thread != only)) continue;
+        found = 1;
+        intptr_t key = (intptr_t) thread;
+        intptr_t n = pairlist_getl(client->suspensions, key);
+        if (delta > 0) {
+            if (pairlist_putl(client->suspensions, key, n + 1) >= 0) jthread_suspend(r);
+        } else if (n) {
+            intptr_t release = delta == 0 ? n : 1;
+            if (release == n) pairlist_removel(client->suspensions, key);
+            else pairlist_putl(client->suspensions, key, n - release);
+            while (release-- > 0) jthread_resume(r);
         }
     }
-    spin_unlock(&jvm->thread_list->spinlock);
+    spin_unlock(&threads->spinlock);
+    return found;
 }
 
-void resume_all_thread(MiniJVM *jvm) {
-    spin_lock(&jvm->thread_list->spinlock);
-    {
-        for (s32 i = 0; i < jvm->thread_list->length; i++) {
-            Runtime *t = arraylist_get_value_unsafe(jvm->thread_list, i);
-            if (t)jthread_resume(t);
-            //jvm_printf("[JDWP]VirtualMachine_Suspend: %lld\n" + (s64) (intptr_t) t);
-        }
-    }
-    spin_unlock(&jvm->thread_list->spinlock);
+void jdwp_suspend_start(Runtime *runtime) {
+    JdwpServer *srv = runtime->jvm->jdwpserver;
+    if (ATOMIC_LOAD_ACQUIRE32(&srv->startup_ready)) return;
+    jthread_suspend(runtime);
+    srv->startup_thread = runtime->thrd_info->jthread;
+    ATOMIC_STORE_RELEASE32(&srv->startup_ready, 1);
 }
 
 void signatureToName(Utf8String *signature) {
@@ -1062,113 +1139,8 @@ void jdwp_print_packet(JdwpPacket *packet) {
     jvm_printf("[JDWP]\n------------------------------\n");
 }
 
-void jdwp_check_breakpoint(Runtime *runtime) {
-    MethodInfo *method = runtime->method;
-    if (runtime->jvm->jdwpserver && runtime->jvm->jdwpserver->invoking)return; //events suppressed during invoke
-    //JDWP semantics: resuming from a breakpoint must not re-report the same
-    //location. Skip checks at the reported pc until the pc moves on.
-    if (runtime->jdwp_bp_skip_pc && runtime->jdwp_bp_skip_pc != runtime->pc) {
-        runtime->jdwp_bp_skip_pc = NULL;
-    }
-    if (!method->breakpoint || !method->converted_code)return;
-    if (runtime->jdwp_bp_skip_pc == runtime->pc) {
-        return;
-    }
-    u32 index = (u32) (runtime->pc - runtime->method->converted_code->code);
-    if (pairlist_getl(method->breakpoint, index)) {
-        runtime->jdwp_bp_skip_pc = runtime->pc;
-        event_on_breakpoint(runtime->jvm->jdwpserver, runtime); //
-    }
-}
-
-void jdwp_check_debug_step(Runtime *runtime) {
-    JdwpServer *jdwpserver = runtime->jvm->jdwpserver;
-    JdwpStep *step = (runtime->thrd_info->jdwp_step);
-
-    if (jdwpserver && jdwpserver->invoking) return; //events suppressed during invoke
-    if (!step->active) return;
-
-    // Only check stepping for the specific target thread
-    if (step->target_thread != runtime->thrd_info->jthread) return;
-
-    s32 should_suspend = 0;
-    s32 current_depth = getRuntimeDepth(runtime->thrd_info->top_runtime);
-    MethodInfo *current_method = runtime->method;
-    CodeAttribute *ca = current_method->converted_code;
-
-    switch (step->step_type) {
-        case NEXT_TYPE_SINGLE:
-            // Single instruction stepping
-            if (step->bytecode_count >= 1) {
-                should_suspend = 1;
-            }
-            break;
-
-        case NEXT_TYPE_INTO:
-            // Step into: stop when method changes or line changes
-            if (current_method != step->start_method) {
-                should_suspend = 1;
-            } else if (ca) {
-                s32 current_line = getLineNumByIndex(ca, (s32) (runtime->pc - ca->code));
-                // For native methods, both start_line_no and current_line will be -1
-                // We should not trigger step events for native methods unless method changes
-                if (current_line != step->start_line_no && current_line > 0 && step->start_line_no > 0) {
-                    should_suspend = 1;
-                }
-            }
-            break;
-
-        case NEXT_TYPE_OVER:
-            // Step over: stop at same depth with different line, or when returning to upper level
-            if (current_depth < step->start_depth) {
-                should_suspend = 1; // Returned to upper level
-            } else if (current_depth == step->start_depth && ca) {
-                s32 current_line = getLineNumByIndex(ca, (s32) (runtime->pc - ca->code));
-                // For native methods, both start_line_no and current_line will be -1
-                // We should not trigger step events for native methods unless method changes
-                if (current_line != step->start_line_no && current_line > 0 && step->start_line_no > 0) {
-                    should_suspend = 1; // Same level, different line
-                }
-            }
-            break;
-
-        case NEXT_TYPE_OUT:
-            // Step out: stop when call depth decreases
-            if (current_depth < step->start_depth) {
-                should_suspend = 1;
-            }
-            break;
-    }
-
-    if (should_suspend) {
-        // Stop stepping for current thread
-        step->active = 0;
-
-        // Send step event first, which will handle suspension based on EventSet policy
-        event_on_debug_step(jdwpserver, runtime);
-    }
-}
-
 Runtime *jdwp_get_runtime(JdwpServer *srv) {
     return srv->runtime_jdwp;
-}
-
-void jdwp_check_debug_step_on_return(Runtime *runtime) {
-    JdwpStep *step = runtime->thrd_info->jdwp_step;
-    if (!step || !step->active)return;
-    if (step->target_thread != runtime->thrd_info->jthread)return;
-    if (!runtime->method || !runtime->method->converted_code)return; //native frame has no bytecode location
-    //called from execute_method_impl when the outermost java frame returns
-    //into native (GLFW/JNI callback, main): no further bytecode will run,
-    //so a step waiting for a depth decrease must complete here or it is lost
-    s32 depth_after_return = getRuntimeDepth(runtime->thrd_info->top_runtime) - 1;
-    if (depth_after_return < step->start_depth) {
-        step->active = 0;
-        event_on_debug_step(runtime->jvm->jdwpserver, runtime);
-        //park in the epilogue while the frame is still readable, so the
-        //debugger can query frames before the thread vanishes into native
-        check_suspend_and_pause(runtime);
-    }
 }
 
 s32 jdwp_is_invoking(JdwpServer *srv) {
@@ -1190,33 +1162,11 @@ s32 jdwp_is_ignore_sync(JdwpServer *srv, Runtime *runtime) {
 
 //==================================================    event suspend helper    ==================================================
 
-/**
- * Apply suspend policy for JDWP events
- * @param jdwpserver JDWP server instance
- * @param suspendPolicy The suspend policy from EventSet
- * @param event_thread The thread that triggered the event (can be NULL)
- */
-void jdwp_apply_suspend_policy(JdwpServer *jdwpserver, u8 suspendPolicy, Runtime *event_thread) {
-    switch (suspendPolicy) {
-        case JDWP_SUSPENDPOLICY_NONE:
-            // Do not suspend any threads
-            break;
-        case JDWP_SUSPENDPOLICY_EVENT_THREAD:
-            // Suspend only the thread that triggered the event
-            if (event_thread) {
-                jthread_suspend(event_thread);
-            }
-            break;
-        case JDWP_SUSPENDPOLICY_ALL:
-            // Suspend all threads
-            suspend_all_thread(jdwpserver->jvm);
-            break;
-        default:
-            // Default to suspending event thread for unknown policies
-            if (event_thread) {
-                jthread_suspend(event_thread);
-            }
-            break;
+static void jdwp_apply_suspend_policy(JdwpClient *client, u8 policy, Runtime *runtime) {
+    if (policy == JDWP_SUSPENDPOLICY_ALL) {
+        jdwp_change_suspend(client, NULL, 1);
+    } else if (policy == JDWP_SUSPENDPOLICY_EVENT_THREAD && runtime) {
+        jdwp_change_suspend(client, runtime->thrd_info->jthread, 1);
     }
 }
 
@@ -1293,25 +1243,6 @@ JdwpPacket *jdwp_event_packet_get(JdwpServer *jdwpserver) {
     return arraylist_pop_front(jdwpserver->event_packets);
 }
 
-void jdwp_eventset_put(JdwpServer *jdwpserver, EventSet *set) {
-    mtx_lock(&jdwpserver->event_sets_lock);
-    pairlist_put((jdwpserver->event_sets), (__refer) (intptr_t) set->requestId, set);
-    mtx_unlock(&jdwpserver->event_sets_lock);
-}
-
-void jdwp_eventset_remove(JdwpServer *jdwpserver, s32 id) {
-    mtx_lock(&jdwpserver->event_sets_lock);
-    pairlist_remove(jdwpserver->event_sets, (__refer) (intptr_t) id);
-    mtx_unlock(&jdwpserver->event_sets_lock);
-}
-
-EventSet *jdwp_eventset_get(JdwpServer *jdwpserver, s32 id) {
-    mtx_lock(&jdwpserver->event_sets_lock);
-    EventSet *es = pairlist_get((jdwpserver->event_sets), (__refer) (intptr_t) id);
-    mtx_unlock(&jdwpserver->event_sets_lock);
-    return es;
-}
-
 s32 jdwp_send_packets(JdwpClient *client) {
     s32 count = 0;
     s32 budget = 64 * 1024;
@@ -1358,13 +1289,33 @@ s32 jdwp_send_packets(JdwpClient *client) {
     return count;
 }
 
-void event_on_vmstart(JdwpServer *jdwpserver, Instance *jthread, JdwpClient *client) {
+static void event_on_vmstart(JdwpServer *jdwpserver, JdwpClient *client) {
+    MiniJVM *jvm = jdwpserver->jvm;
+    if (jvm->jdwp_suspend_on_start && !ATOMIC_LOAD_ACQUIRE32(&jdwpserver->startup_ready)) return;
+    ArrayList *threads = jvm->thread_list;
+    spin_lock(&threads->spinlock);
+    Instance *jthread = jdwpserver->startup_thread;
+    u8 policy = JDWP_SUSPENDPOLICY_NONE;
+    if (jthread) {
+        // Transfer the existing startup suspension once, without adding one.
+        intptr_t n = pairlist_getl(client->suspensions, (intptr_t) jthread);
+        pairlist_putl(client->suspensions, (intptr_t) jthread, n + 1);
+        jdwpserver->startup_thread = NULL;
+        policy = JDWP_SUSPENDPOLICY_ALL;
+    } else if (threads->length) {
+        Runtime *r = arraylist_get_value_unsafe(threads, 0);
+        jthread = r->thrd_info->jthread;
+    }
+    spin_unlock(&threads->spinlock);
+    if (!jthread) return;
+    client->vmstart_pending = 0;
+    client->vmstart_sent = 1;
     JdwpPacket *req = jdwppacket_create();
-    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
+    jdwppacket_set_id(req, ATOMIC_INC(&jdwpserver->jdwp_eventset_commandid));
     jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
     //the suspend policy must reflect the real suspend state of the vm,
     //otherwise the debugger's suspend accounting gets out of sync.
-    jdwppacket_write_byte(req, jdwpserver->jvm->jdwp_suspend_on_start ? JDWP_SUSPENDPOLICY_ALL : JDWP_SUSPENDPOLICY_NONE);
+    jdwppacket_write_byte(req, policy);
     jdwppacket_write_int(req, 1);
     jdwppacket_write_byte(req, JDWP_EVENTKIND_VM_START);
     jdwppacket_write_int(req, 0);
@@ -1372,66 +1323,105 @@ void event_on_vmstart(JdwpServer *jdwpserver, Instance *jthread, JdwpClient *cli
     jdwp_event_put_to(client, req);
 }
 
-static void send_class_prepare(JdwpServer *jdwpserver, Runtime *runtime, JClass *clazz, EventSet *set, Utf8String *str) {
-    JdwpPacket *req = jdwppacket_create();
-    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
-    jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
-    jdwppacket_write_byte(req, set->suspendPolicy);
-    jdwppacket_write_int(req, 1);
-    jdwppacket_write_byte(req, set->eventKind);
-    jdwppacket_write_int(req, set->requestId);
-    jdwppacket_write_refer(req, runtime ? runtime->thrd_info->jthread : NULL);
-    jdwppacket_write_byte(req, getClassType(clazz));
-    jdwppacket_write_refer(req, clazz);
-    jdwppacket_write_utf(req, str);
-    jdwppacket_write_int(req, getClassStatus(clazz));
-    jdwp_event_put_to(set->client, req);
-    //jvm_printf("[JDWP]class prepare: %s\n", utf8_cstr(str));
+// A debugger may request several events at one location. Build one packet
+// per client under event_sets_lock and arm its strongest policy only once.
+static JdwpPacket *jdwp_append_event(JdwpClient **head, EventSet *set, Instance *thread) {
+    JdwpClient *client = set->client;
+    if (!client->composite) {
+        client->next_event = *head;
+        *head = client;
+        client->composite = jdwppacket_create();
+        jdwppacket_set_id(client->composite, ATOMIC_INC(&client->jdwpserver->jdwp_eventset_commandid));
+        jdwppacket_set_cmd(client->composite, JDWP_CMD_Event_Composite);
+        client->policy_pos = client->composite->writePos;
+        jdwppacket_write_byte(client->composite, 0);
+        jdwppacket_write_int(client->composite, 0);
+        client->event_count = 0;
+        client->policy = JDWP_SUSPENDPOLICY_NONE;
+    }
+    if (client->policy < set->suspendPolicy) client->policy = set->suspendPolicy;
+    client->event_count++;
+    JdwpPacket *packet = client->composite;
+    jdwppacket_write_byte(packet, set->eventKind);
+    jdwppacket_write_int(packet, set->requestId);
+    jdwppacket_write_refer(packet, thread);
+    return packet;
 }
 
-void event_on_class_prepare(JdwpServer *jdwpserver, Runtime *runtime, JClass *clazz) {
-    //post event
-    if (jdwpserver) {
-        Utf8String *str = utf8_create();
-        getClassSignature(clazz, str);
-
-
-        mtx_lock(&jdwpserver->event_sets_lock);
-        Pair *pair = (Pair *) jdwpserver->event_sets->ptr;
-        Pair *end = pair + jdwpserver->event_sets->count;
-        for (; pair < end; pair++) {
-            EventSet *set = (EventSet *) pair->right;
-            if (set->eventKind == JDWP_EVENTKIND_CLASS_PREPARE) {
-                if (set->modifiers > 0) {
-                    s32 i;
-                    for (i = 0; i < set->modifiers; i++) {
-                        s32 classNameMatch = 0;
-                        EventSetMod *mod = &set->mods[i];
-                        if (5 == mod->mod_type) {
-                            Utf8String *cpattern = set->mods[i].classPattern;
-                            s32 starPos = utf8_indexof_c(cpattern, "*");
-                            if (starPos < 0) {
-                                classNameMatch = utf8_equals(set->mods[i].classPattern, clazz->name);
-                            } else {
-                                Utf8String *prefix = utf8_create_part(cpattern, 0, starPos);
-                                classNameMatch = utf8_indexof(clazz->name, prefix) >= 0;
-                            }
-                            if (classNameMatch) {
-                                //arm the suspend before the packet is queued
-                                jdwp_apply_suspend_policy(jdwpserver, set->suspendPolicy, runtime);
-                                send_class_prepare(jdwpserver, runtime, clazz, set, str);
-                            }
-                        }
-                    }
-                } else {
-                    jdwp_apply_suspend_policy(jdwpserver, set->suspendPolicy, runtime);
-                    send_class_prepare(jdwpserver, runtime, clazz, set, str);
-                }
-            }
-        }
-        utf8_destroy(str);
-        mtx_unlock(&jdwpserver->event_sets_lock);
+static void jdwp_flush_events(JdwpClient *head, Runtime *runtime) {
+    while (head) {
+        JdwpClient *client = head;
+        head = client->next_event;
+        JdwpPacket *packet = client->composite;
+        client->composite = NULL;
+        s32 end = packet->writePos;
+        packet->writePos = client->policy_pos;
+        jdwppacket_write_byte(packet, client->policy);
+        jdwppacket_write_int(packet, client->event_count);
+        packet->writePos = end;
+        jdwp_apply_suspend_policy(client, client->policy, runtime);
+        jdwp_event_put_to(client, packet);
     }
+}
+
+static s32 jdwp_class_matches(Utf8String *name, Utf8String *pattern) {
+    s32 n = pattern->length;
+    if (n && pattern->data[0] == '*') {
+        n--;
+        return name->length >= n && !memcmp(name->data + name->length - n, pattern->data + 1, n);
+    }
+    if (n && pattern->data[n - 1] == '*') {
+        n--;
+        return name->length >= n && !memcmp(name->data, pattern->data, n);
+    }
+    return utf8_equals(name, pattern);
+}
+
+static s32 jdwp_matches(EventSet *set, Instance *thread, JClass *clazz) {
+    if (set->exhausted) return 0;
+    for (s32 i = 0; i < set->modifiers; i++) {
+        EventSetMod *m = &set->mods[i];
+        switch (m->mod_type) {
+            case 3: case 10: if (m->thread != thread) return 0; break;
+            case 5: if (!jdwp_class_matches(clazz->name, m->classPattern)) return 0; break;
+            case 6: if (jdwp_class_matches(clazz->name, m->classPattern)) return 0; break;
+        }
+    }
+    return 1;
+}
+
+// Consume the count only after all location, thread and class filters match.
+static s32 jdwp_count_matches(EventSet *set) {
+    for (s32 i = 0; i < set->modifiers; i++) {
+        EventSetMod *m = &set->mods[i];
+        if (m->mod_type == 1) {
+            if (--m->count > 0) return 0;
+            set->exhausted = 1;
+        }
+    }
+    return 1;
+}
+
+void event_on_class_prepare(JdwpServer *srv, Runtime *runtime, JClass *clazz) {
+    if (!srv) return;
+    Instance *thread = runtime ? runtime->thrd_info->jthread : NULL;
+    JdwpClient *events = NULL;
+    mtx_lock(&srv->event_sets_lock);
+    for (s32 i = 0; i < srv->event_sets->count; i++) {
+        EventSet *set = srv->event_sets->ptr[i].right;
+        if (set->eventKind != JDWP_EVENTKIND_CLASS_PREPARE ||
+            !jdwp_matches(set, thread, clazz) || !jdwp_count_matches(set)) continue;
+        JdwpPacket *packet = jdwp_append_event(&events, set, thread);
+        jdwppacket_write_byte(packet, getClassType(clazz));
+        jdwppacket_write_refer(packet, clazz);
+        Utf8String *sig = utf8_create();
+        getClassSignature(clazz, sig);
+        jdwppacket_write_utf(packet, sig);
+        utf8_destroy(sig);
+        jdwppacket_write_int(packet, getClassStatus(clazz));
+    }
+    jdwp_flush_events(events, runtime);
+    mtx_unlock(&srv->event_sets_lock);
 }
 
 void event_on_class_unload(JdwpServer *jdwpserver, JClass *clazz) {
@@ -1447,7 +1437,7 @@ void event_on_class_unload(JdwpServer *jdwpserver, JClass *clazz) {
             EventSet *set = (EventSet *) pair->right;
             if (set->eventKind == JDWP_EVENTKIND_CLASS_UNLOAD) {
                 JdwpPacket *req = jdwppacket_create();
-                jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
+                jdwppacket_set_id(req, ATOMIC_INC(&jdwpserver->jdwp_eventset_commandid));
                 jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
                 jdwppacket_write_byte(req, set->suspendPolicy);
                 jdwppacket_write_int(req, 1);
@@ -1465,7 +1455,7 @@ void event_on_class_unload(JdwpServer *jdwpserver, JClass *clazz) {
 
 void event_on_vmdeath(JdwpServer *jdwpserver) {
     JdwpPacket *req = jdwppacket_create();
-    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
+    jdwppacket_set_id(req, ATOMIC_INC(&jdwpserver->jdwp_eventset_commandid));
     jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
     jdwppacket_write_byte(req, JDWP_SUSPENDPOLICY_NONE);
     jdwppacket_write_int(req, 1); //event count
@@ -1476,7 +1466,7 @@ void event_on_vmdeath(JdwpServer *jdwpserver) {
 
 void event_on_thread_start(JdwpServer *jdwpserver, Instance *jthread) {
     JdwpPacket *req = jdwppacket_create();
-    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
+    jdwppacket_set_id(req, ATOMIC_INC(&jdwpserver->jdwp_eventset_commandid));
     jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
     jdwppacket_write_byte(req, JDWP_SUSPENDPOLICY_NONE);
     jdwppacket_write_int(req, 1); //event count
@@ -1488,7 +1478,7 @@ void event_on_thread_start(JdwpServer *jdwpserver, Instance *jthread) {
 
 void event_on_thread_death(JdwpServer *jdwpserver, Instance *jthread) {
     JdwpPacket *req = jdwppacket_create();
-    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
+    jdwppacket_set_id(req, ATOMIC_INC(&jdwpserver->jdwp_eventset_commandid));
     jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
     jdwppacket_write_byte(req, JDWP_SUSPENDPOLICY_NONE);
     jdwppacket_write_int(req, 1); //event count
@@ -1498,161 +1488,157 @@ void event_on_thread_death(JdwpServer *jdwpserver, Instance *jthread) {
     jdwp_packet_put(jdwpserver, req);
 }
 
-void event_on_breakpoint(JdwpServer *jdwpserver, Runtime *breakpoint_runtime) {
-    EventInfo ei;
-    ei.eventKind = JDWP_EVENTKIND_BREAKPOINT;
-    ei.thread = breakpoint_runtime->thrd_info->jthread;
-    ei.loc.typeTag = getClassType(breakpoint_runtime->clazz);
-    ei.loc.classID = breakpoint_runtime->clazz;
-    ei.loc.methodID = breakpoint_runtime->method;
-    ei.loc.execIndex = (u64) (intptr_t) breakpoint_runtime->pc - (u64) (intptr_t) breakpoint_runtime->method->converted_code->code;
+static EventSetMod *jdwp_modifier(EventSet *set, u8 kind) {
+    for (s32 i = 0; i < set->modifiers; i++) {
+        if (set->mods[i].mod_type == kind) return &set->mods[i];
+    }
+    return NULL;
+}
 
+static void jdwp_step_origin(EventSet *set, Runtime *r) {
+    set->start_depth = getRuntimeDepth(r);
+    set->start_method = r->method;
+    CodeAttribute *ca = r->method->converted_code;
+    set->start_line = ca ? getLineNumByIndex(ca, (s32) (r->pc - ca->code)) : -1;
+}
 
-    mtx_lock(&jdwpserver->event_sets_lock);
-    Pair *pair = (Pair *) jdwpserver->event_sets->ptr;
-    Pair *end = pair + jdwpserver->event_sets->count;
-    for (; pair < end; pair++) {
-        EventSet *set = (EventSet *) pair->right;
-        s32 i;
-        for (i = 0; i < set->modifiers; i++) {
-            EventSetMod *mod = &set->mods[i];
+static s32 jdwp_step_matches(EventSet *set, Runtime *r, s32 returning) {
+    EventSetMod *m = jdwp_modifier(set, 10);
+    s32 depth = getRuntimeDepth(r) - returning;
+    if (depth < set->start_depth) return 1;
+    if (m->depth == JDWP_STEPDEPTH_OUT) return 0;
+    if (depth > set->start_depth) return m->depth == JDWP_STEPDEPTH_INTO;
+    if (m->size == JDWP_STEPSIZE_MIN || r->method != set->start_method || set->start_line < 0) return 1;
+    CodeAttribute *ca = r->method->converted_code;
+    return getLineNumByIndex(ca, (s32) (r->pc - ca->code)) != set->start_line;
+}
 
-            if (7 == mod->mod_type) {
-                if (location_equals(&mod->loc, &ei.loc)) {
-                    JdwpPacket *req = jdwppacket_create();
-                    jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
-                    jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
-                    jdwppacket_write_byte(req, set->suspendPolicy);
-                    jdwppacket_write_int(req, 1);
-                    jdwppacket_write_byte(req, set->eventKind);
-                    jdwppacket_write_int(req, set->requestId);
-                    jdwppacket_write_refer(req, ei.thread);
-                    writeLocation(req, &ei.loc);
-                    //arm the suspend BEFORE queueing: the dispatcher may
-                    //deliver within microseconds and the debugger would
-                    //query a thread whose suspend count is not armed yet
-                    jdwp_apply_suspend_policy(jdwpserver, set->suspendPolicy, breakpoint_runtime);
-                    jdwp_event_put_to(set->client, req);
+static Location jdwp_location(Runtime *r) {
+    Location loc;
+    loc.typeTag = getClassType(r->clazz);
+    loc.classID = r->clazz;
+    loc.methodID = r->method;
+    loc.execIndex = r->pc - r->method->converted_code->code;
+    return loc;
+}
+
+void jdwp_check_location_events(Runtime *r, s32 returning) {
+    JdwpServer *srv = r->jvm->jdwpserver;
+    if (!srv || srv->invoking || !r->method || !r->method->converted_code) return;
+    Instance *thread = r->thrd_info->jthread;
+    Location loc = jdwp_location(r);
+    JdwpClient *events = NULL;
+    mtx_lock(&srv->event_sets_lock);
+    if (r->jdwp_bp_skip_pc != r->pc) r->jdwp_bp_skip_pc = NULL;
+    s32 bp = !returning && !r->jdwp_bp_skip_pc && pairlist_getl(r->method->breakpoint, (intptr_t) loc.execIndex);
+    JdwpStep *step = r->thrd_info->jdwp_step;
+    if (bp || step->active) {
+        for (s32 i = 0; i < srv->event_sets->count; i++) {
+            EventSet *set = srv->event_sets->ptr[i].right;
+            if (set->eventKind == JDWP_EVENTKIND_BREAKPOINT) {
+                if (!bp || !location_equals(&jdwp_modifier(set, 7)->loc, &loc) ||
+                    !jdwp_matches(set, thread, r->clazz) || !jdwp_count_matches(set)) continue;
+                r->jdwp_bp_skip_pc = r->pc;
+            } else if (set->eventKind == JDWP_EVENTKIND_SINGLE_STEP) {
+                if (!jdwp_matches(set, thread, r->clazz) || !jdwp_step_matches(set, r, returning)) continue;
+                jdwp_step_origin(set, r);
+                if (!jdwp_count_matches(set)) continue;
+                if (set->exhausted) ATOMIC_STORE_RELEASE32(&step->active, step->active - 1);
+            } else continue;
+            writeLocation(jdwp_append_event(&events, set, thread), &loc);
+        }
+        jdwp_flush_events(events, r);
+    }
+    mtx_unlock(&srv->event_sets_lock);
+}
+
+// Inspect the handlers without resolving classes: loading Java code while
+// reporting a throw can itself throw or change the operand stack.
+static Location jdwp_catch_location(Runtime *r, Instance *exception) {
+    Location none = {0};
+    for (; r && r->method; r = r->parent) {
+        CodeAttribute *ca = r->method->converted_code;
+        if (!ca || !r->pc) continue;
+        s32 pc = (s32) (r->pc - ca->code);
+        for (s32 i = 0; i < ca->exception_table_length; i++) {
+            ExceptionTable *handler = &ca->exception_table[i];
+            if (pc < handler->start_pc || pc >= handler->end_pc) continue;
+            if (handler->catch_type) {
+                ConstantClassRef *ref = class_get_constant_classref(r->clazz, handler->catch_type);
+                JClass *caught = ATOMIC_LOAD_ACQUIRE_PTR(&ref->clazz);
+                if (caught) {
+                    if (!instance_of(exception, caught)) continue;
+                } else {
+                    // Every legal catch type is a superclass of the throwable.
+                    JClass *type = exception->mb.clazz;
+                    while (type && !utf8_equals(type->name, ref->name)) type = type->superclass;
+                    if (!type) continue;
                 }
             }
+            Location loc = jdwp_location(r);
+            loc.execIndex = handler->handler_pc;
+            return loc;
         }
     }
-    mtx_unlock(&jdwpserver->event_sets_lock);
+    return none;
 }
 
-void event_on_debug_step(JdwpServer *jdwpserver, Runtime *step_runtime) {
-    EventInfo ei;
-    ei.eventKind = JDWP_EVENTKIND_SINGLE_STEP;
-    ei.thread = step_runtime->thrd_info->jthread;
-    ei.loc.typeTag = getClassType(step_runtime->clazz);
-    ei.loc.classID = step_runtime->clazz;
-    ei.loc.methodID = step_runtime->method;
-    ei.loc.execIndex = (u64) (intptr_t) step_runtime->pc - (u64) (intptr_t) step_runtime->method->converted_code->code;
-
-    mtx_lock(&jdwpserver->event_sets_lock);
-    Pair *pair = (Pair *) jdwpserver->event_sets->ptr;
-    Pair *end = pair + jdwpserver->event_sets->count;
-    for (; pair < end; pair++) {
-        EventSet *set = (EventSet *) pair->right;
-        s32 i;
-        for (i = 0; i < set->modifiers; i++) {
-            EventSetMod *mod = &set->mods[i];
-            if (10 == mod->mod_type) {
-                JdwpPacket *req = jdwppacket_create();
-                jdwppacket_set_id(req, jdwpserver->jdwp_eventset_commandid++);
-                jdwppacket_set_cmd(req, JDWP_CMD_Event_Composite);
-                jdwppacket_write_byte(req, set->suspendPolicy);
-                jdwppacket_write_int(req, 1);
-                jdwppacket_write_byte(req, set->eventKind);
-                jdwppacket_write_int(req, set->requestId);
-                jdwppacket_write_refer(req, ei.thread);
-                writeLocation(req, &ei.loc);
-                //apply the suspend policy BEFORE the packet is queued: the
-                //dispatcher may deliver the event within microseconds and the
-                //debugger would otherwise query a thread whose suspend count
-                //is not armed yet (IncompatibleThreadStateException)
-                jdwp_apply_suspend_policy(jdwpserver, set->suspendPolicy, step_runtime);
-                jdwp_event_put_to(set->client, req);
-            }
+void jdwp_on_exception(Runtime *r, Instance *exception) {
+    JdwpServer *srv = r->jvm->jdwpserver;
+    if (!exception || !srv || srv->invoking || !ATOMIC_LOAD_ACQUIRE32(&srv->exception_requests)) return;
+    Instance *thread = r->thrd_info->jthread;
+    Location loc = jdwp_location(r);
+    Location handler = jdwp_catch_location(r, exception);
+    JdwpClient *events = NULL;
+    mtx_lock(&srv->event_sets_lock);
+    for (s32 i = 0; i < srv->event_sets->count; i++) {
+        EventSet *set = srv->event_sets->ptr[i].right;
+        if (set->eventKind != JDWP_EVENTKIND_EXCEPTION || !jdwp_matches(set, thread, r->clazz)) continue;
+        EventSetMod *m = jdwp_modifier(set, 8);
+        if (m && !(handler.methodID ? m->caught : m->uncaught)) continue;
+        if (m && m->exceptionOrNull) {
+            // Only dereference live classes from the thrown object's hierarchy.
+            JClass *type = exception->mb.clazz;
+            while (type && type != m->exceptionOrNull) type = type->superclass;
+            if (!type) continue;
         }
+        if (!jdwp_count_matches(set)) continue;
+        JdwpPacket *packet = jdwp_append_event(&events, set, thread);
+        writeLocation(packet, &loc);
+        jdwppacket_write_byte(packet, JDWP_TAG_OBJECT);
+        jdwppacket_write_refer(packet, exception);
+        writeLocation(packet, &handler);
     }
-    mtx_unlock(&jdwpserver->event_sets_lock);
+    jdwp_flush_events(events, r);
+    mtx_unlock(&srv->event_sets_lock);
+    if (events) check_suspend_and_pause(r);
 }
 
-s32 jdwp_set_breakpoint(JdwpServer *jdwpserver, s32 setOrClear, JClass *clazz, MethodInfo *methodInfo, s64 execIndex) {
-    if (!is_class_exists(jdwpserver->jvm, clazz)) {
-        return JDWP_ERROR_INVALID_CLASS;
-    }
-    methodInfo = jdwp_find_method_id(clazz, methodInfo);
-    if (!methodInfo) {
-        return JDWP_ERROR_INVALID_METHODID;
-    }
-    if (!methodInfo->breakpoint) {
-        methodInfo->breakpoint = pairlist_create(4);
-    }
-    if (methodInfo->converted_code) {
-        if (setOrClear) {
-            pairlist_putl(methodInfo->breakpoint, (intptr_t) execIndex, 1);
-            return JDWP_ERROR_NONE;
-        } else {
-            pairlist_removel(methodInfo->breakpoint, (intptr_t) execIndex);
-            if (methodInfo->breakpoint->count == 0) {
-                pairlist_destroy(methodInfo->breakpoint);
-                methodInfo->breakpoint = NULL;
-            }
-            return JDWP_ERROR_NONE;
+// Keep a reference count per BCI so clearing one request cannot disable
+// another debugger's breakpoint at the same location.
+static s16 jdwp_breakpoint(JdwpServer *srv, Location *loc, s32 add) {
+    JClass *clazz = loc->classID;
+    if (!is_class_exists(srv->jvm, clazz)) return JDWP_ERROR_INVALID_CLASS;
+    MethodInfo *method = jdwp_find_method_id(clazz, loc->methodID);
+    if (!method) return JDWP_ERROR_INVALID_METHODID;
+    if (!method->converted_code || loc->execIndex < 0 || loc->execIndex >= method->converted_code->code_length)
+        return JDWP_ERROR_INVALID_LOCATION;
+    intptr_t pc = (intptr_t) loc->execIndex;
+    Pairlist *points = method->breakpoint;
+    intptr_t count = pairlist_getl(points, pc);
+    if (add) {
+        if (!points) points = pairlist_create(4);
+        if (pairlist_putl(points, pc, count + 1) < 0) return JDWP_ERROR_OUT_OF_MEMORY;
+        ATOMIC_STORE_RELEASE_PTR(&method->breakpoint, points);
+    } else if (count > 1) {
+        pairlist_putl(points, pc, count - 1);
+    } else if (points) {
+        pairlist_removel(points, pc);
+        if (!points->count) {
+            ATOMIC_STORE_RELEASE_PTR(&method->breakpoint, NULL);
+            pairlist_destroy(points);
         }
     }
-
-    return JDWP_ERROR_INVALID_LOCATION;
-}
-
-
-s32 jdwp_set_debug_step(JdwpServer *jdwpserver, s32 setOrClear, Instance *jthread, s32 size, s32 depth) {
-    Runtime *r = jthread_get_stackframe_value(jdwpserver->jvm, jthread);
-    if (!r) return JDWP_ERROR_INVALID_THREAD;
-
-    Runtime *last = getLastSon(r);
-    JdwpStep *step = r->thrd_info->jdwp_step;
-
-    if (setOrClear) {
-        step->active = 1;
-        step->target_thread = jthread; // Bind to specific thread
-        step->start_method = last->method;
-        step->start_depth = getRuntimeDepth(r->thrd_info->top_runtime);
-        if (step->start_depth > 1) {
-            s32 debug = 1;
-        }
-
-        // Get current line number
-        if (last->method->converted_code) {
-            step->start_line_no = getLineNumByIndex(last->method->converted_code,
-                                                    (s32) (last->pc - last->method->converted_code->code));
-        } else {
-            step->start_line_no = -1;
-        }
-
-        // Set step type based on depth parameter
-        if (depth == JDWP_STEPDEPTH_INTO) {
-            step->step_type = NEXT_TYPE_INTO;
-        } else if (depth == JDWP_STEPDEPTH_OUT || (last->method && last->method->is_native)) {
-            step->step_type = NEXT_TYPE_OUT;
-        } else {
-            if (size == JDWP_STEPSIZE_LINE) {
-                step->step_type = NEXT_TYPE_OVER;
-            } else {
-                step->step_type = NEXT_TYPE_SINGLE;
-            }
-        }
-
-        // Reset bytecode counter for single instruction stepping
-        step->bytecode_count = 0;
-    } else {
-        // Clear stepping
-        step->active = 0;
-        step->target_thread = NULL;
-    }
-
     return JDWP_ERROR_NONE;
 }
 
@@ -1728,197 +1714,66 @@ void jdwp_eventset_destroy(EventSet *set) {
     jvm_free(set);
 }
 
-s16 jdwp_eventset_set(JdwpServer *jdwpserver, EventSet *set) {
-    s16 ret = JDWP_ERROR_NONE;
-    if (set) {
-        switch (set->eventKind) {
-            case JDWP_EVENTKIND_VM_DISCONNECTED: {
-                break;
-            }
-            case JDWP_EVENTKIND_VM_START: {
-                break;
-            }
-            case JDWP_EVENTKIND_THREAD_DEATH: {
-                break;
-            }
-            case JDWP_EVENTKIND_SINGLE_STEP: {
-                s32 i;
-                for (i = 0; i < set->modifiers; i++) {
-                    EventSetMod *mod = &set->mods[i];
-                    if (10 == mod->mod_type) {
-                        jdwp_set_debug_step(jdwpserver, JDWP_EVENTSET_SET, mod->thread, mod->size, mod->depth);
-                    }
-                }
-                break;
-            }
-            case JDWP_EVENTKIND_BREAKPOINT: {
-                s32 i;
-                for (i = 0; i < set->modifiers; i++) {
-                    EventSetMod *mod = &set->mods[i];
-                    if (mod->mod_type == 7) {
-                        ret = jdwp_set_breakpoint(jdwpserver, JDWP_EVENTSET_SET, mod->loc.classID, mod->loc.methodID, mod->loc.execIndex);
-                    }
-                }
-                break;
-            }
-            case JDWP_EVENTKIND_FRAME_POP: {
-                break;
-            }
-            case JDWP_EVENTKIND_EXCEPTION: {
-                break;
-            }
-            case JDWP_EVENTKIND_USER_DEFINED: {
-                break;
-            }
-            case JDWP_EVENTKIND_THREAD_START: {
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_PREPARE: {
-                HashtableIterator hti;
-                hashtable_iterate(jdwpserver->jvm->boot_classloader->classes, &hti);
-                for (; hashtable_iter_has_more(&hti);) {
-                    Utf8String *k = hashtable_iter_next_key(&hti);
-                    JClass *cl = hashtable_get(jdwpserver->jvm->boot_classloader->classes, k);
-
-                    //event_on_class_prepare(jdwpserver, NULL, cl);
-                }
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_UNLOAD: {
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_LOAD: {
-                break;
-            }
-            case JDWP_EVENTKIND_FIELD_ACCESS: {
-                break;
-            }
-            case JDWP_EVENTKIND_FIELD_MODIFICATION: {
-                break;
-            }
-            case JDWP_EVENTKIND_EXCEPTION_CATCH: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_ENTRY: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_EXIT: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_EXIT_WITH_RETURN_VALUE: {
-                break;
-            }
-            case JDWP_EVENTKIND_VM_DEATH: {
-                break;
-            }
-            default: {
-                break;
-            }
-        }
+// Registration and probe changes are published together under event_sets_lock.
+static s16 jdwp_eventset_set(JdwpServer *srv, EventSet *set) {
+    EventSetMod *count = jdwp_modifier(set, 1);
+    if (count && count->count <= 0) return JDWP_ERROR_INVALID_COUNT;
+    if (set->suspendPolicy > JDWP_SUSPENDPOLICY_ALL) return JDWP_ERROR_ILLEGAL_ARGUMENT;
+    if (set->eventKind == JDWP_EVENTKIND_EXCEPTION) {
+        EventSetMod *filter = jdwp_modifier(set, 8);
+        if (filter && filter->exceptionOrNull && !is_class_exists(srv->jvm, filter->exceptionOrNull))
+            return JDWP_ERROR_INVALID_CLASS;
+        ATOMIC_STORE_RELEASE32(&srv->exception_requests, srv->exception_requests + 1);
     }
-    return ret;
+    if (set->eventKind == JDWP_EVENTKIND_BREAKPOINT) {
+        EventSetMod *m = jdwp_modifier(set, 7);
+        if (!m) return JDWP_ERROR_INVALID_LOCATION;
+        return jdwp_breakpoint(srv, &m->loc, 1);
+    }
+    if (set->eventKind == JDWP_EVENTKIND_SINGLE_STEP) {
+        EventSetMod *m = jdwp_modifier(set, 10);
+        if (!m || m->depth < 0 || m->depth > JDWP_STEPDEPTH_OUT ||
+            m->size < 0 || m->size > JDWP_STEPSIZE_LINE) return JDWP_ERROR_ILLEGAL_ARGUMENT;
+        Runtime *r;
+        s16 err = jdwp_validate_suspended_thread(srv, m->thread, &r);
+        if (err) return err;
+        Runtime *last = getLastSon(r);
+        if (!last || !last->method) return JDWP_ERROR_NO_MORE_FRAMES;
+        for (s32 i = 0; i < srv->event_sets->count; i++) {
+            EventSet *other = srv->event_sets->ptr[i].right;
+            if (other->client == set->client && other->eventKind == JDWP_EVENTKIND_SINGLE_STEP &&
+                !other->exhausted && jdwp_modifier(other, 10)->thread == m->thread) return JDWP_ERROR_DUPLICATE;
+        }
+        jdwp_step_origin(set, last);
+        JdwpStep *step = r->thrd_info->jdwp_step;
+        ATOMIC_STORE_RELEASE32(&step->active, step->active + 1);
+    }
+    return JDWP_ERROR_NONE;
 }
 
-s16 jdwp_eventset_clear(JdwpServer *jdwpserver, s32 id) {
-    s16 ret = JDWP_ERROR_NONE;
-
-    EventSet *set = jdwp_eventset_get(jdwpserver, id);
-    if (set) {
-        switch (set->eventKind) {
-            case JDWP_EVENTKIND_VM_DISCONNECTED: {
-                break;
-            }
-            case JDWP_EVENTKIND_VM_START: {
-                break;
-            }
-            case JDWP_EVENTKIND_THREAD_DEATH: {
-                break;
-            }
-            case JDWP_EVENTKIND_SINGLE_STEP: {
-                s32 i;
-                for (i = 0; i < set->modifiers; i++) {
-                    EventSetMod *mod = &set->mods[i];
-                    if (10 == mod->mod_type) {
-                        jdwp_set_debug_step(jdwpserver, JDWP_EVENTSET_CLEAR, mod->thread, mod->size, mod->depth);
-                    }
-                }
-                break;
-            }
-            case JDWP_EVENTKIND_BREAKPOINT: {
-                s32 i;
-                for (i = 0; i < set->modifiers; i++) {
-                    EventSetMod *mod = &set->mods[i];
-                    if (7 == mod->mod_type) {
-                        //maybe class has unloaded
-                        ret = jdwp_set_breakpoint(jdwpserver, JDWP_EVENTSET_CLEAR, mod->loc.classID, mod->loc.methodID, mod->loc.execIndex);
-                    }
-                }
-                break;
-            }
-            case JDWP_EVENTKIND_FRAME_POP: {
-                break;
-            }
-            case JDWP_EVENTKIND_EXCEPTION: {
-                break;
-            }
-            case JDWP_EVENTKIND_USER_DEFINED: {
-                break;
-            }
-            case JDWP_EVENTKIND_THREAD_START: {
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_PREPARE: {
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_UNLOAD: {
-                break;
-            }
-            case JDWP_EVENTKIND_CLASS_LOAD: {
-                break;
-            }
-            case JDWP_EVENTKIND_FIELD_ACCESS: {
-                break;
-            }
-            case JDWP_EVENTKIND_FIELD_MODIFICATION: {
-                break;
-            }
-            case JDWP_EVENTKIND_EXCEPTION_CATCH: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_ENTRY: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_EXIT: {
-                break;
-            }
-            case JDWP_EVENTKIND_METHOD_EXIT_WITH_RETURN_VALUE: {
-                break;
-            }
-            case JDWP_EVENTKIND_VM_DEATH: {
-                break;
-            }
-            default: {
-                break;
-            }
+static void jdwp_eventset_clear(JdwpServer *srv, EventSet *set) {
+    if (set->eventKind == JDWP_EVENTKIND_EXCEPTION) {
+        ATOMIC_STORE_RELEASE32(&srv->exception_requests, srv->exception_requests - 1);
+    } else if (set->eventKind == JDWP_EVENTKIND_BREAKPOINT) {
+        jdwp_breakpoint(srv, &jdwp_modifier(set, 7)->loc, 0);
+    } else if (set->eventKind == JDWP_EVENTKIND_SINGLE_STEP && !set->exhausted) {
+        Runtime *r = find_jthread_from_threadlist(srv->jvm, jdwp_modifier(set, 10)->thread);
+        if (r) {
+            JdwpStep *step = r->thrd_info->jdwp_step;
+            if (step->active) ATOMIC_STORE_RELEASE32(&step->active, step->active - 1);
         }
     }
-    jdwp_eventset_remove(jdwpserver, id);
+    pairlist_removel(srv->event_sets, set->requestId);
     jdwp_eventset_destroy(set);
-    return ret;
 }
 
-void jdwp_eventset_remove_on_client_close(JdwpServer *jdwpserver, JdwpClient *client) {
-    mtx_lock(&jdwpserver->event_sets_lock);
-    s32 i;
-    for (i = 0; i < jdwpserver->event_sets->count; i++) {
-        Pair pair = pairlist_get_pair(jdwpserver->event_sets, i);
-        EventSet *set = (EventSet *) pair.right;
-        if (set->client == client) {
-            jdwp_eventset_clear(jdwpserver, set->requestId); //here is removed the event in jdwpserver->event_sets
-            i--;
-        }
+static void jdwp_clear_requests(JdwpServer *srv, JdwpClient *client, s32 kind) {
+    mtx_lock(&srv->event_sets_lock);
+    for (s32 i = srv->event_sets->count - 1; i >= 0; --i) {
+        EventSet *set = srv->event_sets->ptr[i].right;
+        if (set->client == client && (!kind || set->eventKind == kind)) jdwp_eventset_clear(srv, set);
     }
-    mtx_unlock(&jdwpserver->event_sets_lock);
+    mtx_unlock(&srv->event_sets_lock);
 }
 
 s32 is_class_exists(MiniJVM *jvm, JClass *clazz) {
@@ -2299,13 +2154,9 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                 jdwppacket_write_utf(res, ustr);
                 jdwp_reply_put(client, res);
                 utf8_destroy(ustr);
-                while (!jvm->thread_list->length) {
-                    threadSleep(20);
-                }
-                Runtime *mainthread = (Runtime *) arraylist_get_value(jdwpserver->jvm->thread_list, 0);
-                //JDI attach waits for the VM_START event unconditionally;
-                //it must be sent even when suspend=n (policy NONE above).
-                event_on_vmstart(jdwpserver, mainthread->thrd_info->jthread, client);
+                // Defer VM_START until the startup thread exists. Do not
+                // block the dispatcher if a debugger connects during boot.
+                if (!client->vmstart_sent) client->vmstart_pending = 1;
                 break;
             }
             case JDWP_CMD_VirtualMachine_ClassesBySignature: {
@@ -2465,14 +2316,11 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                 jdwp_reply_put(client, res);
 
 
-                //this  is the first jdwp client command
-                //resume_all_thread();
-
                 break;
             }
             case JDWP_CMD_VirtualMachine_Suspend: {
                 //1.8
-                suspend_all_thread(jdwpserver->jvm);
+                jdwp_change_suspend(client, NULL, 1);
                 jdwppacket_set_err(res, JDWP_ERROR_NONE);
 
                 jdwp_reply_put(client, res);
@@ -2480,7 +2328,7 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
             }
             case JDWP_CMD_VirtualMachine_Resume: {
                 //1.9
-                resume_all_thread(jdwpserver->jvm);
+                jdwp_change_suspend(client, NULL, -1);
                 jdwppacket_set_err(res, JDWP_ERROR_NONE);
 
                 jdwp_reply_put(client, res);
@@ -3246,7 +3094,12 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                     }
                     CodeAttribute *ca = method->converted_code;
                     jdwppacket_set_err(res, JDWP_ERROR_NONE);
-                    s32 tablen = ca ? ca->local_var_table_length : 0;
+                    if (!ca || !ca->local_var_table) {
+                        jdwppacket_set_err(res, JDWP_ERROR_ABSENT_INFORMATION);
+                        jdwp_reply_put(client, res);
+                        break;
+                    }
+                    s32 tablen = ca->local_var_table_length;
                     jdwppacket_write_int(res, method->para_slots); //slot count
                     jdwppacket_write_int(res, tablen); // para count
                     s32 i;
@@ -3570,28 +3423,16 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                 break;
             }
             case JDWP_CMD_ThreadReference_Suspend: {
-                //11.2
                 Instance *jthread = jdwppacket_read_refer(req);
-                Runtime *r = find_jthread_from_threadlist(jdwpserver->jvm, jthread);
-                if (r) {
-                    jthread_suspend(r);
-                    jdwppacket_set_err(res, JDWP_ERROR_NONE);
-                } else {
-                    jdwppacket_set_err(res, JDWP_ERROR_INVALID_THREAD);
-                }
+                s32 ok = jthread && jdwp_change_suspend(client, jthread, 1);
+                jdwppacket_set_err(res, ok ? JDWP_ERROR_NONE : JDWP_ERROR_INVALID_THREAD);
                 jdwp_reply_put(client, res);
                 break;
             }
             case JDWP_CMD_ThreadReference_Resume: {
-                //11.3
                 Instance *jthread = jdwppacket_read_refer(req);
-                Runtime *r = find_jthread_from_threadlist(jdwpserver->jvm, jthread);
-                if (r) {
-                    if (r->thrd_info->suspend_count > 0)jthread_resume(r);;
-                    jdwppacket_set_err(res, JDWP_ERROR_NONE);
-                } else {
-                    jdwppacket_set_err(res, JDWP_ERROR_INVALID_THREAD);
-                }
+                s32 ok = jthread && jdwp_change_suspend(client, jthread, -1);
+                jdwppacket_set_err(res, ok ? JDWP_ERROR_NONE : JDWP_ERROR_INVALID_THREAD);
                 jdwp_reply_put(client, res);
                 break;
             }
@@ -3992,80 +3833,35 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
             case JDWP_CMD_EventRequest_Set: {
                 //15.1
                 EventSet *eventSet = jdwp_eventset_create(jdwpserver, client, req);
-                jdwp_eventset_put(jdwpserver, eventSet);
-                s16 ret = jdwp_eventset_set(jdwpserver, eventSet);
-
-
-                if (ret == JDWP_ERROR_NONE) {
-                    jdwppacket_set_err(res, JDWP_ERROR_NONE);
+                mtx_lock(&jdwpserver->event_sets_lock);
+                s16 err = jdwp_eventset_set(jdwpserver, eventSet);
+                if (err) {
+                    jdwp_eventset_destroy(eventSet);
+                } else if (pairlist_putl(jdwpserver->event_sets, eventSet->requestId, (intptr_t) eventSet) < 0) {
+                    jdwp_eventset_clear(jdwpserver, eventSet);
+                    err = JDWP_ERROR_OUT_OF_MEMORY;
                 } else {
-                    jdwppacket_set_err(res, ret);
+                    jdwppacket_write_int(res, eventSet->requestId);
                 }
-                jdwppacket_write_int(res, eventSet->requestId);
+                mtx_unlock(&jdwpserver->event_sets_lock);
+                jdwppacket_set_err(res, err);
                 jdwp_reply_put(client, res);
                 break;
-            } //
+            }
             case JDWP_CMD_EventRequest_Clear: {
-                //15.2
-                u8 eventKind = jdwppacket_read_byte(req);
-                s32 requestID = jdwppacket_read_int(req);
-                //jvm_printf("[JDWP]EventRequest_Clear:eventKind=%d, requestID=%d\n", eventKind, requestID);
-                jdwp_eventset_clear(jdwpserver, requestID);
-
-
+                u8 kind = jdwppacket_read_byte(req);
+                s32 id = jdwppacket_read_int(req);
+                mtx_lock(&jdwpserver->event_sets_lock);
+                EventSet *set = (EventSet *) pairlist_getl(jdwpserver->event_sets, id);
+                if (set && set->client == client && set->eventKind == kind) jdwp_eventset_clear(jdwpserver, set);
+                mtx_unlock(&jdwpserver->event_sets_lock);
                 jdwppacket_set_err(res, JDWP_ERROR_NONE);
                 jdwp_reply_put(client, res);
                 break;
             }
             case JDWP_CMD_EventRequest_ClearAllBreakpoints: {
-                //15.3 jdb's bare `clear` relies on this removing every breakpoint
+                jdwp_clear_requests(jdwpserver, client, JDWP_EVENTKIND_BREAKPOINT);
                 jdwppacket_set_err(res, JDWP_ERROR_NONE);
-                //drop breakpoint event sets first
-                {
-                    ArrayList *ids = arraylist_create(4);
-                    mtx_lock(&jdwpserver->event_sets_lock);
-                    {
-                        s32 i;
-                        for (i = 0; i < jdwpserver->event_sets->count; i++) {
-                            Pair pair = pairlist_get_pair(jdwpserver->event_sets, i);
-                            EventSet *set = (EventSet *) pair.right;
-                            if (set->eventKind == JDWP_EVENTKIND_BREAKPOINT) {
-                                arraylist_push_back(ids, pair.left);
-                            }
-                        }
-                    }
-                    mtx_unlock(&jdwpserver->event_sets_lock);
-                    s32 i;
-                    for (i = 0; i < ids->length; i++) {
-                        jdwp_eventset_clear(jdwpserver, (s32) (intptr_t) arraylist_get_value_unsafe(ids, i));
-                    }
-                    arraylist_destroy(ids);
-                }
-                //then strip breakpoints from every loaded method
-                {
-                    MiniJVM *jvm = jdwpserver->jvm;
-                    spin_lock(&jvm->lock_cloader);
-                    {
-                        s32 i;
-                        for (i = 0; i < jvm->classloaders->length; i++) {
-                            PeerClassLoader *pcl = arraylist_get_value_unsafe(jvm->classloaders, i);
-                            HashtableIterator hti;
-                            hashtable_iterate(pcl->classes, &hti);
-                            for (; hashtable_iter_has_more(&hti);) {
-                                JClass *cl = hashtable_iter_next_value(&hti);
-                                s32 j;
-                                for (j = 0; j < cl->methodPool.method_used; j++) {
-                                    MethodInfo *mi = &cl->methodPool.method[j];
-                                    if (mi->breakpoint) {
-                                        pairlist_destroy(mi->breakpoint);
-                                        mi->breakpoint = NULL;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    spin_unlock(&jvm->lock_cloader);
-                }
                 jdwp_reply_put(client, res);
                 break;
             }
@@ -4246,6 +4042,8 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
         jdwppacket_destroy(req);
         packetCount++;
     }
+    if (client->vmstart_pending && !client->closed && !client->close_after_flush)
+        event_on_vmstart(jdwpserver, client);
     return packetCount;
 }
 

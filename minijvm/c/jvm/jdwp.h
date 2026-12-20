@@ -267,9 +267,6 @@ enum {
 
 #define JDWP_HANDSHAKE  "JDWP-Handshake"
 
-#define JDWP_EVENTSET_SET 1
-#define JDWP_EVENTSET_CLEAR 0
-
 #define JDWP_PACKET_REQUEST 0
 #define JDWP_PACKET_RESPONSE 0x80
 
@@ -285,12 +282,6 @@ typedef struct _JdwpPacket {
     s32 _req_len;
     u8 _4len;
 } JdwpPacket;
-
-enum {
-    JDWP_MODE_LISTEN = 0x01,
-    JDWP_MODE_DISPATCH = 0x02,
-};
-
 
 typedef struct _JdwpConn {
     s32 sockfd;
@@ -346,7 +337,9 @@ typedef struct _EventSet {
     s32 requestId;
     c8 eventKind;
     c8 suspendPolicy;
-    c8 kindMod;
+    u8 exhausted;
+    MethodInfo *start_method;
+    s32 start_line, start_depth;
     s32 modifiers;
     EventSetMod *mods;
 } EventSet;
@@ -444,30 +437,10 @@ typedef struct _EventInfo {
     //
     //VM_DEATH
 } EventInfo;
-enum {
-    NEXT_TYPE_INTO,
-    NEXT_TYPE_OUT,
-    NEXT_TYPE_OVER,
-    NEXT_TYPE_SINGLE,
-};
+// Each debugger owns its own step origin in EventSet. The interpreter only
+// needs to know if this thread has any active step requests.
 struct _JdwpStep {
-    u8 active;
-    u8 step_type;  // NEXT_TYPE_INTO, NEXT_TYPE_OVER, NEXT_TYPE_OUT, NEXT_TYPE_SINGLE
-
-    // Target control information
-    __refer target_method;        // Target method for precise control
-    s32 target_line_no;          // Target line number (for STEP_OVER)
-    s32 target_bytecode_pos;     // Target bytecode position
-    s32 target_depth;            // Target call depth (for STEP_OUT)
-
-    // Current state when stepping started
-    __refer start_method;        // Method when stepping started
-    s32 start_line_no;          // Line number when stepping started
-    s32 start_depth;            // Call depth when stepping started
-
-    // Control flags
-    __refer target_thread;       // Target thread (only this thread's step events are valid)
-    s32 bytecode_count;         // For single instruction stepping
+    s32 active;
 };
 
 enum {
@@ -488,10 +461,6 @@ s32 jdwp_is_ignore_sync(JdwpServer *srv, Runtime *runtime);
 
 s32 jdwp_is_invoking(JdwpServer *srv);
 
-s32 jdwp_set_breakpoint(JdwpServer *jdwpserver, s32 setOrClear, JClass *clazz, MethodInfo *methodInfo, s64 execIndex);
-
-void event_on_breakpoint(JdwpServer *jdwpserver, Runtime *breakpoint_runtime);
-
 void event_on_class_prepare(JdwpServer *jdwpserver, Runtime *runtime, JClass *clazz);
 
 void event_on_class_unload(JdwpServer *jdwpserver, JClass *clazz);
@@ -500,23 +469,17 @@ void event_on_thread_death(JdwpServer *jdwpserver, Instance *jthread);
 
 void event_on_thread_start(JdwpServer *jdwpserver, Instance *jthread);
 
-void event_on_vmstart(JdwpServer *jdwpserver, Instance *jthread, JdwpClient *client);
+void jdwp_suspend_start(Runtime *runtime);
 
 void event_on_vmdeath(JdwpServer *jdwpserver);
 
-void jdwp_check_breakpoint(Runtime *runtime);
-
-void jdwp_check_debug_step(Runtime *runtime);
-
-void jdwp_check_debug_step_on_return(Runtime *runtime);
-
-void jdwp_apply_suspend_policy(JdwpServer *jdwpserver, u8 suspendPolicy, Runtime *event_thread);
+void jdwp_check_location_events(Runtime *runtime, s32 returning);
 
 void jdwp_event_put_to(JdwpClient *client, JdwpPacket *packet);
 
 s32 jdwp_client_count(JdwpServer *jdwpserver);
 
-s32 jdwp_has_active_stepping(JdwpServer *jdwpserver);
+void jdwp_on_exception(Runtime *runtime, Instance *exception);
 
 #ifdef __cplusplus
 }

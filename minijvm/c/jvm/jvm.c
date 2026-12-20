@@ -1031,7 +1031,7 @@ s32 jvm_init(MiniJVM *jvm, c8 *p_bootclasspath, c8 *p_classpath) {
     utf8_destroy(tmpstr);
 
     //启动调试器
-    jdwp_start_server(jvm);
+    s32 jdwp_status = jdwp_start_server(jvm);
 
     set_jvm_state(jvm, JVM_STATUS_RUNNING);
 
@@ -1096,7 +1096,7 @@ s32 jvm_init(MiniJVM *jvm, c8 *p_bootclasspath, c8 *p_classpath) {
 #endif
     jvm_printf("[INFO] jvm inited in %s mode\n", arch);
 #endif
-    return 0;
+    return jdwp_status;
 }
 
 void jvm_destroy(MiniJVM *jvm) {
@@ -1269,15 +1269,9 @@ s32 call_method(MiniJVM *jvm, c8 *p_classname, c8 *p_methodname, c8 *p_methoddes
             jvm_printf("\n[INFO]main thread start\n");
 #endif
             //调用主方法
-            if (jvm->jdwp_enable) {
-#if _JVM_DEBUG_LOG_LEVEL > 0
-                jvm_printf("[JDWP]jdwp listening (port:%d) ...\n", jvm->jdwp_port);
-#endif
-                if (jvm->jdwp_suspend_on_start) {
-                    jvm_printf("[JDWP]suspend on start, waitting for connect... \n");
-                    jthread_suspend(runtime);
-                }
-            } //jdwp 会启动调试器
+            if (jvm->jdwp_enable && jvm->jdwp_suspend_on_start) {
+                jdwp_suspend_start(runtime);
+            }
 
             runtime->method = NULL;
             runtime->clazz = clazz;

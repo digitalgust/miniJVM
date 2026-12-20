@@ -741,15 +741,9 @@ s32 execute_method_mode(MethodInfo *method, Runtime *pruntime, s32 jdwp_enabled)
                         stack->sp = sp;
 
                         if (!r->thrd_info->no_pause) {
-                            //breakpoint
-                            if (method->breakpoint) {
-                                jdwp_check_breakpoint(r);
-                            }
-                            //debug step
-                            if (r->thrd_info->jdwp_step->active) {
-                                //单步状态
-                                r->thrd_info->jdwp_step->bytecode_count++;
-                                jdwp_check_debug_step(r);
+                            if (ATOMIC_LOAD_ACQUIRE_PTR(&method->breakpoint) ||
+                                ATOMIC_LOAD_ACQUIRE32(&r->thrd_info->jdwp_step->active)) {
+                                jdwp_check_location_events(r, 0);
                             }
                         }
                         sp = stack->sp;
@@ -4117,6 +4111,12 @@ s32 execute_method_mode(MethodInfo *method, Runtime *pruntime, s32 jdwp_enabled)
                     // there is exception handle, but not error handle
 
                     ret = RUNTIME_STATUS_EXCEPTION;
+                    // Only the first frame of an unwind has an empty trace.
+                    // Stop before exception_handle changes the PC or discards locals.
+                    if (jdwp_enabled && ATOMIC_LOAD_ACQUIRE32(&vm->jdwp_clients) &&
+                        !r->thrd_info->stacktrack->length && !r->thrd_info->no_pause) {
+                        jdwp_on_exception(r, r->stack->sp[-1].rvalue);
+                    }
                     if (exception_handle(r->stack, r)) {
                         ret = RUNTIME_STATUS_NORMAL;
 
@@ -4237,7 +4237,10 @@ s32 execute_method_mode(MethodInfo *method, Runtime *pruntime, s32 jdwp_enabled)
     //lost and the debugger would wait forever. Complete it here instead.
     if (pruntime && pruntime->method == NULL
         && jdwp_enabled && ATOMIC_LOAD_ACQUIRE32(&r->jvm->jdwp_clients)) {
-        jdwp_check_debug_step_on_return(r);
+        if (ATOMIC_LOAD_ACQUIRE32(&r->thrd_info->jdwp_step->active)) {
+            jdwp_check_location_events(r, 1);
+            check_suspend_and_pause(r);
+        }
     }
     runtime_recycle_child_inl(r);
     pruntime->son = NULL; //must clear , required for getLastSon()

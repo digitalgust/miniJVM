@@ -95,6 +95,7 @@ int main(int argc, char **argv) {
     c8 *gc_backend = NULL; //NULL: auto (immix), or "immix"/"malloc"
     s32 jdwp_suspend_on_start = 0;
     s32 jdwp_port = JDWP_TCP_PORT;
+    char jdwp_host[256] = {0};
     s64 maxheap = MAX_HEAP_SIZE_DEFAULT;
     s64 max_vm_memory = 0;
     s32 ret;
@@ -224,26 +225,40 @@ int main(int argc, char **argv) {
                     s64 parsed = parse_memory_option(argv[i], 4);
                     if (parsed > 0) maxheap = parsed;
                     else jvm_printf("[WARN]invalid memory option: %s\n", argv[i]);
-                } else if (argv[i][1] == 'X' && argv[i][2] == 'r' && argv[i][3] == 'u' && argv[i][4] == 'n' && argv[i][
-                               5] == 'j' && argv[i][6] == 'd' && argv[i][7] == 'w' && argv[i][8] == 'p' && argv[i][9] ==
-                           ':') {
-                    //-Xrunjdwp:transport=dt_socket,server=y,suspend=n,address=5005
-                    s32 alen = strlen(argv[i]);
-                    Utf8String *jdwp_u = utf8_create_part_c(argv[i], 10, alen - 10);
+                } else if (!strncmp(argv[i], "-Xrunjdwp:", 10) || !strncmp(argv[i], "-agentlib:jdwp=", 15)) {
+                    s32 jdwp_invalid = 0;
+                    jdwp_enable = 0;
+                    Utf8String *jdwp_u = utf8_create_c(argv[i] + (argv[i][1] == 'X' ? 10 : 15));
                     s32 p = 0;
                     Utf8String *part_u = utf8_create();
                     for (;; p++) {
                         utf8_clear(part_u);
                         utf8_split_get_part(jdwp_u, ",", p, part_u);
-                        if (utf8_equals_c(part_u, "server=y")) {
-                            jdwp_enable = 1;
+                        if (utf8_equals_c(part_u, "server=y")) jdwp_enable = 1;
+                        if (utf8_indexof_c(part_u, "suspend=") == 0) {
+                            jdwp_suspend_on_start = utf8_equals_c(part_u, "suspend=y");
+                            if (!jdwp_suspend_on_start && !utf8_equals_c(part_u, "suspend=n")) jdwp_invalid = 1;
                         }
-                        if (utf8_equals_c(part_u, "suspend=y")) {
-                            jdwp_suspend_on_start = 1;
+                        if (utf8_indexof_c(part_u, "transport=") == 0 && !utf8_equals_c(part_u, "transport=dt_socket")) {
+                            jdwp_invalid = 1;
                         }
                         if (utf8_indexof_c(part_u, "address=") == 0) {
-                            utf8_substring(part_u, 8, part_u->length);
-                            jdwp_port = utf8_aton(part_u, 10);
+                            const char *address = utf8_cstr(part_u) + 8;
+                            const char *colon = strrchr(address, ':');
+                            const char *port = colon ? colon + 1 : address;
+                            if (colon) {
+                                size_t len = colon - address;
+                                if (!len || len >= sizeof(jdwp_host)) jdwp_invalid = 1;
+                                else {
+                                    memcpy(jdwp_host, address, len);
+                                    jdwp_host[len] = 0;
+                                    if (!strcmp(jdwp_host, "*")) jdwp_host[0] = 0;
+                                }
+                            }
+                            char *end;
+                            long value = strtol(port, &end, 10);
+                            if (*end || value < 1 || value > 65535 || strspn(port, "0123456789") != strlen(port)) jdwp_invalid = 1;
+                            else jdwp_port = (s32) value;
                         }
                         if (!part_u->length) {
                             break;
@@ -251,6 +266,11 @@ int main(int argc, char **argv) {
                     }
                     utf8_destroy(part_u);
                     utf8_destroy(jdwp_u);
+                    if (jdwp_invalid || !jdwp_enable) {
+                        jvm_printf("[JDWP] expected transport=dt_socket,server=y,address=[host:]port (1-65535)\n");
+                        ret = 1;
+                        goto cleanup;
+                    }
                 } else
                     jvm_printf("skiped argv: %s", argv[i]);
                 //other jvm para
@@ -274,6 +294,7 @@ int main(int argc, char **argv) {
         jvm->gc_backend = gc_backend;
         jvm->jdwp_suspend_on_start = jdwp_suspend_on_start;
         jvm->jdwp_port = jdwp_port;
+        jvm->jdwp_host = jdwp_host[0] ? jdwp_host : NULL;
         jvm->max_heap_size = maxheap; //25*1024*1024;//
         jvm->max_vm_memory = max_vm_memory;
 
@@ -290,8 +311,7 @@ int main(int argc, char **argv) {
         }
         jvm_destroy(jvm);
     }
-    //getchar();
-
+cleanup:
     utf8_destroy(startup_dir);
     utf8_destroy(bootcp);
     utf8_destroy(cp);
