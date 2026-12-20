@@ -42,12 +42,48 @@ public class MyCompiler {
 
     static public void compile(String srcPath, String outputPath) {
         skippedSources.clear();
-        List<File> files = new ArrayList<>();
+        Map<String, File> uniqueSources = new LinkedHashMap<>();
+        List<String> excludedClassPrefixes = new ArrayList<>();
         String[] paths = srcPath.split(File.pathSeparator);
-        for (String s : paths) {
-            find(s, null, files, JAVA_EXT);
+        for (String path : paths) {
+            if (path.startsWith("!")) {
+                String prefix = path.substring(1).replace('/', '.').replace('\\', '.');
+                while (prefix.endsWith(".")) prefix = prefix.substring(0, prefix.length() - 1);
+                excludedClassPrefixes.add(prefix);
+            }
         }
-        compileSources(files, outputPath);
+        for (String s : paths) {
+            if (s.startsWith("!")) continue;
+            List<File> rootSources = new ArrayList<>();
+            find(s, null, rootSources, JAVA_EXT);
+            java.nio.file.Path root = new File(s).toPath().toAbsolutePath().normalize();
+            for (File source : rootSources) {
+                java.nio.file.Path sourcePath = source.toPath().toAbsolutePath().normalize();
+                String relative = root.relativize(sourcePath).toString();
+                String className = relative.substring(0, relative.length() - JAVA_EXT.length())
+                        .replace(File.separatorChar, '.');
+                if (isExcluded(className, excludedClassPrefixes)) {
+                    System.out.println("[j2c] EXCLUDED " + className);
+                    continue;
+                }
+                File previous = uniqueSources.get(className);
+                if (previous == null) {
+                    uniqueSources.put(className, source);
+                } else {
+                    System.out.println("[j2c] DUPLICATE " + className + ": keeping " + previous
+                            + "; skipping " + source);
+                }
+            }
+        }
+        compileSources(new ArrayList<>(uniqueSources.values()), outputPath);
+    }
+
+    private static boolean isExcluded(String className, List<String> excludedPrefixes) {
+        for (String prefix : excludedPrefixes) {
+            if (className.equals(prefix) || className.startsWith(prefix + ".")
+                    || className.startsWith(prefix + "$")) return true;
+        }
+        return false;
     }
 
     /**
@@ -130,7 +166,12 @@ public class MyCompiler {
 
             try (StandardJavaFileManager manager = compiler.getStandardFileManager(null, null, null)) {
                 Iterable<? extends JavaFileObject> files = manager.getJavaFileObjectsFromFiles(srcList);
-                Iterable<String> options = Arrays.asList("-encoding", srcFileEncode, "-d", outputPath, "-g");
+                List<String> options = new ArrayList<>(Arrays.asList(
+                        "-encoding", srcFileEncode, "-d", outputPath, "-g"));
+                if (compiler.isSupportedOption("--release") >= 0) {
+                    options.add("--release");
+                    options.add("8");
+                }
                 JavaCompiler.CompilationTask task = compiler.getTask(null, manager, listener, options, null, files);
                 if (!Boolean.TRUE.equals(task.call())) {
                     throw new IllegalStateException("Java compilation failed; C conversion aborted");

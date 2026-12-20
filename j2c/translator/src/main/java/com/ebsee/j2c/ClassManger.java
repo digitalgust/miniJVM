@@ -138,8 +138,7 @@ public class ClassManger {
         if (className == null) return;
         ClassFile c = helper.getClassFile(className);
         if (c == null) {
-            int debug = 1;
-            System.out.println("Class not found:" + className);
+            throw new IllegalStateException("Class not found in translated source set: " + className);
         }
         List<Method> list = new ArrayList<>();
         list.addAll(Arrays.asList(c.getVirtualMethods()));
@@ -297,7 +296,7 @@ public class ClassManger {
         ClassFile cf = helper.getClassFile(className);
         if (className.startsWith("[")) cf = helper.getClassFile(Util.CLASS_JAVA_LANG_OBJECT);
         if (cf == null) {
-            System.out.println("class not found :" + className);
+            throw new IllegalStateException("Class not found in translated source set: " + className);
         }
         for (int i = 0, imax = cf.getMethods().length; i < imax; i++) {
             Method m = cf.getMethods()[i];

@@ -89,12 +89,25 @@ public class Main {
 
     public static void main(String[] args) throws IOException {
         String jsrcPath = "../../minijvm/java/src/main/java/"
-                + File.pathSeparator + "../../test/minijvm_test/src/main/java/"//
+            + File.pathSeparator + "../../test/minijvm_test/src/main/java/"//
+//                //compile janino 
 //                + File.pathSeparator + "../../../janino-continue/commons-compiler/src/main/java"//
 //                + File.pathSeparator + "../../../janino-continue/janino/src/main/java"//
 //                + File.pathSeparator + "../../mobile/java/ExApp/src/main/java"//
 //                + File.pathSeparator + "../../../g3d/src/main/java/"//
-                ;
+
+//                //compile freej2meOnMinijvm
+//                + File.pathSeparator + "../../test/minijvm_test/src/main/java/"
+//                + File.pathSeparator + "../../../j2me/freej2mePro/src/"
+//                + File.pathSeparator + "../../../j2me/freej2meOnMinijvm/src/main/java/"
+//                + File.pathSeparator + "../../../g3d/g3d/main/java/"
+//                + File.pathSeparator + "../../desktop/glfw_gui/java/src/main/java/"
+//                + File.pathSeparator + "../../extlib/xgui/src/main/java/"
+//                + File.pathSeparator + "../../../minijvm_libs/md2xmlui/src/main/java/"
+//                + File.pathSeparator + "!org.objectweb.asm.xml"
+//                + File.pathSeparator + "!org.recompile.freej2me.Anbu"
+//                + File.pathSeparator + "!org.recompile.freej2me.Libretro"
+            ;
         String classesPath = "../app/generted/classes/";
         String csrcPath = "../app/generted/c/";
 

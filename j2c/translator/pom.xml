@@ -36,7 +36,7 @@
                             <goal>run</goal>
                         </goals>
                         <configuration>
-                            <tasks>
+                            <target>
                                 <!--  copy to binary lib dir -->
                                 <mkdir dir="./dist"/>
                                 <copy todir="./dist/" overwrite="true" >
@@ -45,7 +45,7 @@
                                     </fileset>
                                 </copy>
 
-                            </tasks>
+                            </target>
                         </configuration>
                     </execution>
                 </executions>

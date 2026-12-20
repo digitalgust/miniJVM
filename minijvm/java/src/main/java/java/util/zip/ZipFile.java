@@ -3,6 +3,7 @@
 package java.util.zip;
 
 import java.io.ByteArrayInputStream;
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,7 +16,7 @@ import org.mini.fs.InnerFileStat;
 import org.mini.net.SocketNative;
 import org.mini.zip.Zip;
 
-public class ZipFile {
+public class ZipFile implements Closeable {
 
     protected String zipFileName;
 
