@@ -863,7 +863,10 @@ s32 jthread_run_finalize(Runtime *runtime) {
 }
 
 thrd_t jthread_start(Instance *ins, Runtime *parent) {
-    //
+    // GC suspends the thread list once, then polls the live list. Publish
+    // before that scan or after resume. The parent must park while waiting.
+    vm_share_lock(parent->jvm);
+    vm_share_wait_gc_class_gate(parent);
     Runtime *runtime = jthread_get_stackframe_value(parent->jvm, ins);
     if (!runtime) {
         runtime = runtime_create(parent->jvm);
@@ -881,6 +884,7 @@ thrd_t jthread_start(Instance *ins, Runtime *parent) {
         //releases threads that appeared while it was running
         jthread_suspend(runtime);
     }
+    vm_share_unlock(parent->jvm);
     thrd_create(&runtime->thrd_info->pthread, jthread_run, runtime);
     return runtime->thrd_info->pthread;
 }
