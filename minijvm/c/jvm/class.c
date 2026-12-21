@@ -25,13 +25,12 @@ JClass *class_create(Runtime *runtime) {
     //
     jthreadlock_create(runtime, &clazz->mb);
     constant_list_create(clazz);
-    clazz->insFieldPtrIndex = arraylist_create(8);
+    clazz->gc_ref_count = -1;
     clazz->staticFieldPtrIndex = arraylist_create(4);
     clazz->supers = arraylist_create(4);
     if (!clazz->constantPool.utf8CP || !clazz->constantPool.classRef ||
         !clazz->constantPool.stringRef || !clazz->constantPool.fieldRef ||
         !clazz->constantPool.methodRef || !clazz->constantPool.interfaceMethodRef ||
-        !clazz->insFieldPtrIndex ||
         !clazz->staticFieldPtrIndex || !clazz->supers) {
         jvm_fatal_oom("class-core-metadata", sizeof(JClass));
     }
@@ -42,7 +41,7 @@ JClass *class_create(Runtime *runtime) {
 s32 class_destroy(JClass *clazz) {
     //jvm_printf("class_destroy   : %s\n", utf8_cstr(clazz->name));
     _DESTROY_CLASS(clazz);
-    arraylist_destroy(clazz->insFieldPtrIndex);
+    jvm_free(clazz->gc_ref_offsets);
     arraylist_destroy(clazz->staticFieldPtrIndex);
     arraylist_destroy(clazz->supers);
     if (clazz->iface_layout) {
@@ -691,14 +690,42 @@ s32 select_dispatch_target(Runtime *caller, ConstantMethodRef *cmr, Instance *re
     return select_dispatch_target_resolved(cmr, receiver, opcode, kind, target);
 }
 
-/**
- * It is necessary to initialize the static variable area 
- * and generate instance templates after all classes are loaded into the system
- * @param clazz class
- * @return ret
- */
+/* Publish an immutable layout under the class preparation lock. Each class
+ * owns its copy, so unloading never needs to dereference a dead superclass.
+ * On allocation failure or recursive preparation the GC walks FieldInfo. */
+static void class_build_gc_offsets(JClass *clazz) {
+    JClass *parent = clazz->superclass;
+    s32 inherited = parent ? parent->gc_ref_count : 0;
+    if (inherited < 0) return;
+    FieldPool *pool = &clazz->fieldPool;
+    u32 count = (u32) inherited;
+    for (s32 i = 0; i < pool->field_used; i++) {
+        FieldInfo *fi = &pool->field[i];
+        if (fi->isrefer && !(fi->access_flags & ACC_STATIC)) count++;
+    }
+    if (count == 0) {
+        clazz->gc_ref_count = 0;
+        return;
+    }
+    if (count > UINT32_MAX / sizeof(u16)) return;
+    u16 *offsets = jvm_malloc((u32) (count * sizeof(u16)));
+    if (!offsets) return;
+    u32 index = 0;
+    for (s32 i = 0; i < pool->field_used; i++) {
+        FieldInfo *fi = &pool->field[i];
+        if (fi->isrefer && !(fi->access_flags & ACC_STATIC))
+            offsets[index++] = fi->offset_instance;
+    }
+    if (inherited) {
+        memcpy(offsets + index, parent->gc_ref_offsets, inherited * sizeof(u16));
+    }
+    clazz->gc_ref_offsets = offsets;
+    clazz->gc_ref_count = (s32) count;
+}
+
 static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime);
 
+/* Prepare the instance layout and static field storage with clazz rooted. */
 s32 class_prepar(Instance *loader, JClass *clazz, Runtime *runtime) {
     /* C locals are invisible to GC while this thread waits or calls Java.
      * JClass shares the MemoryBlock header used by the temporary root table. */
@@ -944,6 +971,7 @@ static s32 class_prepar_rooted(Instance *loader, JClass *clazz, Runtime *runtime
         class_build_itable(clazz, runtime);
     }
 
+    class_build_gc_offsets(clazz);
     ATOMIC_STORE_RELEASE32(&clazz->status, CLASS_STATUS_PREPARED);
     clazz->preparing_owner = NULL;
     vm_share_notifyall(jvm);

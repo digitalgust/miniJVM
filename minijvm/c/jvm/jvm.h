@@ -1365,12 +1365,13 @@ struct _ClassType {
     MethodPool methodPool;
     AttributePool attributePool;
 
-    ArrayList *insFieldPtrIndex; //for optmize , save object pointer field index
+    u16 *gc_ref_offsets; //instance body offsets, including inherited references
     ArrayList *staticFieldPtrIndex; //save static field index
     ArrayList *supers; //cache superclass and interfaces , for checkcast and instanceof
 
     //
     s32 status; // aligned for release publication and JIT acquire loads
+    s32 gc_ref_count; //-1 until a complete GC layout is available, 0 for no references
     JavaThreadInfo *preparing_owner; //guarded by jvm->threadlock
     JavaThreadInfo *clinit_owner; //published under jvm->threadlock; NULL when no thread owns initialization
     u8 is_primitive; //primitive data type int/long/short/char/short/byte/float/double

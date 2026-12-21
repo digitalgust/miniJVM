@@ -31,7 +31,7 @@ s32 _gc_resume_the_world(MiniJVM *jvm);
 
 s32 _gc_wait_thread_suspend(MiniJVM *jvm, Runtime *runtime);
 
-void _gc_mark_object(GcCollector *collector, __refer ref, u8 flag_cnt);
+static void _gc_mark_object(GcCollector *collector, __refer ref);
 
 s32 _gc_copy_objs_from_thread(Runtime *pruntime);
 
@@ -1290,8 +1290,7 @@ static s64 _gc_immix_collect(GcCollector *collector, s64 *out_mem_total, s64 *ou
             // Pending weak references are already marked. Keep finalizers alive.
             len = collector->immix_pending_finalize->length;
             for (i = 0; i < len; i++) {
-                _gc_mark_object(collector, arraylist_get_value(collector->immix_pending_finalize, i),
-                                collector->mark_cnt);
+                _gc_mark_object(collector, arraylist_get_value(collector->immix_pending_finalize, i));
             }
         }
 
@@ -1721,8 +1720,7 @@ s64 _garbage_collect(GcCollector *collector) {
             {
                 u32 i, len = collector->classic_pending->length;
                 for (i = 0; i < len; i++) {
-                    _gc_mark_object(collector, arraylist_get_value(collector->classic_pending, i),
-                                    collector->mark_cnt); //mark it collect on next time
+                    _gc_mark_object(collector, arraylist_get_value(collector->classic_pending, i));
                 }
             }
         }
@@ -1979,7 +1977,7 @@ s32 _gc_big_search(GcCollector *collector) {
     s32 i, len;
     for (i = 0, len = collector->runtime_refer_copy->length; i < len; i++) {
         __refer r = arraylist_get_value(collector->runtime_refer_copy, i);
-        _gc_mark_object(collector, r, collector->mark_cnt);
+        _gc_mark_object(collector, r);
     }
 
     //holder mark
@@ -1987,14 +1985,14 @@ s32 _gc_big_search(GcCollector *collector) {
     hashset_iterate(collector->objs_holder, &hi);
     while (hashset_iter_has_more(&hi)) {
         HashsetKey k = hashset_iter_next_key(&hi);
-        _gc_mark_object(collector, k, collector->mark_cnt);
+        _gc_mark_object(collector, k);
     }
     //bootclassloader mark
     HashtableIterator hti;
     hashtable_iterate(collector->jvm->boot_classloader->classes, &hti);
     while (hashtable_iter_has_more(&hti)) {
         HashtableValue v = hashtable_iter_next_value(&hti);
-        _gc_mark_object(collector, v, collector->mark_cnt);
+        _gc_mark_object(collector, v);
     }
 
     return 0;
@@ -2161,14 +2159,12 @@ s32 _gc_copy_objs_from_thread(Runtime *pruntime) {
 }
 
 
-/* Push one candidate onto the collector's mark worklist.  Marking is
- * single-threaded (STW), so no lock is needed; growth failure during the
- * mark phase cannot be recovered from (an incomplete mark would free live
- * objects), so it is fatal. */
-static void _gc_mark_push(GcCollector *collector, __refer ref) {
-    if (!ref) {
-        return;
-    }
+/* Single-threaded STW. Mark on discovery so cycles and shared references
+ * cannot enqueue the same object twice. Each entry must be scanned before
+ * returning to weak-reference processing or sweeping. */
+static inline void _gc_mark_push(GcCollector *collector, __refer ref) {
+    MemoryBlock *mb = (MemoryBlock *) ref;
+    if (!mb || mb->garbage_mark == collector->mark_cnt) return;
     if (collector->mark_stack_count >= collector->mark_stack_cap) {
         s32 cap = collector->mark_stack_cap ? collector->mark_stack_cap << 1 : 8192;
         __refer *grown = (__refer *) jvm_realloc(collector->mark_stack,
@@ -2179,31 +2175,37 @@ static void _gc_mark_push(GcCollector *collector, __refer ref) {
         collector->mark_stack = grown;
         collector->mark_stack_cap = cap;
     }
+    mb->garbage_mark = collector->mark_cnt;
     collector->mark_stack[collector->mark_stack_count++] = ref;
 }
 
-static inline void _gc_instance_mark(GcCollector *collector, Instance *ins, u8 flag_cnt) {
-    s32 i, len;
-    JClass *clazz = ins->mb.clazz;
-    while (clazz) {
+/* Weak instances must skip just Reference.target, even when a subclass
+ * declares other strong references. Also handles missing offset maps. */
+static void _gc_mark_fields_slow(GcCollector *collector, Instance *ins) {
+    s32 weak = GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag);
+    for (JClass *clazz = ins->mb.clazz; clazz; clazz = clazz->superclass) {
         FieldPool *fp = &clazz->fieldPool;
-        ArrayList *fiList = clazz->insFieldPtrIndex;
-        for (i = 0, len = fiList->length; i < len; i++) {
-            FieldInfo *fi = arraylist_get_value_unsafe(fiList, i);
-
-            if (GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag)) {
-            }
-            if (fi->is_ref_target && GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag)) continue; //skip weakreference target mark, but others mark need
-            c8 *ptr = getInstanceFieldPtr(ins, fi);
-            if (ptr) {
-                __refer ref = getFieldRefer(ptr);
-                if (ref)_gc_mark_push(collector, ref);
-            }
-            _gc_mark_push(collector, (__refer) fi->_this_class);
+        for (s32 i = 0; i < fp->field_used; i++) {
+            FieldInfo *fi = &fp->field[i];
+            if (!fi->isrefer || (fi->access_flags & ACC_STATIC) || (weak && fi->is_ref_target)) continue;
+            _gc_mark_push(collector, getFieldRefer(getInstanceFieldPtr(ins, fi)));
         }
-        _gc_mark_push(collector, (__refer) clazz); //keep class and classloader alive
-        clazz = getSuperClass(clazz);
     }
+}
+
+static inline void _gc_instance_mark(GcCollector *collector, Instance *ins) {
+    JClass *clazz = ins->mb.clazz;
+    if (!clazz) return;
+    if (clazz->gc_ref_count < 0 || GCFLAG_WEAKREFERENCE_GET(ins->mb.gcflag)) {
+        _gc_mark_fields_slow(collector, ins);
+    } else {
+        c8 *body = instance_fields(ins);
+        const u16 *offsets = clazz->gc_ref_offsets;
+        for (s32 i = 0; i < clazz->gc_ref_count; i++) {
+            _gc_mark_push(collector, getFieldRefer(body + offsets[i]));
+        }
+    }
+    _gc_mark_push(collector, (__refer) clazz);
 
     if (GCFLAG_JLOADER_GET(ins->mb.gcflag)) {
         //if the instance is created from java.lang.ClassLoader
@@ -2221,31 +2223,24 @@ static inline void _gc_instance_mark(GcCollector *collector, Instance *ins, u8 f
 }
 
 
-static inline void _gc_jarray_mark(GcCollector *collector, Instance *arr, u8 flag_cnt) {
-    if (arr && arr->mb.type == MEM_TYPE_ARR) {
-        //        if (utf8_equals_c(arr->mb.clazz->name, "[[D")) {
-        //            jvm_printf("check %llx\n", (s64) (intptr_t) arr);
-        //        }
-        if (isDataReferByIndex(arr->mb.arr_type_index)) {
-            s32 i;
-            for (i = 0; i < jarray_length(arr); i++) {
-                // Remove all references; otherwise, garbage collection will not occur.
-                s64 val = jarray_get_field(arr, i);
-                if (val)_gc_mark_push(collector, (__refer) (intptr_t) val);
-            }
-        }
+static inline void _gc_jarray_mark(GcCollector *collector, Instance *arr) {
+    if (!isDataReferByIndex(arr->mb.arr_type_index)) return;
+    s32 length = jarray_length(arr);
+    __refer *elements = (__refer *) jarray_body(arr);
+    for (s32 i = 0; i < length; i++) {
+        _gc_mark_push(collector, elements[i]);
     }
-    return;
 }
 
 /**
  * mark class static field is used
  * @param clazz class
  */
-static inline void _gc_class_mark(GcCollector *collector, JClass *clazz, u8 flag_cnt) {
+static inline void _gc_class_mark(GcCollector *collector, JClass *clazz) {
     s32 i, len;
+    // Trace the superclass chain once per class, not once per instance.
+    _gc_mark_push(collector, (__refer) clazz->superclass);
     if (clazz->field_static) {
-        FieldPool *fp = &clazz->fieldPool;
         ArrayList *fiList = clazz->staticFieldPtrIndex;
         for (i = 0, len = fiList->length; i < len; i++) {
             FieldInfo *fi = arraylist_get_value_unsafe(fiList, i);
@@ -2277,23 +2272,15 @@ static inline void _gc_class_mark(GcCollector *collector, JClass *clazz, u8 flag
  * @param ref Address of the object
  */
 
-void _gc_mark_object(GcCollector *collector, __refer ref, u8 flag_cnt) {
+static void _gc_mark_object(GcCollector *collector, __refer ref) {
     _gc_mark_push(collector, ref);
     while (collector->mark_stack_count > 0) {
         MemoryBlock *mb = (MemoryBlock *) collector->mark_stack[--collector->mark_stack_count];
-        if (flag_cnt == mb->garbage_mark) {
-            continue;
-        }
 #if _JVM_DEBUG_GARBAGE_DUMP > 0
         _gc_add_obj_count(collector, mb);
 #endif
-        //            if (utf8_equals_c(mb->clazz->name, "com/ebsee/shl/main/GamePanel")) {
-        //                s32 debug = 1;
-        //            }
-
-        mb->garbage_mark = flag_cnt;
-        if (collector->immix_heap) {
-            //Immix: mark the lines covered by this object (no-op for JClass)
+        if (collector->immix_heap && mb->type != MEM_TYPE_CLASS) {
+            // JClass lives outside Immix. Mark block lines or LOS on pop.
             immix_collection_mark((ImmixHeap *) collector->immix_heap, mb,
                                   mb->heap_size > 0
                                       ? (size_t) mb->heap_size
@@ -2301,13 +2288,13 @@ void _gc_mark_object(GcCollector *collector, __refer ref, u8 flag_cnt) {
         }
         switch (mb->type) {
             case MEM_TYPE_INS:
-                _gc_instance_mark(collector, (Instance *) mb, flag_cnt);
+                _gc_instance_mark(collector, (Instance *) mb);
                 break;
             case MEM_TYPE_ARR:
-                _gc_jarray_mark(collector, (Instance *) mb, flag_cnt);
+                _gc_jarray_mark(collector, (Instance *) mb);
                 break;
             case MEM_TYPE_CLASS:
-                _gc_class_mark(collector, (JClass *) mb, flag_cnt);
+                _gc_class_mark(collector, (JClass *) mb);
                 break;
         }
     }

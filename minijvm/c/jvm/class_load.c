@@ -1762,13 +1762,9 @@ void _class_optimize(JClass *clazz) {
         fi->datatype_bytes = DATA_TYPE_BYTES[fi->datatype_idx];
         fi->isvolatile = fi->access_flags & ACC_VOLATILE;
 
-        //for gc iterator fast
-        if (isDataReferByIndex(fi->datatype_idx)) {
-            if (fi->access_flags & ACC_STATIC) {
-                arraylist_push_back_unsafe(clazz->staticFieldPtrIndex, fi);
-            } else {
-                arraylist_push_back_unsafe(clazz->insFieldPtrIndex, fi);
-            }
+        // Instance offsets are flattened once the class layout is final.
+        if (fi->isrefer && (fi->access_flags & ACC_STATIC)) {
+            arraylist_push_back_unsafe(clazz->staticFieldPtrIndex, fi);
         }
 
         //for static final
