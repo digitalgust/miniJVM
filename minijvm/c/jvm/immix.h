@@ -29,6 +29,8 @@ extern "C" {
 #define IMMIX_DEFAULT_GC_TRIGGER_PERCENT 75u
 #define IMMIX_DEFAULT_DEBT_GROWTH_PERCENT 500u
 #define IMMIX_DEFAULT_MIN_ALLOCATION_DEBT (64u * 1024u * 1024u)
+#define IMMIX_MAX_ALLOCATION_DEBT (192u * 1024u * 1024u)
+#define IMMIX_URGENT_ALLOCATION_DEBT (256u * 1024u * 1024u)
 #define IMMIX_DEFAULT_EMERGENCY_RESERVE (1024u * 1024u)
 
 typedef struct ImmixHeap ImmixHeap;
@@ -131,7 +133,8 @@ typedef struct ImmixConfig {
     u32 object_alignment;
     u32 large_object_threshold;
     u32 gc_trigger_percent;
-    /* Next GC target = max(allocation_debt_limit, live * debt_growth_percent / 100). */
+    /* Block heap debt target = survivor bytes * debt_growth_percent / 100,
+     * clamped to [allocation_debt_limit, IMMIX_MAX_ALLOCATION_DEBT]. */
     u32 debt_growth_percent;
 
     u8 zero_on_allocate;
@@ -275,6 +278,7 @@ s32 immix_is_object_start(const ImmixHeap *heap, const void *address);
 
 /* Triggering, pressure response, accounting and diagnostics. */
 s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes);
+s32 immix_debt_is_urgent(const ImmixHeap *heap);
 
 void immix_notify_memory_pressure(ImmixHeap *heap,
                                   ImmixMemoryPressure pressure);

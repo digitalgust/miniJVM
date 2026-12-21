@@ -974,7 +974,11 @@ s32 _gc_thread_run(void *para) {
         //they must bypass the periodic collection throttle. A retained wakeup
         //makes a request racing this snapshot restart the loop before sleeping.
         s64 since_gc = cur_mil - collector->lastgc;
-        if (!gc_requested && since_gc < sleep_time) {
+        /* Normal debt crossings wake us without bypassing the 100 ms
+         * start-to-start interval. A burst can cross the urgent threshold
+         * while we wait, so recheck it on each wakeup. */
+        if (!gc_requested && since_gc < sleep_time &&
+            !immix_debt_is_urgent(collector->immix_heap)) {
             s32 remaining = since_gc > 0 ? sleep_time - (s32) since_gc : sleep_time;
             gc_wakeup_wait(&collector->wakeup, remaining);
             continue;

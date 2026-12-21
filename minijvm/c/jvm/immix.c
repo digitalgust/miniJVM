@@ -653,18 +653,62 @@ static void immix_block_list_unlink(ImmixBlockList *list, ImmixBlock *block) {
 /* Statistics helpers                                                        */
 /* ------------------------------------------------------------------------- */
 
+/* Use one snapshot for both counters so fresh allocations never increase
+ * their own target. Lazy sweep can still refine the survivor estimate. */
+static u64 immix_debt_target(const ImmixConfig *config, const ImmixStats *stats) {
+    u64 target = config->allocation_debt_limit;
+    u64 percent = config->debt_growth_percent;
+    if (percent) {
+        u64 base = stats->live_bytes;
+        u64 remainder, growth;
+        if (config->backend == IMMIX_BACKEND_BLOCK) {
+            base = base > stats->allocation_debt ? base - stats->allocation_debt : 0;
+        }
+        remainder = (base % 100u) * percent / 100u;
+        growth = base / 100u > (UINT64_MAX - remainder) / percent
+                 ? UINT64_MAX : (base / 100u) * percent + remainder;
+        if (growth > target) target = growth;
+    }
+    if (config->backend == IMMIX_BACKEND_BLOCK && target > IMMIX_MAX_ALLOCATION_DEBT)
+        target = IMMIX_MAX_ALLOCATION_DEBT;
+    return target;
+}
+
+/* Called under heap->lock for a batch or a large object. Only wake on
+ * crossings. A single large allocation may cross both thresholds at once. */
+static s32 immix_add_debt_locked(ImmixHeap *heap, u64 bytes) {
+    u64 before = heap->stats.allocation_debt;
+    u64 after = before + bytes;
+    heap->stats.allocation_debt = after;
+    if (after >= IMMIX_URGENT_ALLOCATION_DEBT)
+        return before < IMMIX_URGENT_ALLOCATION_DEBT;
+    if (after < heap->config.allocation_debt_limit || before >= IMMIX_MAX_ALLOCATION_DEBT)
+        return 0;
+    u64 target = immix_debt_target(&heap->config, &heap->stats);
+    return before < target && after >= target;
+}
+
+static void immix_wake_collector(ImmixHeap *heap) {
+    GcCollector *collector = heap->jvm->collector;
+    /* A hint, not an explicit request: recheck the debt after waking, even
+     * if a collection reset it between the unlock and this notification. */
+    if (collector && collector->immix_heap == heap)
+        gc_wakeup_notify(&collector->wakeup);
+}
+
 static void immix_publish_mutator_stats(ImmixHeap *heap, ImmixMutator *mutator) {
     if (mutator->local_debt == 0 && mutator->local_count == 0) return;
     spin_lock(&heap->lock);
     heap->stats.requested_bytes += mutator->local_debt;
     heap->stats.live_bytes += mutator->local_debt;
-    heap->stats.allocation_debt += mutator->local_debt;
+    s32 wake = immix_add_debt_locked(heap, mutator->local_debt);
     heap->stats.allocation_count += mutator->local_count;
     heap->stats.live_object_count += mutator->local_count;
     mutator->allocated_bytes += mutator->local_debt;
     mutator->local_debt = 0;
     mutator->local_count = 0;
     spin_unlock(&heap->lock);
+    if (wake) immix_wake_collector(heap);
 }
 
 static void immix_record_fast_allocation(ImmixMutator *mutator, size_t aligned_size) {
@@ -1177,6 +1221,15 @@ s32 immix_is_object_start(const ImmixHeap *heap, const void *address) {
     return immix_start_bit_test(heap, block, (const u8 *) address);
 }
 
+s32 immix_debt_is_urgent(const ImmixHeap *heap) {
+    ImmixHeap *mutable_heap = (ImmixHeap *) heap;
+    if (!immix_heap_is_valid(heap) || heap->config.backend != IMMIX_BACKEND_BLOCK) return 0;
+    spin_lock(&mutable_heap->lock);
+    s32 urgent = heap->stats.allocation_debt >= IMMIX_URGENT_ALLOCATION_DEBT;
+    spin_unlock(&mutable_heap->lock);
+    return urgent;
+}
+
 s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes) {
     ImmixHeap *mutable_heap;
     ImmixStats stats;
@@ -1196,12 +1249,7 @@ s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes) {
     spin_unlock(&mutable_heap->lock);
     if (pressure != IMMIX_MEMORY_PRESSURE_NONE) return 1;
 
-    /* Debt target: floor plus a growth factor over the live set. */
-    debt_target = (u64) heap->config.allocation_debt_limit;
-    if (heap->config.debt_growth_percent > 0) {
-        u64 growth = (stats.live_bytes / 100u) * heap->config.debt_growth_percent;
-        if (growth > debt_target) debt_target = growth;
-    }
+    debt_target = immix_debt_target(&heap->config, &stats);
     if (debt_target > 0) {
         projected_debt = stats.allocation_debt;
         if ((u64) incoming_bytes > UINT64_MAX - projected_debt) return 1;
@@ -1984,7 +2032,7 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     immix_los_hash_insert(heap, los);
     heap->stats.requested_bytes += (u64) aligned_size;
     heap->stats.live_bytes += (u64) aligned_size;
-    heap->stats.allocation_debt += (u64) aligned_size;
+    s32 wake = immix_add_debt_locked(heap, aligned_size);
     heap->stats.allocation_count++;
     heap->stats.live_object_count++;
     heap->stats.large_object_bytes += (u64) aligned_size;
@@ -1993,6 +2041,7 @@ static void *immix_block_allocate_large(ImmixMutator *mutator,
     heap->stats.reserved_bytes += (u64) reserve_total;
     mutator->allocated_bytes += (u64) aligned_size;
     spin_unlock(&heap->lock);
+    if (wake) immix_wake_collector(heap);
     return los->address;
 }
 
