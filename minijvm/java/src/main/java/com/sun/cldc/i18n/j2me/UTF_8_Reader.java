@@ -10,9 +10,18 @@ public final class UTF_8_Reader extends StreamReader {
     private int pendingLowSurrogate = -1;
 
     public int read() throws IOException {
-        char[] one = new char[1];
-        int count = read(one, 0, 1);
-        return count < 0 ? -1 : one[0];
+        if (pendingLowSurrogate >= 0) {
+            int low = pendingLowSurrogate;
+            pendingLowSurrogate = -1;
+            return low;
+        }
+        int codePoint = readCodePoint();
+        if (codePoint <= 0xffff) {
+            return codePoint; // Includes EOF (-1).
+        }
+        int value = codePoint - 0x10000;
+        pendingLowSurrogate = 0xdc00 | (value & 0x3ff);
+        return 0xd800 | (value >>> 10);
     }
 
     public int read(char[] output, int offset, int length) throws IOException {
