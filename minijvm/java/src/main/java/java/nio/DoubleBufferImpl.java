@@ -10,87 +10,116 @@
 
 package java.nio;
 
-import org.mini.reflect.ReflectArray;
+final class DoubleBufferImpl extends DoubleBuffer {
+    // Exactly one array is present. All positions and limits count double elements.
+    private final double[] array;
+    private final byte[] bytes;
+    private final boolean big;
 
-class DoubleBufferImpl extends DoubleBuffer {
-    protected double[] array;
-
-    int arrayOffset;
-
-    DoubleBufferImpl(double[] array, int offset, int length, boolean readOnly) {
-        super(readOnly,length);
-
+    DoubleBufferImpl(double[] array, byte[] bytes, int base, int capacity,
+                  boolean readOnly, boolean direct, boolean big) {
+        super(readOnly, capacity);
         this.array = array;
-        this.arrayOffset = offset;
-        this.capacity = length;
-        this.limit = length;
-        this.position = 0;
-        address = ReflectArray.getBodyPtr(array);
+        this.bytes = bytes;
+        this.base = base;
+        this.direct = direct;
+        this.big = big;
     }
 
-    public DoubleBuffer asReadOnlyBuffer() {
-        DoubleBuffer b = new DoubleBufferImpl(array, arrayOffset, capacity, true);
-        b.position(position());
-        b.limit(limit());
-        return b;
+    private int offset(int index) {
+        return base + (bytes == null ? index : index * 8);
+    }
+
+    public ByteOrder order() {
+        return big ? ByteOrder.BIG_ENDIAN : ByteOrder.LITTLE_ENDIAN;
     }
 
     public boolean hasArray() {
-        return true;
+        return array != null && !readonly;
     }
 
     public double[] array() {
+        if (array == null) throw new UnsupportedOperationException();
+        checkWritable();
         return array;
     }
 
-    public DoubleBuffer slice() {
-        return new DoubleBufferImpl
-                (array, arrayOffset + position, remaining(), false);
-    }
-
     public int arrayOffset() {
-        return arrayOffset;
+        array();
+        return base;
     }
 
-    protected void doPut(int position, double val) {
-        array[arrayOffset + position] = val;
+    public DoubleBuffer slice() {
+        return new DoubleBufferImpl(array, bytes, offset(position), remaining(), readonly, direct, big);
+    }
+
+    public DoubleBuffer duplicate() {
+        DoubleBuffer b = new DoubleBufferImpl(array, bytes, base, capacity, readonly, direct, big);
+        b.copyState(this);
+        return b;
+    }
+
+    public DoubleBuffer asReadOnlyBuffer() {
+        DoubleBuffer b = duplicate();
+        b.readonly = true;
+        return b;
+    }
+
+    protected double doGet(int index) {
+        if (array != null) return array[base + index];
+        return BufferBits.getDouble(bytes, base + index * 8, big);
+    }
+
+    protected void doPut(int index, double value) {
+        if (array != null) array[base + index] = value;
+        else BufferBits.putDouble(bytes, base + index * 8, value, big);
+    }
+
+    public DoubleBuffer compact() {
+        checkWritable();
+        int n = remaining();
+        if (array != null) System.arraycopy(array, base + position, array, base, n);
+        else System.arraycopy(bytes, offset(position), bytes, base, n * 8);
+        clear();
+        position = n;
+        return this;
+    }
+
+    public DoubleBuffer get(double[] dst, int start, int length) {
+        checkBounds(start, length, dst.length);
+        if (length > remaining()) throw new BufferUnderflowException();
+        if (array != null) System.arraycopy(array, base + position, dst, start, length);
+        else for (int i = 0; i < length; i++) dst[start + i] = doGet(position + i);
+        position += length;
+        return this;
+    }
+
+    public DoubleBuffer put(double[] src, int start, int length) {
+        checkWritable();
+        checkBounds(start, length, src.length);
+        if (length > remaining()) throw new BufferOverflowException();
+        if (array != null) System.arraycopy(src, start, array, base + position, length);
+        else for (int i = 0; i < length; i++) doPut(position + i, src[start + i]);
+        position += length;
+        return this;
     }
 
     public DoubleBuffer put(DoubleBuffer src) {
-        int length = src.remaining();
-        checkPut(position, length, false);
-        src.get(array, arrayOffset + position, length);
-        position += length;
+        checkWritable();
+        if (src == this) throw new IllegalArgumentException();
+        int n = src.remaining();
+        if (n > remaining()) throw new BufferOverflowException();
+        if (array != null) {
+            src.get(array, base + position, n);
+        } else if (src instanceof DoubleBufferImpl && ((DoubleBufferImpl) src).bytes != null) {
+            DoubleBufferImpl view = (DoubleBufferImpl) src;
+            BufferBits.copy(view.bytes, view.offset(view.position), bytes, offset(position),
+                    n, 8, big != view.big);
+            src.position += n;
+        } else {
+            for (int i = 0; i < n; i++) doPut(position + i, src.get());
+        }
+        position += n;
         return this;
-    }
-
-    public DoubleBuffer put(double[] src, int offset, int length) {
-        checkPut(position, length, false);
-
-        System.arraycopy(src, offset, array, arrayOffset + position, length);
-        position += length;
-
-        return this;
-    }
-
-    public DoubleBuffer get(double[] dst, int offset, int length) {
-        checkGet(position, length, false);
-
-        System.arraycopy(array, arrayOffset + position, dst, offset, length);
-        position += length;
-
-        return this;
-    }
-
-    protected double doGet(int position) {
-        return array[arrayOffset + position];
-    }
-
-    public String toString() {
-        return "(DoubleBufferImpl with array: " + array
-                + " arrayOffset: " + arrayOffset
-                + " position: " + position
-                + " limit: " + limit
-                + " capacity: " + capacity + ")";
     }
 }

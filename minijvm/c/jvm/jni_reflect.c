@@ -37,6 +37,7 @@ s32 org_mini_vm_RefNative_refIdSize(Runtime *runtime, JClass *clazz) {
 s32 org_mini_vm_RefNative_obj2id(Runtime *runtime, JClass *clazz) {
     Instance *ins = (Instance *) localvar_getRefer(runtime->localvar, 0);
     Long2Double l2d;
+    gc_expose_address(runtime, ins);
     l2d.l = (u64) (intptr_t) ins;
     push_long(runtime->stack, l2d.l);
 
@@ -192,6 +193,7 @@ s32 org_mini_vm_RefNative_getLocalVal(Runtime *runtime, JClass *clazz) {
         switch (bytes) {
             case 'R':
                 l2d.l = (s64) (intptr_t) localvar_getRefer(r->localvar, slot);
+                gc_expose_address(runtime, (Instance *) (intptr_t) l2d.l);
                 break;
             case '8':
                 l2d.l = localvar_getLong(runtime->localvar, slot);
@@ -210,6 +212,42 @@ s32 org_mini_vm_RefNative_getLocalVal(Runtime *runtime, JClass *clazz) {
         push_int(runtime->stack, 1);
     }
     return 0;
+}
+
+// Use a reference descriptor in both directions. No raw Java long crosses a safepoint.
+static s32 reflect_field_ref(Runtime *runtime, s32 write) {
+    FieldInfo *fi = (FieldInfo *) (intptr_t) localvar_getLong(runtime->localvar, 1);
+    c8 *slot;
+    if (!fi || !fi->isrefer) {
+        push_ref(runtime->stack, exception_create(JVM_EXCEPTION_ILLEGALARGUMENT, runtime));
+        return RUNTIME_STATUS_EXCEPTION;
+    }
+    if (fi->access_flags & ACC_STATIC) {
+        s32 status = class_clinit(fi->_this_class, runtime);
+        if (status) return status;
+        slot = getStaticFieldPtr(fi);
+    } else {
+        Instance *ins = localvar_getRefer(runtime->localvar, 0);
+        if (!ins) {
+            push_ref(runtime->stack, exception_create(JVM_EXCEPTION_NULLPOINTER, runtime));
+            return RUNTIME_STATUS_EXCEPTION;
+        }
+        slot = getInstanceFieldPtr(ins, fi);
+    }
+    if (write) {
+        setFieldRefer(slot, localvar_getRefer(runtime->localvar, 3));
+    } else {
+        push_ref(runtime->stack, getFieldRefer(slot));
+    }
+    return 0;
+}
+
+static s32 reflect_get_ref(Runtime *runtime, JClass *clazz) {
+    return reflect_field_ref(runtime, 0);
+}
+
+static s32 reflect_set_ref(Runtime *runtime, JClass *clazz) {
+    return reflect_field_ref(runtime, 1);
 }
 
 s32 org_mini_reflect_ReflectField_getFieldVal(Runtime *runtime, JClass *clazz) {
@@ -232,6 +270,7 @@ s32 org_mini_reflect_ReflectField_getFieldVal(Runtime *runtime, JClass *clazz) {
     s64 val = 0;
     if (fi->isrefer) {
         val = (s64) (intptr_t) getFieldRefer(fptr);
+        gc_expose_address(runtime, (Instance *) (intptr_t) val);
     } else {
         switch (fi->datatype_bytes) {
             case 8:
@@ -1355,6 +1394,7 @@ s32 org_mini_reflect_ReflectField_mapField(Runtime *runtime, JClass *clazz) {
         //
         ptr = getFieldPtr_byName_c(ins, JDWP_CLASS_FIELD, "fieldOffset", "J", runtime);
         if (ptr) {
+            gc_expose_address(runtime, ins);
             setFieldLong(ptr, (s64) (intptr_t) ptr);
         }
 
@@ -1661,7 +1701,11 @@ s32 org_mini_reflect_StackFrame_mapRuntime(Runtime *runtime, JClass *clazz) {
         if (target->method && !(target->method->is_static)) {
             //top runtime method is null
             ptr = getFieldPtr_byName_c(ins, JDWP_CLASS_RUNTIME, "localThis", "J", runtime);
-            if (ptr)setFieldLong(ptr, (s64) (intptr_t) localvar_getRefer(target->localvar, 0));
+            if (ptr) {
+                Instance *receiver = localvar_getRefer(target->localvar, 0);
+                gc_expose_address(runtime, receiver);
+                setFieldLong(ptr, (s64) (intptr_t) receiver);
+            }
         }
     }
     return 0;
@@ -1744,6 +1788,7 @@ s32 org_mini_reflect_ReflectArray_mapArray(Runtime *runtime, JClass *clazz) {
         if (ptr)setFieldInt(ptr, jarray_length(target));
         //
         ptr = getFieldPtr_byName_c(ins, JDWP_CLASS_ARRAY, "body_addr", "J", runtime);
+        gc_expose_address(runtime, target);
         if (ptr)setFieldLong(ptr, (u64) (intptr_t) jarray_body(target));
         //
         ptr = getFieldPtr_byName_c(ins, JDWP_CLASS_ARRAY, "typeTag", "B", runtime);
@@ -1775,6 +1820,7 @@ s32 org_mini_reflect_ReflectArray_getArrayBodyPtr(Runtime *runtime, JClass *claz
     s32 pos = 0;
     Instance *jarr = (__refer) (intptr_t) localvar_getRefer(runtime->localvar, pos);
 
+    if (jarr && jarr->mb.type == MEM_TYPE_ARR) gc_expose_address(runtime, jarr);
     push_long(runtime->stack, (jarr == NULL || jarr->mb.type != MEM_TYPE_ARR) ? 0 : (s64) (intptr_t) jarray_body(jarr));
 
     return 0;
@@ -1788,7 +1834,7 @@ s32 org_mini_reflect_DirectMemObj_setVal(Runtime *runtime, JClass *clazz) {
     s64 val = localvar_getLong(runtime->localvar, pos);
 
     ShortCut *jvm_runtime_cache = &runtime->jvm->shortcut;
-    __refer memAddr = getFieldRefer(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
+    __refer memAddr = (__refer) (intptr_t) getFieldLong(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
     s32 len = getFieldInt(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_length));
     c8 desc = (c8) getFieldChar(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_desc));
 
@@ -1812,6 +1858,7 @@ s32 org_mini_reflect_DirectMemObj_setVal(Runtime *runtime, JClass *clazz) {
                 break;
             }
             case 'R': {
+                gc_disable_moving(runtime->jvm);
                 setFieldRefer((c8 *) ((__refer *) memAddr + index), (__refer) (intptr_t) val);
                 break;
             }
@@ -1834,7 +1881,7 @@ s32 org_mini_reflect_DirectMemObj_getVal(Runtime *runtime, JClass *clazz) {
     s32 index = localvar_getInt(runtime->localvar, pos++);
 
     ShortCut *jvm_runtime_cache = &runtime->jvm->shortcut;
-    __refer memAddr = getFieldRefer(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
+    __refer memAddr = (__refer) (intptr_t) getFieldLong(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
     s32 len = getFieldInt(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_length));
     c8 desc = (c8) getFieldChar(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_desc));
 
@@ -1859,6 +1906,7 @@ s32 org_mini_reflect_DirectMemObj_getVal(Runtime *runtime, JClass *clazz) {
                 break;
             }
             case 'R': {
+                gc_disable_moving(runtime->jvm); /* external R slots have no owner map */
                 val = (s64) (intptr_t) getFieldRefer((c8 *) ((__refer *) memAddr + index));
                 break;
             }
@@ -1885,18 +1933,19 @@ s32 org_mini_reflect_DirectMemObj_copyTo0(Runtime *runtime, JClass *clazz) {
     s32 copy_len = localvar_getInt(runtime->localvar, pos++);
 
     ShortCut *jvm_runtime_cache = &runtime->jvm->shortcut;
-    __refer memAddr = getFieldRefer(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
+    __refer memAddr = (__refer) (intptr_t) getFieldLong(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
     s32 dmo_len = getFieldInt(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_length));
 
     s32 ret = 0;
-    if (src_off + copy_len > dmo_len
-        || tgt_off + copy_len > jarray_length(tgt)) {
+    if (!memAddr || copy_len < 0 || src_off < 0 || tgt_off < 0
+        || (s64) src_off + copy_len > dmo_len
+        || (s64) tgt_off + copy_len > jarray_length(tgt)) {
         Instance *exception = exception_create(JVM_EXCEPTION_ARRAYINDEXOUTOFBOUNDS, runtime);
         push_ref(runtime->stack, (__refer) exception);
         ret = RUNTIME_STATUS_EXCEPTION;
     } else {
-        s32 bytes = DATA_TYPE_BYTES[tgt->mb.arr_type_index];
-        memcpy((c8 *) jarray_body(tgt) + (bytes * tgt_off), (c8 *) memAddr + (bytes * src_off), copy_len * (bytes));
+        size_t bytes = DATA_TYPE_BYTES[tgt->mb.arr_type_index];
+        memmove((c8 *) jarray_body(tgt) + (bytes * tgt_off), (c8 *) memAddr + (bytes * src_off), copy_len * (bytes));
     }
 
 
@@ -1915,18 +1964,20 @@ s32 org_mini_reflect_DirectMemObj_copyFrom0(Runtime *runtime, JClass *clazz) {
     s32 copy_len = localvar_getInt(runtime->localvar, pos++);
 
     ShortCut *jvm_runtime_cache = &runtime->jvm->shortcut;
-    __refer memAddr = getFieldRefer(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
+    __refer memAddr = (__refer) (intptr_t) getFieldLong(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_memAddr));
     s32 dmo_len = getFieldInt(getInstanceFieldPtr(dmo, jvm_runtime_cache->dmo_length));
 
     s32 ret = 0;
-    if (src_off + copy_len > jarray_length(src)
-        || tgt_off + copy_len > dmo_len) {
+    if (!memAddr || copy_len < 0 || src_off < 0 || tgt_off < 0
+        || (s64) src_off + copy_len > jarray_length(src)
+        || (s64) tgt_off + copy_len > dmo_len) {
         Instance *exception = exception_create(JVM_EXCEPTION_ARRAYINDEXOUTOFBOUNDS, runtime);
         push_ref(runtime->stack, (__refer) exception);
         ret = RUNTIME_STATUS_EXCEPTION;
     } else {
-        s32 bytes = DATA_TYPE_BYTES[src->mb.arr_type_index];
-        memcpy((c8 *) memAddr + (bytes * tgt_off), (c8 *) jarray_body(src) + (bytes * src_off), copy_len * (bytes));
+        if (isDataReferByIndex(src->mb.arr_type_index)) gc_disable_moving(runtime->jvm);
+        size_t bytes = DATA_TYPE_BYTES[src->mb.arr_type_index];
+        memmove((c8 *) memAddr + (bytes * tgt_off), (c8 *) jarray_body(src) + (bytes * src_off), copy_len * (bytes));
     }
 
 
@@ -2053,6 +2104,7 @@ s32 org_mini_vm_RefNative_heap_put_ref(Runtime *runtime, JClass *clazz) {
     pos++;
     __refer val = (__refer) (intptr_t) localvar_getRefer(runtime->localvar, pos);
 
+    gc_expose_address(runtime, val); /* destination may be off heap */
     *((__refer *) ((s8 *) ptr + index)) = val;
     return 0;
 }
@@ -2080,7 +2132,7 @@ s32 org_mini_vm_RefNative_heap_copy(Runtime *runtime, JClass *clazz) {
     s32 len = localvar_getInt(runtime->localvar, pos);
     pos++;
 
-    memcpy((s8 *) dest + destPos, (s8 *) src + srcPos, len);
+    memmove((s8 *) dest + destPos, (s8 *) src + srcPos, len);
     return 0;
 }
 
@@ -2176,6 +2228,116 @@ s32 com_misc_Unsafe_staticFieldOffset(Runtime *runtime, JClass *clazz) {
     return 0;
 }
 
+// Resolve a base only inside the leaf access. Never return a movable data address to Java.
+// A null base denotes an absolute native address (including miniJVM static slots).
+static c8 *unsafe_region(Runtime *rt, s32 arg, s32 width, s32 refs) {
+    Instance *obj = localvar_getRefer(rt->localvar, arg);
+    s64 off = localvar_getLong(rt->localvar, arg + 1);
+    if (width < 0) goto invalid;
+    if (!obj) {
+        if (off) return (c8 *) (intptr_t) off;
+        push_ref(rt->stack, exception_create(JVM_EXCEPTION_NULLPOINTER, rt));
+        return NULL;
+    }
+    s64 size;
+    if (obj->mb.type == MEM_TYPE_ARR) {
+        if (!!isDataReferByIndex(obj->mb.arr_type_index) != refs) goto invalid;
+        size = (s64) jarray_length(obj) * DATA_TYPE_BYTES[obj->mb.arr_type_index];
+    } else {
+        size = obj->mb.clazz->field_instance_len;
+    }
+    if (off < 0 || off > size - width || (refs && off % sizeof(__refer))) goto invalid;
+    return instance_data_base(obj) + off;
+invalid:
+    push_ref(rt->stack, exception_create(JVM_EXCEPTION_ILLEGALARGUMENT, rt));
+    return NULL;
+}
+
+static s32 unsafe_read_bits(Runtime *rt, JClass *clazz) {
+    s32 width = localvar_getInt(rt->localvar, 4);
+    c8 *p = unsafe_region(rt, 1, width, 0);
+    if (!p) return RUNTIME_STATUS_EXCEPTION;
+    s64 value = 0;
+    // Narrow temporaries handle both byte orders, memcpy permits unaligned access.
+    switch (width) {
+        case 1: value = ATOMIC_LOAD_ACQUIRE8(p); break;
+        case 2: { s16 x; memcpy(&x, p, sizeof(x)); value = x; break; }
+        case 4: { s32 x; memcpy(&x, p, sizeof(x)); value = x; break; }
+        case 8:
+#if defined(_MSC_VER) && defined(_M_IX86)
+            if (!((uintptr_t) p & 7)) value = InterlockedCompareExchange64((volatile LONG64 *) p, 0, 0);
+            else
+#endif
+            memcpy(&value, p, sizeof(value));
+            break;
+    }
+    MEMORY_BARRIER();
+    push_long(rt->stack, value);
+    return 0;
+}
+
+static s32 unsafe_write_bits(Runtime *rt, JClass *clazz) {
+    s32 width = localvar_getInt(rt->localvar, 4);
+    c8 *p = unsafe_region(rt, 1, width, 0);
+    if (!p) return RUNTIME_STATUS_EXCEPTION;
+    s64 value = localvar_getLong(rt->localvar, 5);
+    MEMORY_BARRIER();
+    switch (width) {
+        case 1: ATOMIC_STORE_RELEASE8(p, (u8) value); break;
+        case 2: { s16 x = (s16) value; memcpy(p, &x, sizeof(x)); break; }
+        case 4: { s32 x = (s32) value; memcpy(p, &x, sizeof(x)); break; }
+        case 8:
+#if defined(_MSC_VER) && defined(_M_IX86)
+            if (!((uintptr_t) p & 7)) InterlockedExchange64((volatile LONG64 *) p, value);
+            else
+#endif
+            memcpy(p, &value, sizeof(value));
+            break;
+    }
+    MEMORY_BARRIER();
+    return 0;
+}
+
+static s32 unsafe_read_object(Runtime *rt, JClass *clazz) {
+    c8 *p = unsafe_region(rt, 1, sizeof(__refer), 1);
+    if (!p) return RUNTIME_STATUS_EXCEPTION;
+    push_ref(rt->stack, ATOMIC_LOAD_ACQUIRE_PTR((__refer *) p));
+    return 0;
+}
+
+static s32 unsafe_write_object(Runtime *rt, JClass *clazz) {
+    c8 *p = unsafe_region(rt, 1, sizeof(__refer), 1);
+    if (!p) return RUNTIME_STATUS_EXCEPTION;
+    Instance *base = localvar_getRefer(rt->localvar, 1);
+    Instance *value = localvar_getRefer(rt->localvar, 4);
+    if (base && base->mb.type == MEM_TYPE_ARR && !jarray_reference_store_check(base, value)) {
+        push_ref(rt->stack, exception_create(JVM_EXCEPTION_ARRAYSTORE, rt));
+        return RUNTIME_STATUS_EXCEPTION;
+    }
+    if (!base) gc_expose_address(rt, value);
+    ATOMIC_STORE_RELEASE_PTR((__refer *) p, value);
+    MEMORY_BARRIER();
+    return 0;
+}
+
+static s32 unsafe_fill_bytes(Runtime *rt, JClass *clazz) {
+    s32 n = localvar_getInt(rt->localvar, 4);
+    c8 *dst = unsafe_region(rt, 1, n, 0);
+    if (!dst) return RUNTIME_STATUS_EXCEPTION;
+    memset(dst, localvar_getInt(rt->localvar, 5), n);
+    return 0;
+}
+
+static s32 unsafe_copy_bytes(Runtime *rt, JClass *clazz) {
+    s32 n = localvar_getInt(rt->localvar, 7);
+    c8 *src = unsafe_region(rt, 1, n, 0);
+    if (!src) return RUNTIME_STATUS_EXCEPTION;
+    c8 *dst = unsafe_region(rt, 4, n, 0);
+    if (!dst) return RUNTIME_STATUS_EXCEPTION;
+    memmove(dst, src, n);
+    return 0;
+}
+
 s32 com_misc_Unsafe_objectFieldBase(Runtime *runtime, JClass *clazz) {
     s32 pos = 0;
     Instance *unsafe = localvar_getRefer(runtime->localvar, pos);
@@ -2183,6 +2345,7 @@ s32 com_misc_Unsafe_objectFieldBase(Runtime *runtime, JClass *clazz) {
     Instance *ins = localvar_getRefer(runtime->localvar, pos);
     // Generic base: arrays expose the element area, plain objects the field area.
     // JDK convention: a null base means offsets are absolute addresses (base 0).
+    gc_expose_address(runtime, ins);
     push_long(runtime->stack, ins ? (s64) (intptr_t) instance_data_base(ins) : 0);
     return 0;
 }
@@ -2253,6 +2416,7 @@ s32 com_misc_Unsafe_compareAndSwapObject(Runtime *runtime, JClass *clazz) {
         return RUNTIME_STATUS_EXCEPTION;
     } else {
         c8 *src = ins ? instance_data_base(ins) + offset : (c8 *) (intptr_t) offset;
+        if (!ins) gc_expose_address(runtime, newv);
         s32 ret = 0;
         if (sizeof(__refer) == 8) {
             ret = (s32) ATOMIC_CAS64((s64 *) src, (s64) (intptr_t) oldv, (s64) (intptr_t) newv);
@@ -2343,16 +2507,20 @@ s32 com_misc_Unsafe_unpack(Runtime *runtime, JClass *clazz) {
 }
 
 s32 com_misc_Unsafe_getAddress(Runtime *runtime, JClass *clazz) {
+    gc_disable_moving(runtime->jvm); /* untyped pointer, ownership unknown */
     s32 pos = 0;
     Instance *unsafe = localvar_getRefer(runtime->localvar, pos);
     pos++;
     s64 address = localvar_getLong(runtime->localvar, pos);
 
-    push_long(runtime->stack, (s64) (intptr_t) (*(__refer *) (intptr_t) address));
+    uintptr_t value;
+    memcpy(&value, (void *) (intptr_t) address, sizeof(value));
+    push_long(runtime->stack, (s64) value);
     return 0;
 }
 
 s32 com_misc_Unsafe_putAddress(Runtime *runtime, JClass *clazz) {
+    gc_disable_moving(runtime->jvm);
     s32 pos = 0;
     Instance *unsafe = localvar_getRefer(runtime->localvar, pos);
     pos++;
@@ -2360,7 +2528,8 @@ s32 com_misc_Unsafe_putAddress(Runtime *runtime, JClass *clazz) {
     pos += 2;
     s64 x = localvar_getLong(runtime->localvar, pos);
 
-    *(__refer *) (intptr_t) address = (__refer) (intptr_t) x;
+    uintptr_t value = (uintptr_t) x;
+    memcpy((void *) (intptr_t) address, &value, sizeof(value));
     return 0;
 }
 
@@ -2428,6 +2597,8 @@ static java_native_method METHODS_REFLECT_TABLE[] = {
     {"org/mini/vm/RefNative", "heap_endian", "()I", org_mini_vm_RefNative_heap_little_endian},
     {"org/mini/reflect/ReflectClass", "mapClass", "(J)V", org_mini_reflect_ReflectClass_mapClass},
     {"org/mini/reflect/ReflectField", "mapField", "(J)V", org_mini_reflect_ReflectField_mapField},
+    {"org/mini/reflect/ReflectField", "getFieldRef", "(Ljava/lang/Object;J)Ljava/lang/Object;", reflect_get_ref},
+    {"org/mini/reflect/ReflectField", "setFieldRef", "(Ljava/lang/Object;JLjava/lang/Object;)V", reflect_set_ref},
     {"org/mini/reflect/ReflectField", "getFieldVal", "(Ljava/lang/Object;J)J", org_mini_reflect_ReflectField_getFieldVal},
     {"org/mini/reflect/ReflectField", "setFieldVal", "(Ljava/lang/Object;JJ)V", org_mini_reflect_ReflectField_setFieldVal},
     {"org/mini/reflect/ReflectMethod", "mapMethod", "(J)V", org_mini_reflect_ReflectMethod_mapMethod},
@@ -2446,6 +2617,12 @@ static java_native_method METHODS_REFLECT_TABLE[] = {
     {"org/mini/reflect/DirectMemObj", "copyTo0", "(ILjava/lang/Object;II)V", org_mini_reflect_DirectMemObj_copyTo0},
     {"org/mini/reflect/DirectMemObj", "copyFrom0", "(ILjava/lang/Object;II)V", org_mini_reflect_DirectMemObj_copyFrom0},
     {"sun/misc/Unsafe", "objectFieldOffset", "(J)J", com_misc_Unsafe_objectFieldOffset},
+    {"sun/misc/Unsafe", "readBits", "(Ljava/lang/Object;JI)J", unsafe_read_bits},
+    {"sun/misc/Unsafe", "writeBits", "(Ljava/lang/Object;JIJ)V", unsafe_write_bits},
+    {"sun/misc/Unsafe", "getObjectVolatile", "(Ljava/lang/Object;J)Ljava/lang/Object;", unsafe_read_object},
+    {"sun/misc/Unsafe", "putObjectVolatile", "(Ljava/lang/Object;JLjava/lang/Object;)V", unsafe_write_object},
+    {"sun/misc/Unsafe", "fillBytes", "(Ljava/lang/Object;JIB)V", unsafe_fill_bytes},
+    {"sun/misc/Unsafe", "copyBytes", "(Ljava/lang/Object;JLjava/lang/Object;JI)V", unsafe_copy_bytes},
     {"sun/misc/Unsafe", "objectFieldBase", "(Ljava/lang/Object;)J", com_misc_Unsafe_objectFieldBase},
     {"sun/misc/Unsafe", "staticFieldOffset", "(J)J", com_misc_Unsafe_staticFieldOffset},
     {"sun/misc/Unsafe", "compareAndSwapInt", "(Ljava/lang/Object;JII)Z", com_misc_Unsafe_compareAndSwapInt},

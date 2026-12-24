@@ -903,10 +903,10 @@ __refer jthread_get_stackframe_value(MiniJVM *jvm, Instance *ins) {
 void jthread_set_stackframe_value(MiniJVM *jvm, Instance *ins, __refer val) {
     c8 *ptr = getInstanceFieldPtr(ins, jvm->shortcut.thread_stackFrame);
     setFieldLong(ptr, (s64) (intptr_t) val);
-    if (val && !GCFLAG_JTHREAD_GET(ins->mb.gcflag)) {
+    if (val && !GCFLAG_JTHREAD_GET(ATOMIC_LOAD_ACQUIRE8(&ins->mb.gcflag))) {
         //first attach: register in the capturable side list (immix only);
         //later clears keep the flag but pass val=NULL so no re-registration
-        GCFLAG_JTHREAD_SET(ins->mb.gcflag);
+        gc_publish_flag(&ins->mb, GCFLAG_JTHREAD);
         gc_side_register_jthread_for_jvm(jvm, ins);
     }
 }
@@ -926,11 +926,34 @@ void jthread_set_daemon_value(Instance *ins, Runtime *runtime, s32 daemon) {
     }
 }
 
+static inline u32 new_identity_hash(MemoryBlock *mb) {
+    u64 address = (u64) (uintptr_t) mb;
+    u32 hash = (u32) (address ^ (address >> 32));
+    return hash ? hash : 1;
+}
+
+/* The tag and payload are separate locations. Serialize plain-word
+ * accesses with inflation so a new pointer can never be read as a hash.
+ * The published monitor is immutable as far as identity is concerned. */
+s32 object_identity_hash(Runtime *runtime, Instance *object) {
+    if (!object) return 0;
+    MemoryBlock *mb = &object->mb;
+    ThreadLock *tl = jthreadlock_get(mb);
+    if (tl) return (s32) tl->identity_hash;
+
+    spin_lock(&runtime->jvm->monitor_create_lock);
+    tl = jthreadlock_get(mb);
+    if (!tl && !mb->mark_word) mb->mark_word = new_identity_hash(mb);
+    u32 hash = tl ? tl->identity_hash : (u32) mb->mark_word;
+    spin_unlock(&runtime->jvm->monitor_create_lock);
+    return (s32) hash;
+}
+
 void jthreadlock_create(Runtime *runtime, MemoryBlock *mb) {
     /* Java recursion is tracked separately. On Windows a plain mutex uses
      * a critical section, so uncontended calls stay in user space. */
     spin_lock(&runtime->jvm->monitor_create_lock);
-    if (!mb->thread_lock) {
+    if ((ATOMIC_LOAD_ACQUIRE8(&mb->gcflag) & GCFLAG_WORD_MASK) == GCWORD_HASH) {
         ThreadLock *tl = jvm_calloc(sizeof(ThreadLock));
         if (tl) {
 #if defined(_TTHREAD_WIN32_)
@@ -941,7 +964,9 @@ void jthreadlock_create(Runtime *runtime, MemoryBlock *mb) {
             if (status == thrd_success) {
                 spin_init(&tl->metadata_lock, 0);
                 tl->object = mb;
-                ATOMIC_STORE_RELEASE_PTR(&mb->thread_lock, tl);
+                tl->identity_hash = mb->mark_word ? (u32) mb->mark_word : new_identity_hash(mb);
+                mb->mark_word = (uintptr_t) tl;
+                gc_publish_flag(mb, GCWORD_MONITOR);
             } else {
                 jvm_free(tl);
             }
@@ -951,16 +976,16 @@ void jthreadlock_create(Runtime *runtime, MemoryBlock *mb) {
 }
 
 static ThreadLock *jthreadlock_get_or_create(Runtime *runtime, MemoryBlock *mb) {
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    ThreadLock *tl = jthreadlock_get(mb);
     if (!tl) {
         jthreadlock_create(runtime, mb);
-        tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+        tl = jthreadlock_get(mb);
     }
     return tl; //NULL only on monitor OOM: callers must fail closed
 }
 
 void jthreadlock_destroy(MemoryBlock *mb) {
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    ThreadLock *tl = jthreadlock_get(mb);
     if (tl) {
         if (tl->owner_thread || tl->recursion_count || tl->enter_waiter_count ||
             tl->wait_waiter_count || tl->owner_prev || tl->owner_next) {
@@ -972,7 +997,8 @@ void jthreadlock_destroy(MemoryBlock *mb) {
         }
         thread_lock_dispose(tl);
         jvm_free(tl);
-        mb->thread_lock = NULL;
+        mb->mark_word = 0;
+        mb->gcflag &= ~GCFLAG_WORD_MASK;
     }
 }
 
@@ -1088,7 +1114,7 @@ s32 jthread_lock(MemoryBlock *mb, Runtime *runtime) {
 
 s32 jthread_unlock(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock); //never create on unlock
+    ThreadLock *tl = jthreadlock_get(mb); //never create on unlock
     if (!tl) return -1;
     JavaThreadInfo *ti = runtime->thrd_info;
     if (ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != ti || tl->recursion_count == 0) {
@@ -1123,7 +1149,7 @@ s32 jthread_unlock(MemoryBlock *mb, Runtime *runtime) {
 
 s32 jthread_notify(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    ThreadLock *tl = jthreadlock_get(mb);
     if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != runtime->thrd_info || tl->recursion_count == 0) {
         return -1; //not owner: IllegalMonitorState
     }
@@ -1133,7 +1159,7 @@ s32 jthread_notify(MemoryBlock *mb, Runtime *runtime) {
 
 s32 jthread_notifyAll(MemoryBlock *mb, Runtime *runtime) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    ThreadLock *tl = jthreadlock_get(mb);
     if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != runtime->thrd_info || tl->recursion_count == 0) {
         return -1; //not owner: IllegalMonitorState
     }
@@ -1191,7 +1217,7 @@ s32 jthread_resume(Runtime *runtime) {
 
 s32 jthread_waitTime(MemoryBlock *mb, Runtime *runtime, s64 waitms) {
     if (mb == NULL)return -1;
-    ThreadLock *tl = (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&mb->thread_lock);
+    ThreadLock *tl = jthreadlock_get(mb);
     JavaThreadInfo *ti = runtime->thrd_info;
     /* A condition wait must actually own the underlying mutex. */
     if (!tl || ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread) != ti || tl->recursion_count == 0) {
@@ -1374,6 +1400,15 @@ s32 check_throw_interruptexception(Runtime *runtime) {
     return RUNTIME_STATUS_EXCEPTION;
 }
 
+/* Only the interpreter and generated Java polls have published the
+ * operand stack. Generic pauses inside VM helpers are not move-safe. */
+s32 check_java_poll(Runtime *runtime) {
+    runtime->thrd_info->at_java_poll = 1;
+    s32 status = check_suspend_and_pause(runtime);
+    runtime->thrd_info->at_java_poll = 0;
+    return status;
+}
+
 s32 check_suspend_and_pause(Runtime *runtime) {
     JavaThreadInfo *threadInfo = runtime->thrd_info;
     MiniJVM *jvm = runtime->jvm;
@@ -1484,7 +1519,6 @@ Instance *jarray_create_by_type_name(Runtime *runtime, s32 count, Utf8String *na
 s32 jarray_destroy(Instance *arr) {
     if (arr && arr->mb.type == MEM_TYPE_ARR) {
         jthreadlock_destroy(&arr->mb);
-        arr->mb.thread_lock = NULL;
         jarray_set_length(arr, -1);
         //malloc backend only: Immix arrays are reclaimed by the block sweep,
         //memoryblock_destroy is never called for them on that backend.
@@ -1727,15 +1761,19 @@ Instance *instance_copy(Runtime *runtime, Instance *src, s32 deep_copy) {
         return NULL;
     }
     if (insSize < 0) return NULL;
-    s32 headerSize = src->mb.type == MEM_TYPE_ARR ? JVM_ARRAY_HEADER_SIZE : JVM_INSTANCE_HEADER_SIZE;
     Instance *dst = gc_obj_alloc(runtime, insSize,
                                  src->mb.type == MEM_TYPE_ARR
                                      ? IMMIX_OBJECT_ARRAY
                                      : IMMIX_OBJECT_INSTANCE);
     if (!dst) return NULL;
-    memcpy(dst, src, headerSize); //arrays copy length+reserved with the header
-    dst->mb.thread_lock = NULL;
-    dst->mb.gcflag = src->mb.gcflag;
+    /* A Java clone has a fresh identity, no monitor and no address pin. */
+    dst->mb.mark_word = 0;
+    dst->mb.clazz = src->mb.clazz;
+    dst->mb.type = src->mb.type;
+    dst->mb.arr_type_index = src->mb.arr_type_index;
+    if (src->mb.type == MEM_TYPE_ARR) jarray_set_length(dst, jarray_length(src));
+    dst->mb.gcflag = ATOMIC_LOAD_ACQUIRE8(&src->mb.gcflag) &
+                     ~(GCFLAG_ADDRESS_EXPOSED | GCFLAG_WORD_MASK);
     GCFLAG_REG_CLEAR(dst->mb.gcflag);
     GCFLAG_FINALIZED_CLEAR(dst->mb.gcflag);
     dst->mb.garbage_mark = 0;
@@ -1785,6 +1823,8 @@ Instance *instance_copy(Runtime *runtime, Instance *src, s32 deep_copy) {
     if (!gc_backend_is_immix(runtime->jvm)) {
         //immix: enumerated by block bitmap
         gc_obj_reg(runtime, dst);
+    } else if (dst->mb.type == MEM_TYPE_INS) {
+        gc_side_register_instance_immix(runtime->jvm->collector, dst);
     }
     return dst;
 }
@@ -2773,7 +2813,7 @@ s32 thread_owns_lock(Runtime *runtime, MemoryBlock *lock) {
 Runtime *find_thread_holding_lock(MiniJVM *jvm, MemoryBlock *lock) {
     // 注意：这里需要遍历所有线程，实际实现中应该维护一个线程列表
     // 这里作为简化实现，直接检查锁的拥有者
-    ThreadLock *tl = lock ? (ThreadLock *) ATOMIC_LOAD_ACQUIRE_PTR(&lock->thread_lock) : NULL;
+    ThreadLock *tl = lock ? jthreadlock_get(lock) : NULL;
     if (tl) {
         JavaThreadInfo *owner_info = (JavaThreadInfo *) ATOMIC_LOAD_ACQUIRE_PTR(&tl->owner_thread);
         if (owner_info) {

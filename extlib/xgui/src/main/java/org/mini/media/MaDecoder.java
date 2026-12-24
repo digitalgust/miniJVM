@@ -47,6 +47,7 @@ public class MaDecoder extends MaDataSource {
         if (data == null) {
             throw new NullPointerException();
         }
+        this.audioData = data;
         handle = MiniAudio.ma_decoder_init_memory_ex(data, format, channels, sampleRate);
         MiniAudio.ma_decoder_get_para(handle, para);
     }

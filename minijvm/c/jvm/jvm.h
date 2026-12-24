@@ -28,7 +28,7 @@ extern "C" {
 
 //=======================  micro define  =============================
 //_JVM_DEBUG  01=thread info, 02=garage  , 03=class_load & jit info, 04=method call,  06=all bytecode
-#define _JVM_DEBUG_LOG_LEVEL 0
+#define _JVM_DEBUG_LOG_LEVEL 02
 //_JVM_DEBUG_GARBAGE_DUMP 01=count instance , 02=print every object create/destroy
 #define _JVM_DEBUG_GARBAGE_DUMP 0
 #define _JVM_DEBUG_METHOD_PROFILE 0
@@ -486,7 +486,7 @@ typedef struct _JdwpClient JdwpClient;
 
 typedef s32 (*java_native_fun)(Runtime *runtime, JClass *p);
 
-typedef void (*jni_fun)(__refer);
+typedef void (*jni_fun)(MiniJVM *jvm);
 
 enum {
     JVM_ERROR_OUTOFMEMORY,
@@ -750,6 +750,16 @@ void profile_slow_call_unregister_class(MiniJVM *jvm, JClass *clazz);
 
 //======================= MEM_OBJ =============================
 
+/* An externally observable address must remain stable for this object's
+ * lifetime. This bit is neither a strong root nor inherited by clone. */
+#define GCFLAG_ADDRESS_EXPOSED 0x04
+/* Low two bits describe mark_word. No pointer bits are borrowed, so a
+ * 32-bit build can carry all 32 hash bits. Zero is an unassigned hash. */
+#define GCFLAG_WORD_MASK       0x03
+#define GCWORD_HASH            0x00
+#define GCWORD_MONITOR         0x01
+#define GCWORD_FORWARDED       0x02
+#define GCWORD_RESERVED        0x03
 #define GCFLAG_REG_SET(reg_v) (reg_v = (0x80 | reg_v))
 #define GCFLAG_REG_GET(reg_v) (0x80 & reg_v)
 #define GCFLAG_REG_CLEAR(reg_v) (reg_v = (0x7F & reg_v))
@@ -762,8 +772,9 @@ void profile_slow_call_unregister_class(MiniJVM *jvm, JClass *clazz);
 #define GCFLAG_JLOADER_SET(reg_v) (reg_v = (0x10 | reg_v))
 #define GCFLAG_JLOADER_GET(reg_v) (0x10 & reg_v)
 #define GCFLAG_JLOADER_CLEAR(reg_v) (reg_v = ((~0x10) & reg_v))
-#define GCFLAG_JTHREAD_SET(reg_v) (reg_v = (0x08 | reg_v))
-#define GCFLAG_JTHREAD_GET(reg_v) (0x08 & reg_v)
+#define GCFLAG_JTHREAD 0x08
+#define GCFLAG_JTHREAD_SET(reg_v) (reg_v = (GCFLAG_JTHREAD | reg_v))
+#define GCFLAG_JTHREAD_GET(reg_v) (GCFLAG_JTHREAD & reg_v)
 #define GCFLAG_JTHREAD_CLEAR(reg_v) (reg_v = ((~0x08) & reg_v))
 
 /* Object header: the three GC links live in external structures
@@ -771,7 +782,7 @@ void profile_slow_call_unregister_class(MiniJVM *jvm, JClass *clazz);
  * pointer slot is gone — fields and elements are inline storage. */
 typedef struct _MemoryBlock {
     JClass *clazz; //x64:  0..7
-    ThreadLock *volatile thread_lock; //x64:  8..15
+    volatile uintptr_t mark_word; //x64: 8..15, tagged by gcflag & GCFLAG_WORD_MASK
     s32 heap_size; //x64: 16..19
     u8 type; //x64: 20
     u8 garbage_mark; //x64: 21
@@ -1707,6 +1718,9 @@ struct _JavaThreadInfo {
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     SlowCallTraceCtx *slow_call_ctx;
 #endif
+    u8 at_java_poll; /* published under vm_share while parked for GC */
+    u8 callback_idle; /* explicitly parked cooperative callback runtime */
+    u32 callback_depth;
 };
 
 
@@ -2095,6 +2109,46 @@ typedef struct _JavaNativeMethod {
     java_native_fun func_pointer;
 } java_native_method;
 
+/* Optional native library ABI. Export a descriptor in addition to JNI_OnLoad.
+ * Register through this API. Raw Java addresses may be borrowed for a native
+ * call only. Before retaining one, expose its owner and keep a strong root
+ * for the whole borrow. Exposure alone never changes reachability. */
+typedef struct MiniJVMNativeGC {
+    s32 (*register_methods)(MiniJVM *, java_native_method *, s32);
+    void (*expose_address)(Runtime *, Instance *);
+} MiniJVMNativeGC;
+
+#define MINI_JVM_NATIVE_GC_SYMBOL "MiniJVM_NativeGC_v1"
+typedef struct MiniJVMNativeEntry {
+    jni_fun legacy;
+    void (*load)(MiniJVM *, const MiniJVMNativeGC *);
+} MiniJVMNativeEntry;
+
+/* V2 keeps the V1 descriptor and table layouts intact. Each successful
+ * pin is a counted strong root until unpin. Use group 0 for simple pairs,
+ * or a nonzero native resource key for bulk release on destruction.
+ * Pin from a running VM native frame with a live owner, before publishing
+ * the address. Stop all access before releasing the last reference. */
+typedef struct MiniJVMNativeGC2 {
+    MiniJVMNativeGC v1;
+    s32 (*pin)(Runtime *runtime, Instance *owner, uintptr_t group);
+    s32 (*unpin)(MiniJVM *jvm, Instance *owner, uintptr_t group);
+    void (*unpin_group)(MiniJVM *jvm, uintptr_t group);
+    /* Dedicated native callback runtimes only. Enter before touching the
+     * Java stack, leave after consuming the result and dropping all borrows. */
+    void (*callback_scope)(Runtime *runtime, s32 enter);
+} MiniJVMNativeGC2;
+
+#define MINI_JVM_NATIVE_GC_SYMBOL_V2 "MiniJVM_NativeGC_v2"
+typedef struct MiniJVMNativeEntry2 {
+    jni_fun legacy;
+    void (*load)(MiniJVM *, const MiniJVMNativeGC2 *);
+} MiniJVMNativeEntry2;
+
+const MiniJVMNativeGC2 *native_gc_api_v2(void);
+s32 native_init_library(MiniJVM *jvm, jni_fun legacy, const MiniJVMNativeEntry *entry,
+                        const MiniJVMNativeEntry2 *entry2);
+
 java_native_method *find_native_method(MiniJVM *jvm, c8 const *cls_name, c8 const *method_name, c8 const *method_type);
 
 s32 invoke_native_method(MiniJVM *jvm, Runtime *runtime, JClass *p, c8 const *cls_name, c8 const *method_name, c8 const *type);
@@ -2348,6 +2402,7 @@ struct _ThreadLock {
 
     JavaThreadInfo *owner_thread; //current owner (NULL when free/waiting)
     u32 recursion_count; //java re-entry depth
+    u32 identity_hash; //immutable after the monitor is published
 
     MemoryBlock *object; //reverse pointer: held/waiting/entering GC root
 
@@ -2418,7 +2473,7 @@ struct _MiniJVM {
     GcCollector *collector;
     Instance *out_of_memory_error; //preallocated: allocation failure cannot allocate its exception
     ArrayList *shutdown_hook; //shutdown hook ,it contains thread instance
-    c8 *gc_backend; //NULL|immix|malloc , select the Java object allocation backend
+    c8 *gc_backend; //NULL defaults to immix. Only immix-move enables relocation
 
     ShortCut shortcut;
 

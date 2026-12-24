@@ -255,22 +255,11 @@ public final class String implements java.io.Serializable, Comparable<String>, C
      */
     public String(byte bytes[], int off, int len, String enc)
             throws UnsupportedEncodingException {
-        // Validate before entering the native fast path.  Besides matching the
-        // other String constructors, this guarantees that a failed range check
-        // can never leave this String with a null value array.
         if (off < 0 || len < 0 || off > bytes.length - len) {
             throw new StringIndexOutOfBoundsException();
         }
-        if ("utf-8".equalsIgnoreCase(enc)) {//speedup
-            // The native decoder installs one exactly-sized char[] directly.
-            // Preallocating DEFAULT_CAP here creates an immediately-dead array
-            // for non-trivial input and forces an extra managed allocation.
-            RefNative.stringFromUtf8Bytes(this, bytes, off, len);
-        } else {
-            char[] value = (Helper.byteToCharArray(bytes, off, len, enc));
-            this.count = value.length;
-            this.value = value;
-        }
+        this.value = Helper.byteToCharArray(bytes, off, len, enc);
+        this.count = value.length;
     }
 
     /**

@@ -3294,7 +3294,7 @@ s32 jdwp_client_process(JdwpServer *jdwpserver, JdwpClient *client) {
                     break;
                 }
                 jdwppacket_set_err(res, JDWP_ERROR_NONE);
-                ThreadLock *tl = obj->mb.thread_lock;
+                ThreadLock *tl = jthreadlock_get(&obj->mb);
                 if (!tl) {
                     jdwppacket_write_refer(res, NULL);
                     jdwppacket_write_int(res, 0);

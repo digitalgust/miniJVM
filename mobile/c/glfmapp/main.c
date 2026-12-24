@@ -30,11 +30,11 @@ static GLFMDisplay *glfm_display;
 static void register_display(GLFMDisplay *display) {
     Runtime *runtime = getRuntimeCurThread(&jnienv);
     if (!runtime) return;
-    jthread_block_exit(runtime);
+    refers.gc->callback_scope(runtime, 1);
     glfm_display = display;
     push_long(runtime->stack, (s64)(intptr_t)display);
     call_method(refers.jvm, "org/mini/glfm/GlfmCallBackImpl", "glinit", "(J)V", runtime);
-    jthread_block_enter(runtime);
+    refers.gc->callback_scope(runtime, 0);
 }
 
 

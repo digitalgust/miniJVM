@@ -366,6 +366,10 @@ public class GL_java_2_c {
                         }
                         nativeArgvCode += curArgvType + curArgvName;
                     }
+                    // GLES retains client arrays beyond the call (a null array is a VBO offset).
+                    if ("glVertexAttribPointer".equals(methodName) || "glVertexAttribIPointer".equals(methodName)) {
+                        varCode += "    gui_expose_address(runtime, ppointer);\n";
+                    }
                     funcBodyCode = funcBodyCode.replace(GET_VAR, varCode);
                     funcBodyCode = funcBodyCode.replace(NATIVE_ARGV, nativeArgvCode);
                     funcBodyCode = funcBodyCode.replace(RELEASE_MEM, releaseMemCode);

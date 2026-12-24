@@ -27,7 +27,6 @@
 package java.lang.reflect;
 
 import org.mini.reflect.ReflectArray;
-import org.mini.vm.RefNative;
 
 /**
  * The <code>Array</code> class provides static methods to dynamically create
@@ -118,19 +117,19 @@ public final class Array {
      */
     public static int getLength(Object array)
         throws IllegalArgumentException {
-        return ReflectArray.getLength(array);
+        if (array instanceof Object[]) return ((Object[]) array).length;
+        if (array instanceof boolean[]) return ((boolean[]) array).length;
+        if (array instanceof byte[]) return ((byte[]) array).length;
+        if (array instanceof short[]) return ((short[]) array).length;
+        if (array instanceof char[]) return ((char[]) array).length;
+        if (array instanceof int[]) return ((int[]) array).length;
+        if (array instanceof long[]) return ((long[]) array).length;
+        if (array instanceof float[]) return ((float[]) array).length;
+        if (array instanceof double[]) return ((double[]) array).length;
+        if (array == null) throw new NullPointerException();
+        throw new IllegalArgumentException();
     }
 
-
-    static private void checkExeception(Object array, int index, Class clazz) throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        if (array == null) {
-            throw new NullPointerException();
-        } else if (index < 0 || index >= ReflectArray.getLength(array)) {
-            throw new IndexOutOfBoundsException();
-        } else if (!array.getClass().isArray() || (clazz != null && array.getClass() != clazz)) {
-            throw new IllegalArgumentException();
-        }
-    }
 
     /**
      * Returns the value of the indexed component in the specified array object.
@@ -150,31 +149,17 @@ public final class Array {
      */
     public static Object get(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        if (array == null) {
-            throw new NullPointerException();
-        }
-        if (array instanceof boolean[]) {
-            return (Boolean) getBoolean(array, index);
-        } else if (array instanceof byte[]) {
-            return (Byte) getByte(array, index);
-        } else if (array instanceof short[]) {
-            return (Short) getShort(array, index);
-        } else if (array instanceof char[]) {
-            return (Character) getChar(array, index);
-        } else if (array instanceof int[]) {
-            return (Integer) getInt(array, index);
-        } else if (array instanceof long[]) {
-            return (Long) getLong(array, index);
-        } else if (array instanceof float[]) {
-            return (Float) getFloat(array, index);
-        } else if (array instanceof double[]) {
-            return (Double) getDouble(array, index);
-        } else {
-            checkExeception(array, index, null);
-            int pos = index * RefNative.refIdSize();
-            return RefNative.heap_get_ref(ReflectArray.getBodyPtr(array), pos);
-        }
-
+        if (array instanceof Object[]) return ((Object[]) array)[index];
+        if (array instanceof boolean[]) return ((boolean[]) array)[index];
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        if (array instanceof char[]) return ((char[]) array)[index];
+        if (array instanceof int[]) return ((int[]) array)[index];
+        if (array instanceof long[]) return ((long[]) array)[index];
+        if (array instanceof float[]) return ((float[]) array)[index];
+        if (array instanceof double[]) return ((double[]) array)[index];
+        if (array == null) throw new NullPointerException();
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -195,9 +180,9 @@ public final class Array {
      */
     public static boolean getBoolean(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, boolean[].class);
-        int pos = index * 1;
-        return RefNative.heap_get_byte(ReflectArray.getBodyPtr(array), pos) != 0;
+        if (array instanceof boolean[]) return ((boolean[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -218,9 +203,9 @@ public final class Array {
      */
     public static byte getByte(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, byte[].class);
-        int pos = index * Byte.BYTES;
-        return RefNative.heap_get_byte(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -241,9 +226,9 @@ public final class Array {
      */
     public static char getChar(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, char[].class);
-        int pos = index * Character.BYTES;
-        return (char) RefNative.heap_get_short(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof char[]) return ((char[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -264,9 +249,10 @@ public final class Array {
      */
     public static short getShort(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, short[].class);
-        int pos = index * Short.BYTES;
-        return RefNative.heap_get_short(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -287,9 +273,12 @@ public final class Array {
      */
     public static int getInt(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, int[].class);
-        int pos = index * Integer.BYTES;
-        return RefNative.heap_get_int(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        if (array instanceof char[]) return ((char[]) array)[index];
+        if (array instanceof int[]) return ((int[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -310,9 +299,13 @@ public final class Array {
      */
     public static long getLong(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, long[].class);
-        int pos = index * Long.BYTES;
-        return RefNative.heap_get_long(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        if (array instanceof char[]) return ((char[]) array)[index];
+        if (array instanceof int[]) return ((int[]) array)[index];
+        if (array instanceof long[]) return ((long[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -333,9 +326,14 @@ public final class Array {
      */
     public static float getFloat(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, float[].class);
-        int pos = index * Float.BYTES;
-        return RefNative.heap_get_float(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        if (array instanceof char[]) return ((char[]) array)[index];
+        if (array instanceof int[]) return ((int[]) array)[index];
+        if (array instanceof long[]) return ((long[]) array)[index];
+        if (array instanceof float[]) return ((float[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -356,9 +354,15 @@ public final class Array {
      */
     public static double getDouble(Object array, int index)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, double[].class);
-        int pos = index * Double.BYTES;
-        return RefNative.heap_get_double(ReflectArray.getBodyPtr(array), pos);
+        if (array instanceof byte[]) return ((byte[]) array)[index];
+        if (array instanceof short[]) return ((short[]) array)[index];
+        if (array instanceof char[]) return ((char[]) array)[index];
+        if (array instanceof int[]) return ((int[]) array)[index];
+        if (array instanceof long[]) return ((long[]) array)[index];
+        if (array instanceof float[]) return ((float[]) array)[index];
+        if (array instanceof double[]) return ((double[]) array)[index];
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -379,33 +383,24 @@ public final class Array {
      */
     public static void set(Object array, int index, Object value)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        if (array == null) {
-            throw new NullPointerException();
-        }
-        if (array instanceof boolean[]) {
-            setBoolean(array, index, (Boolean) value);
-        } else if (array instanceof byte[]) {
-            setByte(array, index, (Byte) value);
-        } else if (array instanceof short[]) {
-            setShort(array, index, (Short) value);
-        } else if (array instanceof char[]) {
-            setChar(array, index, (Character) value);
-        } else if (array instanceof int[]) {
-            setInt(array, index, (Integer) value);
-        } else if (array instanceof long[]) {
-            setLong(array, index, (Long) value);
-        } else if (array instanceof float[]) {
-            setFloat(array, index, (Float) value);
-        } else if (array instanceof double[]) {
-            setDouble(array, index, (Double) value);
-        } else {
-            checkExeception(array, index, null);
-            if (value != null && !array.getClass().getComponentType().isInstance(value)) {
+        if (array instanceof Object[]) {
+            try {
+                ((Object[]) array)[index] = value;
+            } catch (ArrayStoreException ex) {
                 throw new IllegalArgumentException();
             }
-            int pos = index * RefNative.refIdSize();
-            RefNative.heap_put_ref(ReflectArray.getBodyPtr(array), pos, value);
+            return;
         }
+        if (value instanceof Boolean) { setBoolean(array, index, (Boolean) value); return; }
+        if (value instanceof Byte) { setByte(array, index, (Byte) value); return; }
+        if (value instanceof Short) { setShort(array, index, (Short) value); return; }
+        if (value instanceof Character) { setChar(array, index, (Character) value); return; }
+        if (value instanceof Integer) { setInt(array, index, (Integer) value); return; }
+        if (value instanceof Long) { setLong(array, index, (Long) value); return; }
+        if (value instanceof Float) { setFloat(array, index, (Float) value); return; }
+        if (value instanceof Double) { setDouble(array, index, (Double) value); return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -427,9 +422,9 @@ public final class Array {
      */
     public static void setBoolean(Object array, int index, boolean z)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, boolean[].class);
-        int pos = index * Byte.BYTES;
-        RefNative.heap_put_byte(ReflectArray.getBodyPtr(array), pos, z ? (byte) 1 : 0);
+        if (array instanceof boolean[]) { ((boolean[]) array)[index] = z; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -451,9 +446,14 @@ public final class Array {
      */
     public static void setByte(Object array, int index, byte b)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, byte[].class);
-        int pos = index * Byte.BYTES;
-        RefNative.heap_put_byte(ReflectArray.getBodyPtr(array), pos, b);
+        if (array instanceof byte[]) { ((byte[]) array)[index] = b; return; }
+        if (array instanceof short[]) { ((short[]) array)[index] = b; return; }
+        if (array instanceof int[]) { ((int[]) array)[index] = b; return; }
+        if (array instanceof long[]) { ((long[]) array)[index] = b; return; }
+        if (array instanceof float[]) { ((float[]) array)[index] = b; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = b; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -475,9 +475,13 @@ public final class Array {
      */
     public static void setChar(Object array, int index, char c)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, char[].class);
-        int pos = index * Character.BYTES;
-        RefNative.heap_put_short(ReflectArray.getBodyPtr(array), pos, (short) c);
+        if (array instanceof char[]) { ((char[]) array)[index] = c; return; }
+        if (array instanceof int[]) { ((int[]) array)[index] = c; return; }
+        if (array instanceof long[]) { ((long[]) array)[index] = c; return; }
+        if (array instanceof float[]) { ((float[]) array)[index] = c; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = c; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -499,9 +503,13 @@ public final class Array {
      */
     public static void setShort(Object array, int index, short s)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, short[].class);
-        int pos = index * Short.BYTES;
-        RefNative.heap_put_short(ReflectArray.getBodyPtr(array), pos, s);
+        if (array instanceof short[]) { ((short[]) array)[index] = s; return; }
+        if (array instanceof int[]) { ((int[]) array)[index] = s; return; }
+        if (array instanceof long[]) { ((long[]) array)[index] = s; return; }
+        if (array instanceof float[]) { ((float[]) array)[index] = s; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = s; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -523,9 +531,12 @@ public final class Array {
      */
     public static void setInt(Object array, int index, int i)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, int[].class);
-        int pos = index * Integer.BYTES;
-        RefNative.heap_put_int(ReflectArray.getBodyPtr(array), pos, i);
+        if (array instanceof int[]) { ((int[]) array)[index] = i; return; }
+        if (array instanceof long[]) { ((long[]) array)[index] = i; return; }
+        if (array instanceof float[]) { ((float[]) array)[index] = i; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = i; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -547,9 +558,11 @@ public final class Array {
      */
     public static void setLong(Object array, int index, long l)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, long[].class);
-        int pos = index * Long.BYTES;
-        RefNative.heap_put_long(ReflectArray.getBodyPtr(array), pos, l);
+        if (array instanceof long[]) { ((long[]) array)[index] = l; return; }
+        if (array instanceof float[]) { ((float[]) array)[index] = l; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = l; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -571,9 +584,10 @@ public final class Array {
      */
     public static void setFloat(Object array, int index, float f)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, float[].class);
-        int pos = index * Float.BYTES;
-        RefNative.heap_put_float(ReflectArray.getBodyPtr(array), pos, f);
+        if (array instanceof float[]) { ((float[]) array)[index] = f; return; }
+        if (array instanceof double[]) { ((double[]) array)[index] = f; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
     /**
@@ -595,9 +609,14 @@ public final class Array {
      */
     public static void setDouble(Object array, int index, double d)
         throws IllegalArgumentException, ArrayIndexOutOfBoundsException {
-        checkExeception(array, index, double[].class);
-        int pos = index * Double.BYTES;
-        RefNative.heap_put_double(ReflectArray.getBodyPtr(array), pos, d);
+        if (array instanceof double[]) { ((double[]) array)[index] = d; return; }
+        checkIndex(array, index);
+        throw new IllegalArgumentException();
     }
 
+
+    private static void checkIndex(Object array, int index) {
+        int length = getLength(array);
+        if (index < 0 || index >= length) throw new ArrayIndexOutOfBoundsException(index);
+    }
 }

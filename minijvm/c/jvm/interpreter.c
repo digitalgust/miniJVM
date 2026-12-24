@@ -133,7 +133,7 @@ static s32 filterClassName(Utf8String *clsName) {
     if (offset < 0 && r->thrd_info->suspend_count) {\
         \
         r->stack->sp = sp;\
-        check_suspend_and_pause(r);\
+        check_java_poll(r);\
         if (r->thrd_info->is_stop) {\
             ret = RUNTIME_STATUS_INTERRUPT;\
             goto label_exit_while;\

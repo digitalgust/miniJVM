@@ -975,16 +975,12 @@ s32 os_load_lib_and_init(const c8 *libname, Runtime *runtime) {
     if (!hInstLibrary) {
         jvm_printf(STR_JNI_LIB_NOT_FOUND, libname);
     } else {
-        jni_fun f;
-        FARPROC fp = GetProcAddress(hInstLibrary, STR_JNI_ON_LOAD);
-        if (!fp) {
-            jvm_printf(STR_JNI_ONLOAD_NOT_FOUND, STR_JNI_ON_LOAD);
-            return 1;
-        } else {
-            f = (jni_fun) fp;
-            f(runtime->jvm);
-            return 2;
-        }
+        jni_fun legacy = (jni_fun) GetProcAddress(hInstLibrary, STR_JNI_ON_LOAD);
+        const MiniJVMNativeEntry *entry = (const MiniJVMNativeEntry *)
+                GetProcAddress(hInstLibrary, MINI_JVM_NATIVE_GC_SYMBOL);
+        const MiniJVMNativeEntry2 *entry2 = (const MiniJVMNativeEntry2 *)
+                GetProcAddress(hInstLibrary, MINI_JVM_NATIVE_GC_SYMBOL_V2);
+        return native_init_library(runtime->jvm, legacy, entry, entry2);
     }
     return 0;
 }

@@ -361,6 +361,12 @@ public class GL_java_2_c {
                         }
                         nativeArgvCode += curArgvType + curArgvName;
                     }
+                    // Client arrays and selection/feedback targets survive the GL call.
+                    if (methodName.endsWith("Pointer") || "glInterleavedArrays".equals(methodName)) {
+                        varCode += "    gui_expose_address(runtime, ppointer);\n";
+                    } else if ("glFeedbackBuffer".equals(methodName) || "glSelectBuffer".equals(methodName)) {
+                        varCode += "    gui_expose_address(runtime, pbuffer);\n";
+                    }
                     funcBodyCode = funcBodyCode.replace(GET_VAR, varCode);
                     funcBodyCode = funcBodyCode.replace(NATIVE_ARGV, nativeArgvCode);
                     funcBodyCode = funcBodyCode.replace(RELEASE_MEM, releaseMemCode);

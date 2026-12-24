@@ -4,12 +4,10 @@ package org.mini.gui;
 
 import org.mini.gui.callback.GCallBack;
 import org.mini.nanovg.Nanovg;
-import org.mini.util.SysLog;
 
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
-
-import static org.mini.gui.GToolkit.nvgRGBA;
+import java.nio.ByteOrder;
 
 
 /**
@@ -23,8 +21,7 @@ public class ImageMutable extends GImage {
     IntBuffer shadow;
     int width, heigh;
     int image_init_flag;
-    int gl_texture = -1; //source from gl texture id
-    int nvg_texture = -1;
+    private TextureResource texture;
     GGraphics g;
 
     public ImageMutable(int w, int h) {
@@ -42,9 +39,9 @@ public class ImageMutable extends GImage {
     void init(int w, int h) {
         this.width = w;
         this.heigh = h;
-        data = ByteBuffer.allocate(w * h * BYTE_PER_PIXEL);
+        data = ByteBuffer.allocate(w * h * BYTE_PER_PIXEL).order(ByteOrder.LITTLE_ENDIAN);
         shadow = data.asIntBuffer();
-        nvg_texture = -1;
+        texture = null;
     }
 
     public int getPix(int row, int col) {
@@ -135,43 +132,29 @@ public class ImageMutable extends GImage {
         }
     }
 
-    private void initimg() {
-        long vg = GCallBack.getInstance().getNvContext();
-        if (nvg_texture == -1) {
-            nvg_texture = Nanovg.nvgCreateImageRGBA(vg, width, heigh, 0, data.array());
-            gl_texture = Nanovg.nvglImageHandleGL3(vg, nvg_texture);
-        }
-    }
-
     public void updateImage() {
-        getNvgTextureId();
-        Nanovg.nvgUpdateImage(GCallBack.getInstance().getNvContext(), nvg_texture, data.array());
+        long vg = GCallBack.getInstance().getNvContext();
+        if (texture == null) {
+            // Creation already uploads the current pixels.
+            getNvgTextureId(vg);
+        } else {
+            Nanovg.nvgUpdateImage(vg, texture.id, data.array());
+        }
     }
 
-    /**
-     * MUST call by gl thread
-     *
-     * @return
-     */
+    /** Must be called on the GL thread. */
     public int getNvgTextureId() {
-        if (nvg_texture == -1) {
-            initimg();
-        }
-        return nvg_texture;
+        return getNvgTextureId(GCallBack.getInstance().getNvContext());
     }
 
-
-    /**
-     * MUST call by gl thread
-     *
-     * @return
-     */
-
+    /** Must be called on the GL thread. */
     public int getNvgTextureId(long vg) {
-        if (nvg_texture == -1) {
-            initimg();
+        if (texture == null) {
+            int id = Nanovg.nvgCreateImageRGBA(vg, width, heigh, 0, data.array());
+            if (id <= 0) return id;
+            texture = new TextureResource(id, Nanovg.nvglImageHandleGL3(vg, id));
         }
-        return nvg_texture;
+        return texture.id;
     }
 
     public int getWidth() {
@@ -193,25 +176,24 @@ public class ImageMutable extends GImage {
      */
 
     public int getGLTextureId() {
-        if (nvg_texture == -1) {
-            initimg();
-        }
-        return gl_texture;
+        if (texture == null) getNvgTextureId();
+        return texture == null ? -1 : texture.glId;
     }
 
+    // Only the handle must survive until the GL thread can delete it. This
+    // class must stay static so finalization never keeps the pixels alive.
+    private static final class TextureResource {
+        final int id;
+        final int glId;
 
-    @Override
-    protected void finalize() {
-        try {
-            // 已清理（句柄无效）则跳过，避免对已被 nanovg 复用的纹理 id 二次删除。
-            if (nvg_texture <= 0) {
-                return;
-            }
-            int tex = nvg_texture;
-            nvg_texture = -1;
-            GForm.deleteImage(tex);
-            SysLog.getLogger().fine("finalize image " + this.getWidth() + "x" + this.getHeight());
-        } catch (Throwable e) {
+        TextureResource(int id, int glId) {
+            this.id = id;
+            this.glId = glId;
+        }
+
+        @Override
+        protected void finalize() {
+            GForm.deleteImage(id);
         }
     }
 }

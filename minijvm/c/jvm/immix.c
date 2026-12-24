@@ -1,12 +1,11 @@
 //
-// miniJVM Immix heap: Phase-A malloc backend and Phase-B non-moving block
-// backend.
+// miniJVM Immix heap: malloc compatibility and block backends.
 //
 // Phase B layout: the heap grows in aligned chunks that are tiled into
 // block_size blocks; each block is split into line_size lines. Mutators bump
 // allocate inside holes; object start positions are tracked in a side bitmap
-// and live data is tracked with per-line mark bytes. Objects never move, so
-// raw Instance*/arr_body pointers in JNI and JIT code stay valid.
+// and live data is tracked with per-line mark bytes. Only selective STW
+// evacuation may change the addresses of unpinned objects.
 //
 // Deviations from the original plan in minijvm-memory-footprint-analysis.md
 // are listed in that document, section 16.
@@ -36,13 +35,30 @@
 
 #define IMMIX_HEAP_MAGIC 0x494d4d58u /* IMMX */
 
-#define IMMIX_LINE_FREE 0u
-#define IMMIX_LINE_LIVE 1u
+#define IMMIX_LINE_BITS 32u
 
 /* Publish per-mutator debt at least every 256 KiB; publishing costs the
  * global heap lock, so it must stay far below the debt trigger floor. */
 #define IMMIX_DEBT_PUBLISH_BYTES (256u * 1024u)
 #define IMMIX_LOS_BUCKET_COUNT 256u
+
+/* Exact mode uses byte offsets in a 32 KiB block. The 64-byte line_state
+ * allocation is either a line bitmap OR this index, never both. A zero mask
+ * is a valid exhausted index, so the mode is tracked separately. */
+#define IMMIX_GAP_BINS 22u /* 16..120 by 8, then 128..32767 by powers of two */
+#define IMMIX_GAP_END UINT16_MAX
+#define IMMIX_GAP_MIN ((sizeof(Instance) + 7u) & ~(size_t)7u)
+
+typedef struct ImmixGapIndex {
+    u32 mask;
+    u16 heads[IMMIX_GAP_BINS];
+} ImmixGapIndex;
+
+typedef struct ImmixGap {
+    u16 size;
+    u16 next;
+    u16 first_line; /* original first whole line offset, retained on split */
+} ImmixGap;
 
 typedef struct ImmixBlockList {
     ImmixBlock *head;
@@ -69,8 +85,8 @@ struct ImmixBlock {
     ImmixBlock *next;
     ImmixChunk *chunk;
     u8 *start;
-    u8 *line_marks;    /* per line: 1 when a live object covers the line */
-    u8 *line_state;    /* per line: LIVE/FREE as of last sweep or release */
+    u32 *line_marks;   /* one bit per line covered by a live object */
+    u32 *line_state;   /* allocated or reserved lines, including active tails */
     u8 *object_starts; /* bitmap over block offsets at object_alignment */
     u8 *pub_cursor;    /* published bump cursor while the owner is parked */
     u8 *pub_limit;
@@ -84,7 +100,9 @@ struct ImmixBlock {
     u8 ever_used;      /* 0 -> object pages are still OS zero, may skip memset */
     u8 decommitted;    /* 1 -> pages returned to the OS, needs recommit */
     u8 pending_obj_sweep; /* 1 -> dead starts not yet cleared (lazy sweep) */
-    u8 reserved[1];
+    u8 pinned; /* reset at collection begin */
+    u8 exact; /* line_state holds an ImmixGapIndex */
+    u16 max_gap; /* cached only while linked in the heap's exact lists */
 };
 
 struct ImmixChunk {
@@ -117,6 +135,8 @@ struct ImmixHeap {
     ImmixLargeObject *large_object_buckets[IMMIX_LOS_BUCKET_COUNT];
     ImmixBlockList free_blocks;
     ImmixBlockList recyclable_blocks;
+    ImmixBlockList gap_blocks[IMMIX_GAP_BINS]; /* keyed by largest remaining gap */
+    u32 gap_mask;
     ImmixBlockList active_blocks; /* bookkeeping count only; owned blocks are unlinked */
     ImmixBlockList full_blocks;
     ImmixBlockList collecting_blocks;
@@ -124,6 +144,7 @@ struct ImmixHeap {
 
     ImmixMutator *mutators; /* registry of attached mutators */
     u32 lines_per_block;
+    u32 line_bitmap_bytes;
     u32 start_bitmap_bytes;
     u8 block_size_shift;
     u8 line_size_shift;
@@ -149,6 +170,9 @@ struct ImmixMutator {
     u64 allocated_bytes;
     u64 local_debt;
     u64 local_count;
+    u32 gap_first_line;
+    u32 gap_used;
+    u32 gap_subline;
 };
 
 /* Phase-B backend boundary. */
@@ -169,7 +193,7 @@ static void *immix_block_allocate(ImmixMutator *mutator,
                                   ImmixAllocMode mode);
 static ImmixResult immix_block_mark_object(ImmixHeap *heap,
                                            MemoryBlock *object,
-                                           size_t object_size);
+                                           size_t object_size, ImmixChunk **hint);
 static ImmixResult immix_block_object_size(const ImmixHeap *heap,
                                            const ImmixBlock *block,
                                            const u8 *address,
@@ -180,7 +204,7 @@ static inline size_t immix_block_aligned_size_at_start_bit(
 static ImmixResult immix_block_mark_range(ImmixHeap *heap,
                                           ImmixBlock *block,
                                           const u8 *address,
-                                          size_t aligned_size);
+                                          size_t aligned_size, int parallel);
 static ImmixResult immix_block_sweep(ImmixHeap *heap, const ImmixSweepOps *ops);
 static ImmixResult immix_block_visit_objects(ImmixHeap *heap,
                                              ImmixObjectVisitor visitor,
@@ -532,13 +556,13 @@ static s32 immix_start_bit_test(const ImmixHeap *heap, const ImmixBlock *block,
     return (block->object_starts[index >> 3] >> (index & 7)) & 1;
 }
 
-static ImmixBlock *immix_block_of_address(ImmixHeap *heap, const void *address) {
+static ImmixBlock *immix_lookup_block(ImmixHeap *heap, const void *address, ImmixChunk **hint) {
     ImmixChunk *chunk;
     uintptr_t addr = (uintptr_t) address;
     u32 low, high;
 
     if (!address) return NULL;
-    chunk = heap->chunk_lookup_hint;
+    chunk = *hint;
     if (chunk) {
         uintptr_t base = (uintptr_t) chunk->block_base;
         uintptr_t end = base + (size_t) chunk->block_count * heap->config.block_size;
@@ -558,11 +582,15 @@ static ImmixBlock *immix_block_of_address(ImmixHeap *heap, const void *address) 
         } else if (addr >= end) {
             low = mid + 1;
         } else {
-            heap->chunk_lookup_hint = chunk;
+            *hint = chunk;
             return &chunk->blocks[(addr - base) >> heap->block_size_shift];
         }
     }
     return NULL;
+}
+
+static ImmixBlock *immix_block_of_address(ImmixHeap *heap, const void *address) {
+    return immix_lookup_block(heap, address, &heap->chunk_lookup_hint);
 }
 
 static u32 immix_los_bucket_of(const void *address) {
@@ -821,6 +849,10 @@ static ImmixResult immix_validate_config(const ImmixConfig *config) {
         !immix_is_power_of_two(config->object_alignment)) {
         return IMMIX_ERR_INVALID_ARGUMENT;
     }
+    if (config->exact_holes && (config->block_size != 32768 || config->line_size != 64 ||
+                                config->object_alignment != 8 || sizeof(ImmixGapIndex) > 64)) {
+        return IMMIX_ERR_INVALID_ARGUMENT;
+    }
     if (config->line_size >= config->block_size ||
         config->block_size % config->line_size != 0 ||
         config->object_alignment > config->line_size) {
@@ -900,6 +932,7 @@ ImmixResult immix_heap_create(MiniJVM *jvm,
     heap->line_size_shift = immix_log2_power_of_two(local_config.line_size);
     heap->object_alignment_shift = immix_log2_power_of_two(local_config.object_alignment);
     heap->lines_per_block = local_config.block_size / local_config.line_size;
+    heap->line_bitmap_bytes = ((heap->lines_per_block + 31u) / IMMIX_LINE_BITS) * sizeof(u32);
     heap->start_bitmap_bytes =
             (local_config.block_size / local_config.object_alignment + 7) / 8;
 
@@ -1123,8 +1156,9 @@ ImmixResult immix_collection_begin(ImmixHeap *heap,
         u32 i;
         for (i = 0; i < chunk->block_count; i++) {
             ImmixBlock *b = &chunk->blocks[i];
+            b->pinned = 0;
             if (b->state != IMMIX_BLOCK_DECOMMITTED && b->line_marks) {
-                memset(b->line_marks, 0, heap->lines_per_block);
+                memset(b->line_marks, 0, heap->line_bitmap_bytes);
             }
         }
     }
@@ -1142,7 +1176,12 @@ ImmixResult immix_collection_mark(ImmixHeap *heap,
 
     /* Malloc backend keeps marks in MemoryBlock::garbage_mark as before. */
     if (heap->config.backend == IMMIX_BACKEND_MALLOC) return IMMIX_OK;
-    return immix_block_mark_object(heap, object, object_size);
+    return immix_block_mark_object(heap, object, object_size, NULL);
+}
+
+ImmixResult immix_parallel_mark(ImmixHeap *heap, MemoryBlock *object,
+                                size_t object_size, ImmixChunk **hint) {
+    return immix_block_mark_object(heap, object, object_size, hint);
 }
 
 ImmixResult immix_collection_sweep(ImmixHeap *heap,
@@ -1230,7 +1269,27 @@ s32 immix_debt_is_urgent(const ImmixHeap *heap) {
     return urgent;
 }
 
+/* A high surviving set is not new pressure. Re-arm on another 16 MiB,
+ * or halfway through the remaining headroom for small/nearly full heaps.
+ * Synchronous allocation failures never pass through this filter. */
+s32 immix_pressure_rearmed(u64 baseline, u64 current, u64 trigger, u64 ceiling) {
+    if (!trigger || current < trigger) return 0;
+    if (baseline < trigger) return 1;
+    if (current <= baseline) return 0;
+    u64 step = 16ULL * 1024 * 1024;
+    if (ceiling) {
+        if (current >= ceiling) return 1;
+        u64 half = (ceiling - baseline) / 2;
+        if (half < step) step = half;
+    }
+    return current - baseline >= step;
+}
+
 s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes) {
+    return immix_collection_trigger(heap, incoming_bytes) != IMMIX_GC_NONE;
+}
+
+ImmixCollectionReason immix_collection_trigger(const ImmixHeap *heap, size_t incoming_bytes) {
     ImmixHeap *mutable_heap;
     ImmixStats stats;
     ImmixMemoryPressure pressure;
@@ -1240,33 +1299,38 @@ s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes) {
     u64 heap_limit;
     u64 trigger;
 
-    if (!immix_heap_is_valid(heap)) return 0;
+    if (!immix_heap_is_valid(heap)) return IMMIX_GC_NONE;
     mutable_heap = (ImmixHeap *) heap;
     spin_lock(&mutable_heap->lock);
     stats = heap->stats;
     pressure = heap->memory_pressure;
     heap_limit = (u64) heap->config.heap_limit;
     spin_unlock(&mutable_heap->lock);
-    if (pressure != IMMIX_MEMORY_PRESSURE_NONE) return 1;
+    if (pressure != IMMIX_MEMORY_PRESSURE_NONE) return IMMIX_GC_MEMORY_PRESSURE;
+    if (stats.allocation_debt >= IMMIX_URGENT_ALLOCATION_DEBT) return IMMIX_GC_URGENT_DEBT;
 
     debt_target = immix_debt_target(&heap->config, &stats);
     if (debt_target > 0) {
         projected_debt = stats.allocation_debt;
-        if ((u64) incoming_bytes > UINT64_MAX - projected_debt) return 1;
-        if (projected_debt + (u64) incoming_bytes >= debt_target) return 1;
+        if ((u64) incoming_bytes > UINT64_MAX - projected_debt ||
+            projected_debt + (u64) incoming_bytes >= debt_target) return IMMIX_GC_ALLOCATION_DEBT;
     }
 
     projected = stats.live_bytes;
-    if ((u64) incoming_bytes > UINT64_MAX - projected) return 1;
+    if ((u64) incoming_bytes > UINT64_MAX - projected) return IMMIX_GC_HEAP_OCCUPANCY;
     projected += (u64) incoming_bytes;
 
     if (heap_limit != 0) {
-        if (projected >= heap_limit) return 1;
+        /* Debt resets at STW. Subtracting it excludes allocations made
+         * while the lazy sweep refines the survivor estimate. */
+        u64 baseline = stats.live_bytes > stats.allocation_debt
+                       ? stats.live_bytes - stats.allocation_debt : 0;
         trigger = (heap_limit / 100u) * heap->config.gc_trigger_percent;
         trigger += ((heap_limit % 100u) * heap->config.gc_trigger_percent) / 100u;
-        if (projected >= trigger) return 1;
+        if (immix_pressure_rearmed(baseline, projected, trigger, heap_limit))
+            return IMMIX_GC_HEAP_OCCUPANCY;
     }
-    return 0;
+    return IMMIX_GC_NONE;
 }
 
 void immix_notify_memory_pressure(ImmixHeap *heap,
@@ -1281,6 +1345,7 @@ void immix_notify_memory_pressure(ImmixHeap *heap,
         heap->memory_pressure = pressure;
     }
     spin_unlock(&heap->lock);
+    if (pressure != IMMIX_MEMORY_PRESSURE_NONE && heap->jvm) immix_wake_collector(heap);
 }
 
 ImmixResult immix_trim(ImmixHeap *heap, size_t target_committed_bytes) {
@@ -1389,6 +1454,8 @@ void immix_get_stats(const ImmixHeap *heap, ImmixStats *out_stats) {
     out_stats->chunk_count = chunk_count;
     out_stats->free_block_count = heap->free_blocks.count;
     out_stats->recyclable_block_count = heap->recyclable_blocks.count;
+    for (u32 i = 0; i < IMMIX_GAP_BINS; i++)
+        out_stats->recyclable_block_count += heap->gap_blocks[i].count;
     out_stats->active_block_count = active;
     out_stats->full_block_count = heap->full_blocks.count;
     out_stats->decommitted_block_count = decommitted;
@@ -1398,7 +1465,9 @@ void immix_get_stats(const ImmixHeap *heap, ImmixStats *out_stats) {
 /* Per-type header sanity for objects living in Immix storage: the header
  * must be big enough for its kind and, for arrays, length/width/heap_size
  * must be consistent. Classes never live in Immix blocks/LOS. */
-static int immix_object_header_valid(const MemoryBlock *mb) {
+static int immix_object_header_valid(const MemoryBlock *mb, s32 allow_forwarded) {
+    u8 tag = mb->gcflag & GCFLAG_WORD_MASK;
+    if (tag == GCWORD_RESERVED || (tag == GCWORD_FORWARDED && !allow_forwarded)) return 0;
     if (mb->type == MEM_TYPE_INS) {
         s32 required;
         if (!mb->clazz || mb->clazz->field_instance_len < 0) return 0;
@@ -1424,12 +1493,14 @@ static int immix_large_object_valid(const ImmixLargeObject *los) {
     if (!los || !los->address || los->size == 0) return 0;
     mb = (const MemoryBlock *) los->address;
     if (mb->heap_size <= 0 || (size_t) mb->heap_size > los->size ||
-        !immix_object_header_valid(mb)) return 0;
+        !immix_object_header_valid(mb, 0)) return 0;
     expected_kind = mb->type == MEM_TYPE_ARR
                     ? IMMIX_OBJECT_ARRAY : IMMIX_OBJECT_INSTANCE;
     return (ImmixObjectKind) los->kind == expected_kind ||
            (ImmixObjectKind) los->kind == IMMIX_OBJECT_LARGE;
 }
+
+static s32 immix_gap_verify(const ImmixHeap *heap, ImmixBlock *block);
 
 ImmixResult immix_verify(const ImmixHeap *heap) {
     ImmixChunk *chunk;
@@ -1450,14 +1521,17 @@ ImmixResult immix_verify(const ImmixHeap *heap) {
             u32 bit;
             ImmixStartBitIterator iterator = {0};
             if (b->state == IMMIX_BLOCK_DECOMMITTED) continue;
+            if (b->exact && !immix_gap_verify(heap, b)) return IMMIX_ERR_INVALID_STATE;
             while (immix_start_bit_iterator_next(heap, b, &iterator, &bit)) {
                 const u8 *addr = b->start +
                                  ((size_t) bit << heap->object_alignment_shift);
                 MemoryBlock *mb = (MemoryBlock *) addr;
+                if ((size_t) (addr - b->start) + sizeof(MemoryBlock) > heap->config.block_size)
+                    return IMMIX_ERR_INVALID_STATE;
                 size_t size = immix_block_aligned_size_at_start_bit(
                         heap, bit, mb->heap_size);
                 if (!size ||
-                    (heap->config.enable_validation && !immix_object_header_valid(mb))) {
+                    (heap->config.enable_validation && !immix_object_header_valid(mb, 0))) {
                     jvm_printf("[IMMIX] verify: invalid object header %p block=%p\n",
                                addr, b->start);
                     return IMMIX_ERR_INVALID_STATE;
@@ -1650,8 +1724,9 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
         return IMMIX_ERR_OUT_OF_MEMORY;
     }
 
-    metadata_per_block = (size_t) heap->lines_per_block * 2u +
-                         heap->start_bitmap_bytes;
+    /* Align each block's line words even for tiny object-start bitmaps. */
+    metadata_per_block = (size_t) heap->line_bitmap_bytes * 2u +
+                         immix_align_up(heap->start_bitmap_bytes, sizeof(u32));
     if ((size_t) block_count > SIZE_MAX / metadata_per_block ||
         (metadata_size = (size_t) block_count * metadata_per_block) > UINT_MAX) {
         heap->platform.release(heap->platform.context, reservation, reserve_total);
@@ -1677,14 +1752,14 @@ static ImmixResult immix_chunk_create(ImmixHeap *heap, size_t chunk_bytes,
 
     for (i = 0; i < block_count; i++) {
         ImmixBlock *b = &chunk->blocks[i];
-        u32 lines = heap->lines_per_block;
+        u32 bytes = heap->line_bitmap_bytes;
         u8 *metadata = chunk->metadata + (size_t) i * metadata_per_block;
         b->chunk = chunk;
         b->index_in_chunk = i;
         b->start = chunk->block_base + (size_t) i * heap->config.block_size;
-        b->line_marks = metadata;
-        b->line_state = metadata + lines;
-        b->object_starts = metadata + (size_t) lines * 2u;
+        b->line_marks = (u32 *) metadata;
+        b->line_state = (u32 *) (metadata + bytes);
+        b->object_starts = metadata + (size_t) bytes * 2u;
     }
 
     for (i = 0; i < block_count; i++) {
@@ -1762,70 +1837,278 @@ static void immix_release_empty_chunks_for(ImmixHeap *heap, size_t incoming_byte
     }
 }
 
-/*
- * Finds a run of FREE lines of at least need_bytes, starting at or after
- * from_line. Hole bounds are line aligned.
- */
+/* The final word's padding stays zero. Search results are clamped to the
+ * real line count, so complementing a word cannot expose phantom holes. */
+static inline u32 immix_next_line(const u32 *map, u32 n, u32 from, u32 invert) {
+    if (from >= n) return n;
+    u32 base = from & ~31u;
+    u32 bits = (map[base >> 5] ^ invert) & (UINT32_MAX << (from & 31));
+    while (!bits) {
+        base += 32;
+        if (base >= n) return n;
+        bits = map[base >> 5] ^ invert;
+    }
+    u32 pos = base + immix_ctz64(bits);
+    return pos < n ? pos : n;
+}
+
+static inline u32 immix_live_lines(const ImmixHeap *heap, const u32 *map) {
+    u32 count = 0;
+    for (u32 i = 0; i < heap->line_bitmap_bytes / sizeof(u32); i++) {
+        u32 v = map[i];
+        /* Portable popcount without requiring POPCNT on older x86 hosts. */
+        v -= (v >> 1) & 0x55555555u;
+        v = (v & 0x33333333u) + ((v >> 2) & 0x33333333u);
+        count += (((v + (v >> 4)) & 0x0f0f0f0fu) * 0x01010101u) >> 24;
+    }
+    return count;
+}
+
+static inline void immix_set_lines(u32 *map, u32 first, u32 last, int parallel) {
+    u32 mask = UINT32_MAX << (first & 31);
+    for (u32 i = first >> 5; i <= (last >> 5); i++) {
+        if (i == (last >> 5)) mask &= UINT32_MAX >> (31 - (last & 31));
+        if (parallel) {
+            /* Different objects can cover the same line or different bits
+             * of the same word. Only the parallel mark phase shares writes. */
+            u32 old = (u32) ATOMIC_LOAD_ACQUIRE32(&map[i]);
+            while ((old & mask) != mask && !ATOMIC_CAS(&map[i], old, old | mask))
+                old = (u32) ATOMIC_LOAD_ACQUIRE32(&map[i]);
+        } else {
+            map[i] |= mask;
+        }
+        mask = UINT32_MAX;
+    }
+}
+
 static s32 immix_find_hole(ImmixHeap *heap, ImmixBlock *block,
                            u32 from_line, size_t need_bytes,
                            u32 *out_first_line, u32 *out_last_line) {
-    u32 lines = heap->lines_per_block;
-    u32 need_lines = (u32) ((need_bytes + heap->config.line_size - 1) /
-                            heap->config.line_size);
-    u32 run_start = 0;
-    s32 in_run = 0;
-    u32 line = from_line;
-
-    for (; line < lines; line++) {
-        if (block->line_state[line] == IMMIX_LINE_FREE) {
-            if (!in_run) {
-                in_run = 1;
-                run_start = line;
-            }
-            if (line - run_start + 1 >= need_lines) {
-                *out_first_line = run_start;
-                *out_last_line = line;
-                return 1;
-            }
-        } else {
-            in_run = 0;
+    u32 n = heap->lines_per_block;
+    u32 need = (u32) ((need_bytes + heap->config.line_size - 1) >> heap->line_size_shift);
+    while (from_line < n) {
+        u32 start = immix_next_line(block->line_state, n, from_line, UINT32_MAX);
+        if (n - start < need) break;
+        u32 end = immix_next_line(block->line_state, n, start, 0);
+        if (end - start >= need) {
+            *out_first_line = start;
+            *out_last_line = end - 1; /* use the whole run for bump allocation */
+            return 1;
         }
+        from_line = end + 1;
     }
     return 0;
 }
 
 static u32 immix_count_free_lines(ImmixHeap *heap, ImmixBlock *block) {
-    u32 count = 0;
-    u32 line;
-    for (line = 0; line < heap->lines_per_block; line++) {
-        if (block->line_state[line] == IMMIX_LINE_FREE) count++;
-    }
-    return count;
+    return heap->lines_per_block - immix_live_lines(heap, block->line_state);
 }
 
-/* Caches the largest FREE line run so acquisition can filter blocks in O(1). */
 static void immix_block_update_best_hole(ImmixHeap *heap, ImmixBlock *block) {
-    u32 lines = heap->lines_per_block;
-    u32 run_start = 0;
-    s32 in_run = 0;
-    u32 line;
-
-    block->best_hole_lines = 0;
+    u32 n = heap->lines_per_block, best = 0, pos = 0;
     block->best_hole_line = 0;
-    for (line = 0; line < lines; line++) {
-        if (block->line_state[line] == IMMIX_LINE_FREE) {
-            if (!in_run) {
-                in_run = 1;
-                run_start = line;
+    if (block->free_line_count == n) best = n;
+    while (best < block->free_line_count && pos < n - best) {
+        u32 start = immix_next_line(block->line_state, n, pos, UINT32_MAX);
+        if (n - start <= best) break;
+        u32 end = immix_next_line(block->line_state, n, start, 0);
+        if (end - start > best) {
+            best = end - start;
+            block->best_hole_line = (u16) start;
+        }
+        pos = end + 1;
+    }
+    block->best_hole_lines = (u16) best;
+}
+
+/* The slot and byte maps are disjoint. Neither the marker nor object-start
+ * enumeration reads line_state. Only the owner (or quarantined sweep) writes
+ * the index and the linked nodes in reclaimed object storage. */
+static inline ImmixGapIndex *immix_gap_index(ImmixBlock *b) {
+    return (ImmixGapIndex *)(void *) b->line_state;
+}
+
+static inline u32 immix_high_bit(u32 value) {
+#if defined(_MSC_VER)
+    unsigned long bit;
+    _BitScanReverse(&bit, value);
+    return (u32) bit;
+#elif defined(__GNUC__) || defined(__clang__)
+    return 31u - (u32) __builtin_clz(value);
+#else
+    u32 bit = 0;
+    while (value >>= 1) bit++;
+    return bit;
+#endif
+}
+
+static inline u32 immix_gap_bin(u32 bytes) {
+    return bytes < 128 ? (bytes >> 3) - 2u : 7u + immix_high_bit(bytes);
+}
+
+static inline ImmixGap *immix_gap_at(ImmixBlock *b, u32 offset) {
+    return (ImmixGap *)(void *) (b->start + offset);
+}
+
+static inline void immix_gap_add(ImmixBlock *b, u32 start, u32 size, u32 first_line) {
+    if (size < IMMIX_GAP_MIN) return;
+    ImmixGapIndex *index = immix_gap_index(b);
+    u32 bin = immix_gap_bin(size), flag = 1u << bin;
+    ImmixGap *gap = immix_gap_at(b, start);
+    gap->size = (u16) size;
+    gap->first_line = (u16) first_line;
+    gap->next = (index->mask & flag) ? index->heads[bin] : IMMIX_GAP_END;
+    index->heads[bin] = (u16) start;
+    index->mask |= flag;
+}
+
+/* For the trace, count only the part of the allocated prefix outside the
+ * original whole-line interval. Retiring a suffix must not count an earlier
+ * split of an originally free line as new subline capacity. */
+static void immix_gap_retire(ImmixMutator *m, s32 keep_tail) {
+    ImmixBlock *b = m->block;
+    u32 start = (u32) (m->hole_start - b->start);
+    u32 end = (u32) (m->cursor - b->start);
+    u32 limit = (u32) (m->limit - b->start);
+    u32 lo = start > m->gap_first_line ? start : m->gap_first_line;
+    u32 hi = limit & ~63u;
+    if (hi > end) hi = end;
+    m->gap_used += end - start;
+    m->gap_subline += end - start - (hi > lo ? hi - lo : 0);
+    if (keep_tail) immix_gap_add(b, end, limit - end, m->gap_first_line);
+}
+
+/* Under heap->lock, once per block or when retiring an active index at STW. */
+static void immix_gap_finish(ImmixMutator *m, s32 keep_tail) {
+    immix_gap_retire(m, keep_tail);
+    m->heap->stats.exact_reused_bytes += m->gap_used;
+    m->heap->stats.exact_subline_bytes += m->gap_subline;
+    m->gap_used = m->gap_subline = 0;
+}
+
+/* First fit within the smallest suitable bucket. Only the first candidate
+ * bucket can contain undersized nodes. A miss leaves the current hole intact
+ * so a fast-path miss followed by a slow retry cannot publish it twice. */
+static s32 immix_gap_take(ImmixMutator *m, ImmixBlock *b, u32 need) {
+    ImmixGapIndex *index = immix_gap_index(b);
+    u32 bin = immix_gap_bin(need < IMMIX_GAP_MIN ? (u32) IMMIX_GAP_MIN : need);
+    u32 mask = index->mask & (UINT32_MAX << bin);
+    while (mask) {
+        bin = immix_ctz64(mask);
+        u16 *link = &index->heads[bin];
+        while (*link != IMMIX_GAP_END) {
+            u32 offset = *link;
+            ImmixGap *gap = immix_gap_at(b, offset);
+            if (gap->size >= need) {
+                *link = gap->next;
+                if (index->heads[bin] == IMMIX_GAP_END) index->mask &= ~(1u << bin);
+                if (m->block) immix_gap_retire(m, 1);
+                m->block = b;
+                m->cursor = m->hole_start = b->start + offset;
+                m->limit = m->cursor + gap->size;
+                m->gap_first_line = gap->first_line;
+                return 1;
             }
-            if (line - run_start + 1 > block->best_hole_lines) {
-                block->best_hole_lines = (u16) (line - run_start + 1);
-                block->best_hole_line = (u16) run_start;
-            }
-        } else {
-            in_run = 0;
+            link = &gap->next;
+        }
+        mask &= mask - 1;
+    }
+    return 0;
+}
+
+/* Each block belongs to only one intrusive list. Never feed these blocks to
+ * the whole-line search, including blocks with no complete free lines. */
+static void immix_gap_publish(ImmixHeap *heap, ImmixBlock *b) {
+    ImmixGapIndex *index = immix_gap_index(b);
+    if (!index->mask) {
+        b->state = IMMIX_BLOCK_FULL;
+        immix_block_list_push(&heap->full_blocks, b);
+        return;
+    }
+    u32 bin = immix_high_bit(index->mask);
+    u16 offset = index->heads[bin];
+    u16 largest = 0;
+    do {
+        ImmixGap *gap = immix_gap_at(b, offset);
+        if (gap->size > largest) largest = gap->size;
+        offset = gap->next;
+    } while (bin >= 14 && offset != IMMIX_GAP_END);
+    b->max_gap = largest;
+    b->state = IMMIX_BLOCK_RECYCLABLE;
+    immix_block_list_push(&heap->gap_blocks[bin], b);
+    heap->gap_mask |= 1u << bin;
+}
+
+static s32 immix_gap_acquire(ImmixHeap *heap, ImmixMutator *m, u32 need) {
+    u32 min_bin = immix_gap_bin(need < IMMIX_GAP_MIN ? (u32) IMMIX_GAP_MIN : need);
+    u32 mask = heap->gap_mask & (UINT32_MAX << min_bin);
+    while (mask) {
+        /* Keep the owner supplied across changes in allocation size. */
+        u32 bin = immix_high_bit(mask);
+        ImmixBlockList *list = &heap->gap_blocks[bin];
+        ImmixBlock *b = list->head;
+        while (b && b->max_gap < need) b = b->next;
+        if (b && immix_gap_take(m, b, need)) {
+            immix_block_list_unlink(list, b);
+            if (!list->head) heap->gap_mask &= ~(1u << bin);
+            b->state = IMMIX_BLOCK_ACTIVE;
+            return 1;
+        }
+        mask &= ~(1u << bin);
+    }
+    return 0;
+}
+
+/* Diagnostic only. Called on a quarantined block or with the world parked
+ * and all cursors published. Compare occupied 8-byte slots against every
+ * chain, including a split tail still owned by the allocator. */
+static s32 immix_gap_verify(const ImmixHeap *heap, ImmixBlock *b) {
+    u8 slots[4096] = {0};
+    ImmixGapIndex *index = immix_gap_index(b);
+    ImmixStartBitIterator it = {0};
+    u32 bit, max_gap = 0;
+    if (index->mask >> IMMIX_GAP_BINS) return 0;
+    while (immix_start_bit_iterator_next(heap, b, &it, &bit)) {
+        if (bit * 8u > 32768 - sizeof(MemoryBlock)) return 0;
+        MemoryBlock *mb = (MemoryBlock *)(void *) (b->start + bit * 8u);
+        size_t size = immix_block_aligned_size_at_start_bit(heap, bit, mb->heap_size);
+        if (!size || slots[bit]) return 0;
+        memset(slots + bit, 1, size >> 3);
+    }
+    if (b->state == IMMIX_BLOCK_ACTIVE) {
+        uintptr_t cursor = (uintptr_t) b->pub_cursor, limit = (uintptr_t) b->pub_limit;
+        if (!cursor || !limit || cursor < (uintptr_t) b->start || limit < cursor ||
+            limit > (uintptr_t) b->start + 32768 || ((cursor | limit) & 7u))
+            return 0;
+        for (u8 *p = b->pub_cursor; p < b->pub_limit; p += 8) {
+            if (slots[(p - b->start) >> 3]++) return 0;
         }
     }
+    for (u32 mask = index->mask; mask; mask &= mask - 1) {
+        u32 bin = immix_ctz64(mask);
+        u16 pos = index->heads[bin];
+        if (pos == IMMIX_GAP_END) return 0;
+        while (pos != IMMIX_GAP_END) {
+            if (pos >= 32768 || (pos & 7u) || slots[pos >> 3]) return 0;
+            ImmixGap *gap = immix_gap_at(b, pos);
+            if (gap->size < IMMIX_GAP_MIN || (gap->size & 7u) || pos + gap->size > 32768 ||
+                immix_gap_bin(gap->size) != bin || (gap->first_line & 63u) ||
+                gap->first_line > ((pos + 63u) & ~63u)) return 0;
+            for (u32 i = pos; i < (u32) pos + gap->size; i += 8) {
+                if (slots[i >> 3]++) return 0;
+            }
+            if (gap->size > max_gap) max_gap = gap->size;
+            pos = gap->next;
+        }
+    }
+    if (!b->pending_obj_sweep && b->state == IMMIX_BLOCK_RECYCLABLE && b->max_gap != max_gap)
+        return 0;
+    u32 unused = 0;
+    for (u32 i = 0; i < 4096; i++) {
+        unused = slots[i] ? 0 : unused + 8;
+        if (unused >= IMMIX_GAP_MIN) return 0;
+    }
+    return 1;
 }
 
 /* Marks the allocated prefix of the mutator's hole LIVE; the tail stays FREE. */
@@ -1836,10 +2119,7 @@ static void immix_block_publish_prefix(ImmixHeap *heap, ImmixMutator *mutator) {
     if (mutator->cursor > mutator->hole_start) {
         u32 first = immix_line_of(heap, block->start, mutator->hole_start);
         u32 last = immix_line_of(heap, block->start, mutator->cursor - 1);
-        u32 line;
-        for (line = first; line <= last; line++) {
-            block->line_state[line] = IMMIX_LINE_LIVE;
-        }
+        immix_set_lines(block->line_state, first, last, 0);
     }
 }
 
@@ -1863,10 +2143,15 @@ static void immix_block_release_current(ImmixHeap *heap, ImmixMutator *mutator) 
     ImmixBlock *block = mutator->block;
 
     if (!block) return;
-    immix_block_publish_prefix(heap, mutator);
+    if (block->exact) {
+        immix_gap_finish(mutator, 1);
+        immix_gap_publish(heap, block);
+    } else {
+        immix_block_publish_prefix(heap, mutator);
+        immix_block_classify_released(heap, block);
+    }
     block->pub_cursor = NULL;
     block->pub_limit = NULL;
-    immix_block_classify_released(heap, block);
     mutator->block = NULL;
     mutator->cursor = NULL;
     mutator->limit = NULL;
@@ -1880,6 +2165,8 @@ static s32 immix_block_try_acquire(ImmixHeap *heap, ImmixMutator *mutator,
     u32 first_line = 0, last_line = 0;
     s32 gc_thread = mutator->thread_info &&
                     mutator->thread_info->type == THREAD_TYPE_GC;
+
+    if (heap->gap_mask && immix_gap_acquire(heap, mutator, (u32) aligned_size)) return 1;
 
     /* 1. Recyclable block whose cached largest hole can hold the request.
      * Lazy-swept blocks stay quarantined until their dead starts are cleared. */
@@ -1926,7 +2213,7 @@ static s32 immix_block_try_acquire(ImmixHeap *heap, ImmixMutator *mutator,
         heap->stats.committed_bytes += heap->config.block_size;
         scan->chunk->committed_size += heap->config.block_size;
     }
-    memset(scan->line_state, IMMIX_LINE_FREE, heap->lines_per_block);
+    memset(scan->line_state, 0, heap->line_bitmap_bytes);
     memset(scan->object_starts, 0, heap->start_bitmap_bytes);
     scan->state = IMMIX_BLOCK_ACTIVE;
     mutator->block = scan;
@@ -2117,7 +2404,13 @@ static void *immix_block_allocate(ImmixMutator *mutator,
 
     /* Fast path: bump inside the current hole. */
     if (mutator->cursor &&
-        mutator->cursor + aligned_size <= mutator->limit) {
+        aligned_size <= (size_t) (mutator->limit - mutator->cursor)) {
+        return immix_block_bump(mutator, mutator->block, aligned_size);
+    }
+    /* No heap lock, root publishing or debt flush to change gaps in a
+     * privately owned block. The normal bump still zeros and accounts. */
+    if (mutator->block && mutator->block->exact &&
+        immix_gap_take(mutator, mutator->block, (u32) aligned_size)) {
         return immix_block_bump(mutator, mutator->block, aligned_size);
     }
     if (mode == IMMIX_FAST) return NULL;
@@ -2135,7 +2428,7 @@ static void *immix_block_allocate(ImmixMutator *mutator,
          * block would hand the same lines out again. */
         if (mutator->block) {
             u32 from_line = immix_line_of(heap, mutator->block->start, mutator->limit);
-            if (immix_find_hole(heap, mutator->block, from_line, aligned_size,
+            if (!mutator->block->exact && immix_find_hole(heap, mutator->block, from_line, aligned_size,
                                 &first_line, &last_line)) {
                 immix_block_publish_prefix(heap, mutator);
                 mutator->hole_start = (u8 *) immix_line_address(heap, mutator->block,
@@ -2266,31 +2559,28 @@ static inline size_t immix_block_aligned_size_at_start_bit(
 static ImmixResult immix_block_mark_range(ImmixHeap *heap,
                                           ImmixBlock *block,
                                           const u8 *address,
-                                          size_t aligned_size) {
+                                          size_t aligned_size, int parallel) {
     u32 first_line;
     u32 last_line;
-    u32 line;
 
     /* Both callers validate and align the object range before calling us. */
     first_line = immix_line_of(heap, block->start, address);
     last_line = immix_line_of(heap, block->start,
                               address + aligned_size - 1u);
     if (last_line >= heap->lines_per_block) return IMMIX_ERR_INVALID_STATE;
-    for (line = first_line; line <= last_line; line++) {
-        block->line_marks[line] = IMMIX_LINE_LIVE;
-    }
+    immix_set_lines(block->line_marks, first_line, last_line, parallel);
     return IMMIX_OK;
 }
 
 static ImmixResult immix_block_mark_object(ImmixHeap *heap,
                                            MemoryBlock *object,
-                                           size_t object_size) {
+                                           size_t object_size, ImmixChunk **hint) {
     ImmixBlock *block;
     ImmixLargeObject *los;
     size_t aligned_size;
 
     /* Most objects are in blocks; avoid an LOS lookup on every mark. */
-    block = immix_block_of_address(heap, object);
+    block = hint ? immix_lookup_block(heap, object, hint) : immix_block_of_address(heap, object);
     if (!block) {
         los = immix_los_record_of(heap, object);
         if (los) {
@@ -2308,7 +2598,7 @@ static ImmixResult immix_block_mark_object(ImmixHeap *heap,
         return IMMIX_ERR_INVALID_STATE;
     }
     return immix_block_mark_range(heap, block, (const u8 *) object,
-                                  aligned_size);
+                                  aligned_size, hint != NULL);
 }
 
 /* Clears dead-object start bits and destroys monitors in one block.
@@ -2333,6 +2623,11 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
     u32 block_live_objects = 0;
     u64 block_reclaimed_bytes = 0;
     u32 block_reclaimed_objects = 0;
+    /* Only a quarantined, non-emergency block may publish an exact index.
+     * ACTIVE blocks retain their owner's reserved cursor through the STW. */
+    s32 exact = heap->config.exact_holes && b->pending_obj_sweep && !b->chunk->emergency;
+    u32 last_end = 0;
+    if (exact) immix_gap_index(b)->mask = 0;
     u32 bit;
     ImmixStartBitIterator iterator = {0};
     while (immix_start_bit_iterator_next(heap, b, &iterator, &bit)) {
@@ -2340,6 +2635,8 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
         MemoryBlock *mb = (MemoryBlock *) addr;
         size_t size;
         s32 live;
+        if ((size_t) (addr - b->start) + sizeof(MemoryBlock) > heap->config.block_size)
+            return IMMIX_ERR_INVALID_STATE;
         size = immix_block_aligned_size_at_start_bit(heap, bit, mb->heap_size);
         if (!size) {
             return IMMIX_ERR_INVALID_STATE;
@@ -2347,11 +2644,19 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
         live = ops->is_live(ops->context, mb);
         if (heap->config.enable_validation &&
             (!validate_live_only || live) &&
-            !immix_object_header_valid(mb)) {
+            !immix_object_header_valid(mb, 0)) {
             return IMMIX_ERR_INVALID_STATE;
         }
+        if (exact && addr < b->start + last_end) return IMMIX_ERR_INVALID_STATE;
         if (live) {
-            if (immix_block_mark_range(heap, b, addr, size) != IMMIX_OK) {
+            if (exact) {
+                /* Every dead start below addr has already been destroyed and
+                 * cleared. Include both partial lines in the same gap. */
+                u32 offset = (u32) (addr - b->start);
+                immix_gap_add(b, last_end, offset - last_end, (last_end + 63u) & ~63u);
+                last_end = offset + (u32) size;
+            }
+            if (immix_block_mark_range(heap, b, addr, size, 0) != IMMIX_OK) {
                 return IMMIX_ERR_INVALID_STATE;
             }
             block_live_bytes += (u32) size;
@@ -2363,6 +2668,14 @@ static ImmixResult immix_block_sweep_objects(ImmixHeap *heap, ImmixBlock *b,
             immix_start_bit_clear(heap, b, addr);
             block_reclaimed_bytes += (u64) size;
             block_reclaimed_objects++;
+        }
+    }
+    if (exact && block_live_objects) {
+        immix_gap_add(b, last_end, heap->config.block_size - last_end, (last_end + 63u) & ~63u);
+        b->exact = 1;
+        if (heap->config.exact_holes == 2 && !immix_gap_verify(heap, b)) {
+            jvm_printf("[IMMIX] invalid gap index after sweep at %p\n", b->start);
+            abort();
         }
     }
     if (out_live_bytes) *out_live_bytes = block_live_bytes;
@@ -2386,6 +2699,273 @@ static void immix_block_classify_into_lists(ImmixHeap *heap, ImmixBlock *b) {
         b->state = IMMIX_BLOCK_RECYCLABLE;
         immix_block_list_push(&heap->recyclable_blocks, b);
     }
+}
+
+void immix_pin_block(ImmixHeap *heap, const void *object) {
+    ImmixBlock *block = immix_block_of_address(heap, object);
+    if (block) block->pinned = 1;
+}
+
+/* All starts are live after the synchronous drain. Never move an object
+ * with a monitor, a legacy address, or a registration in a VM side list. */
+static s32 immix_can_evacuate(ImmixHeap *heap, ImmixBlock *block, ImmixMoveStats *stats) {
+    ImmixStartBitIterator it = {0};
+    u32 bit;
+    if (block->pinned) {
+        stats->pinned_roots++;
+        return 0;
+    }
+    while (immix_start_bit_iterator_next(heap, block, &it, &bit)) {
+        MemoryBlock *mb = (MemoryBlock *) (block->start + ((size_t) bit << heap->object_alignment_shift));
+        if ((mb->gcflag & GCFLAG_WORD_MASK) != GCWORD_HASH) {
+            stats->pinned_monitors++;
+            return 0;
+        }
+        if (mb->gcflag & GCFLAG_ADDRESS_EXPOSED) {
+            stats->pinned_addresses++;
+            return 0;
+        }
+        if (GCFLAG_WEAKREFERENCE_GET(mb->gcflag) || GCFLAG_JLOADER_GET(mb->gcflag) ||
+            GCFLAG_JTHREAD_GET(mb->gcflag) ||
+            (mb->type == MEM_TYPE_INS && mb->clazz->finalizeMethod)) return 0;
+    }
+    return 1;
+}
+
+static void immix_reset_source(ImmixHeap *heap, ImmixBlock *src) {
+    memset(src->object_starts, 0, heap->start_bitmap_bytes);
+    memset(src->line_marks, 0, heap->line_bitmap_bytes);
+    memset(src->line_state, 0, heap->line_bitmap_bytes);
+    src->free_line_count = heap->lines_per_block;
+    src->live_bytes = src->live_object_count = 0;
+}
+
+/* Copy one entire source into an already reserved contiguous tail. The
+ * old header is a temporary forwarding record, never a second live object.
+ * Source storage stays quarantined until the VM finishes fixing slots. */
+static void immix_copy_block(ImmixHeap *heap, ImmixBlock *src, ImmixBlock *dst,
+                             u8 *copy, ImmixMoveStats *stats) {
+    ImmixStartBitIterator it = {0};
+    u32 bit;
+    while (immix_start_bit_iterator_next(heap, src, &it, &bit)) {
+        MemoryBlock *old = (MemoryBlock *) (src->start + ((size_t) bit << heap->object_alignment_shift));
+        size_t size = immix_block_aligned_size_at_start_bit(heap, bit, old->heap_size);
+        memcpy(copy, old, size);
+        if (old->mark_word) stats->hashes++;
+        immix_start_bit_set(heap, dst, copy);
+        dst->live_bytes += (u32) size;
+        dst->live_object_count++;
+        old->mark_word = (uintptr_t) copy;
+        old->gcflag |= GCWORD_FORWARDED;
+        copy += size;
+    }
+    stats->bytes += src->live_bytes;
+    stats->objects += src->live_object_count;
+    immix_reset_source(heap, src);
+}
+
+static void immix_publish_target(ImmixHeap *heap, ImmixBlock *dst, u8 *start, size_t used) {
+    dst->ever_used = 1;
+    if (immix_block_mark_range(heap, dst, start, used, 0) != IMMIX_OK) abort();
+    memcpy(dst->line_state, dst->line_marks, heap->line_bitmap_bytes);
+    dst->free_line_count = immix_count_free_lines(heap, dst);
+    immix_block_classify_into_lists(heap, dst);
+}
+
+/* A slide group is a destination followed by its incoming sources. Their
+ * original starts and fields must survive the entire slot rewrite. Record
+ * final addresses directly, even if they overlap another original header.
+ * Only the identity hash needs saving outside the heap. */
+static void immix_forward_slides(ImmixHeap *heap, ImmixBlockList *plan, u32 *hashes,
+                                 ImmixMoveStats *stats) {
+    u8 *next = NULL, *end = NULL;
+    for (ImmixBlock *b = plan->head; b; b = b->next) {
+        s32 local = b->state == IMMIX_BLOCK_SLIDE_TARGET;
+        if (local) {
+            next = b->start;
+            end = next + heap->config.block_size;
+            stats->compacted++;
+        }
+        ImmixStartBitIterator it = {0};
+        u32 bit;
+        while (immix_start_bit_iterator_next(heap, b, &it, &bit)) {
+            u8 *addr = b->start + ((size_t) bit << heap->object_alignment_shift);
+            MemoryBlock *old = (MemoryBlock *) addr;
+            size_t size = immix_block_aligned_size_at_start_bit(heap, bit, old->heap_size);
+            if (!size || size > (size_t) (end - next) || (local && next > addr)) abort();
+            if (next != addr) {
+                *hashes++ = (u32) old->mark_word;
+                if (old->mark_word) stats->hashes++;
+                old->mark_word = (uintptr_t) next;
+                old->gcflag |= GCWORD_FORWARDED;
+                stats->objects++;
+                stats->bytes += size;
+                if (local) {
+                    stats->slid_objects++;
+                    stats->slid_bytes += size;
+                }
+            }
+            next += size;
+        }
+    }
+}
+
+/* Iterate in the exact forwarding order. Sliding left cannot overwrite an
+ * unread object or insert a start ahead of the bitmap iterator. Incoming
+ * objects are appended only after the original target is fully packed. */
+static void immix_finish_slides(ImmixHeap *heap, ImmixBlockList *plan, const u32 *hashes,
+                                ImmixBlockList *sources, s32 verify) {
+    ImmixBlock *dst;
+    while ((dst = immix_block_list_pop(plan)) != NULL) {
+        ImmixBlock *b = dst;
+        for (;;) {
+            ImmixStartBitIterator it = {0};
+            u32 bit;
+            while (immix_start_bit_iterator_next(heap, b, &it, &bit)) {
+                u8 *addr = b->start + ((size_t) bit << heap->object_alignment_shift);
+                MemoryBlock *old = (MemoryBlock *) addr;
+                if ((old->gcflag & GCFLAG_WORD_MASK) != GCWORD_FORWARDED) continue;
+                u8 *to = (u8 *) old->mark_word;
+                size_t size = immix_block_aligned_size_at_start_bit(heap, bit, old->heap_size);
+                if (b == dst) immix_start_bit_clear(heap, b, addr);
+                old->mark_word = *hashes++;
+                old->gcflag &= ~GCFLAG_WORD_MASK;
+                memmove(to, addr, size);
+                immix_start_bit_set(heap, dst, to);
+            }
+            if (b != dst) {
+                dst->live_bytes += b->live_bytes;
+                dst->live_object_count += b->live_object_count;
+                immix_reset_source(heap, b);
+                immix_block_list_push(sources, b);
+            }
+            if (!plan->head || plan->head->state != IMMIX_BLOCK_EVAC_SOURCE) break;
+            b = immix_block_list_pop(plan);
+        }
+        if (verify) memset(dst->start + dst->live_bytes, 0xdd, heap->config.block_size - dst->live_bytes);
+        memset(dst->line_marks, 0, heap->line_bitmap_bytes);
+        immix_publish_target(heap, dst, dst->start, dst->live_bytes);
+    }
+}
+
+/* Plan whole-block groups before touching any headers. A target is never
+ * also a source. Each empty target accepts at least two half-block sources. */
+void immix_evacuate(ImmixHeap *heap, ImmixMoveStats *stats,
+                    void (*fix_references)(void *context, s32 verify), void *context, s32 verify) {
+    ImmixBlockList buckets[4] = {0}, sources = {0}, skipped = {0};
+    ImmixBlockList copies = {0}, slides = {0};
+    ImmixBlock *b;
+    u32 remaining = 0, bucket = 0, slide_objects = 0;
+    u64 planned = 0;
+    if (!heap->collecting || heap->config.exact_holes || heap->config.backend != IMMIX_BACKEND_BLOCK ||
+        heap->pending_sweep_blocks.count || !fix_references) return;
+    spin_lock(&heap->lock);
+    ImmixBlockList scan = heap->recyclable_blocks;
+    memset(&heap->recyclable_blocks, 0, sizeof(ImmixBlockList));
+    while ((b = immix_block_list_pop(&scan)) != NULL) {
+        u32 used = heap->lines_per_block - b->free_line_count;
+        if (!b->chunk->emergency && used && used <= heap->lines_per_block / 2 &&
+            b->live_bytes <= heap->config.block_size / 2) {
+            stats->candidates++;
+            if (immix_can_evacuate(heap, b, stats)) {
+                immix_block_list_push(&buckets[(used * 8 - 1) / heap->lines_per_block], b);
+                remaining++;
+                continue;
+            }
+            stats->pinned++;
+        }
+        immix_block_list_push(&heap->recyclable_blocks, b);
+    }
+
+    while (remaining >= 2 && planned + heap->config.block_size <= 16u * 1024u * 1024u) {
+        ImmixBlock *dst;
+        while ((dst = immix_block_list_pop(&heap->free_blocks)) != NULL) {
+            if (!dst->decommitted && !dst->chunk->emergency) break;
+            immix_block_list_push(&skipped, dst);
+        }
+        /* A fragmented heap may have no empty committed blocks at all.
+         * In that case retire one candidate as a destination and fill its
+         * largest free run. No source can ever also become a destination. */
+        if (!dst) {
+            while (!buckets[bucket].head) bucket++;
+            dst = immix_block_list_pop(&buckets[bucket]);
+            remaining--;
+        }
+        while (!buckets[bucket].head) bucket++;
+        size_t capacity = (size_t) dst->best_hole_lines << heap->line_size_shift;
+        ImmixBlockList *plan = &copies;
+        if (buckets[bucket].head->live_bytes > capacity) {
+            /* Only compact if the first whole source cannot use the best
+             * hole. Both the target and the source passed all pin checks. */
+            dst->state = IMMIX_BLOCK_SLIDE_TARGET;
+            plan = &slides;
+            capacity = heap->config.block_size - dst->live_bytes;
+            planned += dst->live_bytes;
+            slide_objects += dst->live_object_count;
+        }
+        immix_block_list_push(plan, dst);
+        while (remaining) {
+            while (!buckets[bucket].head) bucket++;
+            b = buckets[bucket].head;
+            if (b->live_bytes > capacity) break;
+            immix_block_list_pop(&buckets[bucket]);
+            capacity -= b->live_bytes;
+            planned += b->live_bytes;
+            if (plan == &slides) slide_objects += b->live_object_count;
+            b->state = IMMIX_BLOCK_EVAC_SOURCE;
+            immix_block_list_push(plan, b);
+            remaining--;
+        }
+    }
+    for (; bucket < 4; bucket++) {
+        while ((b = immix_block_list_pop(&buckets[bucket])) != NULL)
+            immix_block_list_push(&heap->recyclable_blocks, b);
+    }
+    while ((b = immix_block_list_pop(&skipped)) != NULL)
+        immix_block_list_push(&heap->free_blocks, b);
+
+    /* Bounded by the 16 MiB plan. A failed reservation cancels only
+     * slide groups. Ordinary copies remain allocation-free. */
+    u32 *hashes = slide_objects ? jvm_malloc(slide_objects * sizeof(u32)) : NULL;
+    if (!hashes) {
+        while ((b = immix_block_list_pop(&slides)) != NULL) {
+            if (b->state == IMMIX_BLOCK_SLIDE_TARGET) stats->compact_skipped++;
+            b->state = IMMIX_BLOCK_RECYCLABLE;
+            immix_block_list_push(&heap->recyclable_blocks, b);
+        }
+    }
+    ImmixBlock *dst;
+    while ((dst = immix_block_list_pop(&copies)) != NULL) {
+        u8 *start = dst->start + ((size_t) dst->best_hole_line << heap->line_size_shift);
+        size_t used = 0;
+        while (copies.head && copies.head->state == IMMIX_BLOCK_EVAC_SOURCE) {
+            b = immix_block_list_pop(&copies);
+            u32 bytes = b->live_bytes;
+            immix_copy_block(heap, b, dst, start + used, stats);
+            used += bytes;
+            immix_block_list_push(&sources, b);
+        }
+        if (dst->state == IMMIX_BLOCK_FREE) stats->targets++;
+        else stats->holes++;
+        immix_publish_target(heap, dst, start, used);
+    }
+    if (hashes) immix_forward_slides(heap, &slides, hashes, stats);
+    if (sources.count || slides.count) fix_references(context, 0);
+    if (hashes) {
+        immix_finish_slides(heap, &slides, hashes, &sources, verify);
+        jvm_free(hashes);
+    }
+    if (sources.count && verify) fix_references(context, 1);
+    stats->sources = sources.count;
+    /* A destination in an existing hole or a compacted block consumes no
+     * whole free block. Exclude reclaimed garbage and later OS decommit. */
+    stats->net_free_block_bytes = (u64) (stats->sources - stats->targets) * heap->config.block_size;
+    while ((b = immix_block_list_pop(&sources)) != NULL) {
+        if (verify) memset(b->start, 0xdd, heap->config.block_size);
+        immix_block_classify_into_lists(heap, b);
+    }
+    /* Moving changes neither live/reclaimed counts nor allocation debt. */
+    spin_unlock(&heap->lock);
 }
 
 /* Lazy completion: clear dead starts in deferred blocks and classify them
@@ -2429,12 +3009,8 @@ ImmixResult immix_sweep_pending_objects(ImmixHeap *heap, const ImmixSweepOps *op
          * free_line_count) from the updated line marks before the block
          * re-enters the availability lists, or stale FREE lines would be
          * handed out over live objects. */
-        {
-            u32 line;
-            for (line = 0; line < heap->lines_per_block; line++) {
-                b->line_state[line] = b->line_marks[line]
-                                      ? IMMIX_LINE_LIVE : IMMIX_LINE_FREE;
-            }
+        if (!b->exact) {
+            memcpy(b->line_state, b->line_marks, heap->line_bitmap_bytes);
             b->free_line_count = immix_count_free_lines(heap, b);
         }
         /* refine the line-mark estimate the STW phase recorded */
@@ -2446,7 +3022,8 @@ ImmixResult immix_sweep_pending_objects(ImmixHeap *heap, const ImmixSweepOps *op
         b->live_bytes = live_bytes;
         b->live_object_count = live_objects;
         b->pending_obj_sweep = 0;
-        immix_block_classify_into_lists(heap, b);
+        if (b->exact) immix_gap_publish(heap, b);
+        else immix_block_classify_into_lists(heap, b);
         spin_unlock(&heap->lock);
     }
     return IMMIX_OK;
@@ -2468,9 +3045,20 @@ static ImmixResult immix_block_sweep(ImmixHeap *heap, const ImmixSweepOps *ops) 
         }
     }
 
+    /* Commit to rebuilding the indexes only here, not at collection_begin:
+     * aborting before sweep must leave the previous lists usable. */
+    for (ImmixMutator *m = heap->mutators; m; m = m->next) {
+        if (m->block && m->block->exact) {
+            immix_gap_finish(m, 0);
+            m->hole_start = m->cursor;
+        }
+    }
+
     /* Blocks: recompute line states, reclaim dead objects, classify. */
     memset(&heap->free_blocks, 0, sizeof(ImmixBlockList));
     memset(&heap->recyclable_blocks, 0, sizeof(ImmixBlockList));
+    memset(heap->gap_blocks, 0, sizeof(heap->gap_blocks));
+    heap->gap_mask = 0;
     memset(&heap->full_blocks, 0, sizeof(ImmixBlockList));
     memset(&heap->pending_sweep_blocks, 0, sizeof(ImmixBlockList));
 
@@ -2478,7 +3066,6 @@ static ImmixResult immix_block_sweep(ImmixHeap *heap, const ImmixSweepOps *ops) 
         u32 i;
         for (i = 0; i < chunk->block_count; i++) {
             ImmixBlock *b = &chunk->blocks[i];
-            u32 line;
             u32 block_live_bytes = 0;
             u32 block_live_objects = 0;
 
@@ -2509,31 +3096,32 @@ static ImmixResult immix_block_sweep(ImmixHeap *heap, const ImmixSweepOps *ops) 
                  * block stays ONLY in pending_sweep_blocks (intrusive lists
                  * allow single membership) and is classified when drained;
                  * not allocatable until then. */
-                u32 live_lines = 0;
-                u32 line2;
-                for (line2 = 0; line2 < heap->lines_per_block; line2++) {
-                    if (b->line_marks[line2]) live_lines++;
-                }
+                u32 live_lines = immix_live_lines(heap, b->line_marks);
                 block_live_bytes = live_lines * heap->config.line_size;
                 block_live_objects = 0; /* precise count deferred */
                 b->pending_obj_sweep = 1;
                 immix_block_list_push(&heap->pending_sweep_blocks, b);
             }
 
-            /* Recompute line_state after the live predicate has been checked. */
-            for (line = 0; line < heap->lines_per_block; line++) {
-                b->line_state[line] = b->line_marks[line]
-                                      ? IMMIX_LINE_LIVE : IMMIX_LINE_FREE;
+            /* Keep the old index valid if an ACTIVE sweep failed and the
+             * owner resumes. Only discard it when switching representations. */
+            b->exact = 0;
+            /* Only a provisional estimate for quarantined blocks. Their
+             * precise index replaces line_state after the object walk. */
+            if (b->pending_obj_sweep && heap->config.exact_holes && !chunk->emergency) {
+                b->live_bytes = block_live_bytes;
+                b->live_object_count = 0;
+                live_bytes += block_live_bytes;
+                continue;
             }
+            memcpy(b->line_state, b->line_marks, heap->line_bitmap_bytes);
 
             /* The parked owner's unused hole tail stays reserved. */
             if (b->state == IMMIX_BLOCK_ACTIVE && b->pub_cursor && b->pub_limit &&
                 b->pub_limit > b->pub_cursor) {
                 u32 tail_first = immix_line_of(heap, b->start, b->pub_cursor);
                 u32 tail_last = immix_line_of(heap, b->start, b->pub_limit - 1);
-                for (line = tail_first; line <= tail_last; line++) {
-                    b->line_state[line] = IMMIX_LINE_LIVE;
-                }
+                immix_set_lines(b->line_state, tail_first, tail_last, 0);
             }
 
             b->live_bytes = block_live_bytes;
@@ -2618,7 +3206,8 @@ static ImmixResult immix_block_visit_objects(ImmixHeap *heap,
                 size_t size = immix_block_aligned_size_at_start_bit(
                         heap, bit, mb->heap_size);
                 if (!size ||
-                    (heap->config.enable_validation && !immix_object_header_valid(mb))) {
+                    (heap->config.enable_validation && !immix_object_header_valid(mb,
+                            b->state == IMMIX_BLOCK_SLIDE_TARGET || b->state == IMMIX_BLOCK_EVAC_SOURCE))) {
                     return IMMIX_ERR_INVALID_STATE;
                 }
                 if (visitor(context, mb, size, kind) != 0) {

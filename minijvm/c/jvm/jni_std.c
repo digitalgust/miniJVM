@@ -603,9 +603,7 @@ s32 java_lang_Object_clone(Runtime *runtime, JClass *clazz) {
 s32 java_lang_Object_hashCode(Runtime *runtime, JClass *clazz) {
     RuntimeStack *stack = runtime->stack;
     Instance *ins = (Instance *) localvar_getRefer(runtime->localvar, 0);
-    u64 a = (u64) (intptr_t) ins;
-    s32 h = (s32) (a ^ (a >> 32));
-    push_int(stack, h);
+    push_int(stack, object_identity_hash(runtime, ins));
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
     jvm_printf("java_lang_Object_hashCode %llx\n", (s32) (intptr_t) ins);
@@ -699,7 +697,7 @@ s32 java_lang_Runtime_totalMemory(Runtime *runtime, JClass *clazz) {
 }
 
 s32 java_lang_Runtime_gc(Runtime *runtime, JClass *clazz) {
-    gc_request_explicit(runtime->jvm);
+    gc_request_java(runtime->jvm);
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
@@ -1202,8 +1200,7 @@ s32 java_lang_System_identityHashCode(Runtime *runtime, JClass *clazz) {
     Instance *tmps = (Instance *) localvar_getRefer(runtime->localvar, 0);
     /* The declared return type is int, not a reference. Match Object.hashCode's
      * address hash without invoking an overridden Java hashCode method. */
-    u64 address = (u64) (intptr_t) tmps;
-    push_int(stack, (s32) (address ^ (address >> 32)));
+    push_int(stack, object_identity_hash(runtime, tmps));
 
 #if _JVM_DEBUG_LOG_LEVEL > 5
     invoke_deepth(runtime);
@@ -1694,12 +1691,72 @@ void reg_std_native_lib(MiniJVM *jvm) {
     native_reg_lib(jvm, &(METHODS_STD_TABLE[0]), sizeof(METHODS_STD_TABLE) / sizeof(java_native_method));
 }
 
-s32 native_reg_lib(MiniJVM *jvm, java_native_method *methods, s32 method_size) {
+static s32 native_register_methods(MiniJVM *jvm, java_native_method *methods, s32 method_size) {
     JavaNativeLib *lib = jvm_calloc(sizeof(JavaNativeLib));
     lib->methods_count = method_size;
     lib->methods = methods;
     arraylist_push_back(jvm->native_libs, lib);
     return 0;
+}
+
+s32 native_reg_lib(MiniJVM *jvm, java_native_method *methods, s32 method_size) {
+    /* The VM registers its built-ins during initialization. Untracked
+     * registrations after startup remain conservative, including nested loads. */
+    if (jvm->jvm_state != JVM_STATUS_INITING) gc_disable_moving(jvm);
+    return native_register_methods(jvm, methods, method_size);
+}
+
+/* Serialize idle transitions with the entire STW snapshot and evacuation.
+ * An ordinary blocking native call does not make this promise. Nested
+ * callbacks share their outer scope, including argument/result handling. */
+static void native_callback_scope(Runtime *runtime, s32 enter) {
+    JavaThreadInfo *ti = runtime->thrd_info;
+    MiniJVM *jvm = runtime->jvm;
+    vm_share_lock(jvm);
+    if (enter) {
+        if (!ti->callback_depth++) {
+            ti->callback_idle = 0;
+            ti->is_blocking = 0;
+        }
+    } else if (ti->callback_depth && !--ti->callback_depth) {
+        ti->callback_idle = 1;
+        ti->is_blocking = 1;
+        if (ti->suspend_count) vm_share_notifyall(jvm);
+    }
+    vm_share_unlock(jvm);
+    if (enter && ti->callback_depth == 1) check_suspend_and_pause(runtime);
+}
+
+const MiniJVMNativeGC2 *native_gc_api_v2(void) {
+    static const MiniJVMNativeGC2 api = {
+        {native_register_methods, gc_expose_address}, gc_pin, gc_unpin, gc_unpin_group, native_callback_scope
+    };
+    return &api;
+}
+
+/* Called only after the platform loader succeeds. Never clear a previous
+ * veto: other libraries or untyped pointers may already have escaped. */
+s32 native_init_library(MiniJVM *jvm, jni_fun legacy, const MiniJVMNativeEntry *entry,
+                        const MiniJVMNativeEntry2 *entry2) {
+    const MiniJVMNativeGC2 *api = native_gc_api_v2();
+    if (legacy && entry2 && entry2->legacy == legacy && entry2->load) {
+        entry2->load(jvm, api);
+        if (jvm->collector->move_trace) jvm_printf("[INFO] native GC protocol v2\n");
+        return 2;
+    }
+    /* dlsym can also resolve a descriptor from a dependency. */
+    if (legacy && entry && entry->legacy == legacy && entry->load) {
+        entry->load(jvm, &api->v1);
+        if (jvm->collector->move_trace) jvm_printf("[INFO] native GC protocol v1\n");
+        return 2;
+    }
+    gc_disable_moving(jvm);
+    if (!legacy) {
+        jvm_printf(STR_JNI_ONLOAD_NOT_FOUND, STR_JNI_ON_LOAD);
+        return 1;
+    }
+    legacy(jvm);
+    return 2;
 }
 
 s32 native_remove_lib(MiniJVM *jvm, JavaNativeLib *lib) {

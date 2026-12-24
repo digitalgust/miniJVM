@@ -10,18 +10,17 @@
 
 package java.nio;
 
-public abstract class IntBuffer
-        extends Buffer
-        implements Comparable<IntBuffer> {
-    private final boolean readOnly;
+public abstract class IntBuffer extends Buffer implements Comparable<IntBuffer> {
+    protected IntBuffer() {}
 
     protected IntBuffer(boolean readOnly, int cap) {
-        this.readOnly = readOnly;
-        this.capacity = this.limit = cap;
+        readonly = readOnly;
+        capacity = limit = cap;
     }
 
     public static IntBuffer allocate(int capacity) {
-        return new IntBufferImpl(new int[capacity], 0, capacity, false);
+        if (capacity < 0) throw new IllegalArgumentException();
+        return wrap(new int[capacity]);
     }
 
     public static IntBuffer wrap(int[] array) {
@@ -29,126 +28,78 @@ public abstract class IntBuffer
     }
 
     public static IntBuffer wrap(int[] array, int offset, int length) {
-        return new IntBufferImpl(array, offset, length, false);
+        checkBounds(offset, length, array.length);
+        IntBuffer b = new IntBufferImpl(array, null, 0, array.length, false, false,
+                ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN);
+        b.position = offset;
+        b.limit = offset + length;
+        return b;
     }
 
     public abstract IntBuffer asReadOnlyBuffer();
-
     public abstract IntBuffer slice();
-
-    protected abstract void doPut(int offset, int value);
-
+    public abstract IntBuffer duplicate();
+    public abstract IntBuffer compact();
+    public abstract ByteOrder order();
+    public abstract int[] array();
+    public abstract IntBuffer put(IntBuffer src);
     public abstract IntBuffer put(int[] src, int offset, int length);
-
-    protected abstract int doGet(int offset);
-
     public abstract IntBuffer get(int[] dst, int offset, int length);
+    protected abstract void doPut(int index, int value);
+    protected abstract int doGet(int index);
 
-    public boolean hasArray() {
-        return false;
-    }
-
-    public IntBuffer compact() {
-        int remaining = remaining();
-
-        if (position != 0) {
-            IntBuffer b = slice();
-            position = 0;
-            put(b);
-        }
-
-        position = remaining;
-        limit(capacity());
-
+    public IntBuffer put(int index, int value) {
+        checkWritable();
+        checkIndex(index, 1);
+        doPut(index, value);
         return this;
     }
 
-    public IntBuffer put(IntBuffer src) {
-        if (src.hasArray()) {
-            checkPut(position, src.remaining(), false);
-
-            put(src.array(), src.arrayOffset() + src.position, src.remaining());
-            src.position(src.position() + src.remaining());
-
-            return this;
-        } else {
-            int[] buffer = new int[src.remaining()];
-            src.get(buffer);
-            return put(buffer);
-        }
-    }
-
-    public int compareTo(IntBuffer o) {
-        int end = (remaining() < o.remaining() ? remaining() : o.remaining());
-
-        for (int i = 0; i < end; ++i) {
-            int d = get(position + i) - o.get(o.position + i);
-            if (d != 0) {
-                return (int) d;
-            }
-        }
-        return remaining() - o.remaining();
-    }
-
-    public boolean equals(Object o) {
-        return o instanceof IntBuffer && compareTo((IntBuffer) o) == 0;
-    }
-
-    public int[] array() {
-        throw new UnsupportedOperationException();
-    }
-
-    public int arrayOffset() {
-        throw new UnsupportedOperationException();
-    }
-
-    public IntBuffer put(int offset, int val) {
-        checkPut(offset, 1, true);
-        doPut(offset, val);
+    public IntBuffer put(int value) {
+        checkWritable();
+        if (!hasRemaining()) throw new BufferOverflowException();
+        doPut(position++, value);
         return this;
     }
 
-    public IntBuffer put(int val) {
-        put(position, val);
-        ++position;
-        return this;
-    }
-
-    public IntBuffer put(int[] arr) {
-        return put(arr, 0, arr.length);
+    public IntBuffer put(int[] src) {
+        return put(src, 0, src.length);
     }
 
     public int get() {
-        checkGet(position, 1, false);
+        if (!hasRemaining()) throw new BufferUnderflowException();
         return doGet(position++);
     }
 
-    public int get(int position) {
-        checkGet(position, 1, true);
-        return doGet(position);
+    public int get(int index) {
+        checkIndex(index, 1);
+        return doGet(index);
     }
 
     public IntBuffer get(int[] dst) {
         return get(dst, 0, dst.length);
     }
 
-    protected void checkPut(int position, int amount, boolean absolute) {
-        if (readOnly) {
-            throw new ReadOnlyBufferException();
-        }
-
-        if (position < 0 || position + amount > limit) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferOverflowException();
-        }
+    private static int compare(int x, int y) {
+        return x < y ? -1 : (x == y ? 0 : 1);
     }
 
-    protected void checkGet(int position, int amount, boolean absolute) {
-        if (amount > limit - position) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferUnderflowException();
+    public int compareTo(IntBuffer other) {
+        int n = Math.min(remaining(), other.remaining());
+        for (int i = 0; i < n; i++) {
+            int c = compare(get(position + i), other.get(other.position + i));
+            if (c != 0) return c;
         }
+        return remaining() - other.remaining();
+    }
+
+    public boolean equals(Object other) {
+        return other == this || other instanceof IntBuffer && compareTo((IntBuffer) other) == 0;
+    }
+
+    public int hashCode() {
+        int hash = 1;
+        for (int i = limit - 1; i >= position; i--) hash = 31 * hash + (int) get(i);
+        return hash;
     }
 }

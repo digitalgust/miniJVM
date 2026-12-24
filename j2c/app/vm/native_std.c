@@ -2960,6 +2960,17 @@ void func_org_mini_reflect_ReflectField_setFieldVal__Ljava_lang_Object_2JJ_V(JTh
     }
 }
 
+struct java_lang_Object *func_org_mini_reflect_ReflectField_getFieldRef__Ljava_lang_Object_2J_Ljava_lang_Object_2(
+        JThreadRuntime *runtime, struct java_lang_Object *obj, s64 field) {
+    return (struct java_lang_Object *) (intptr_t)
+            func_org_mini_reflect_ReflectField_getFieldVal__Ljava_lang_Object_2J_J(runtime, obj, field);
+}
+
+void func_org_mini_reflect_ReflectField_setFieldRef__Ljava_lang_Object_2JLjava_lang_Object_2_V(
+        JThreadRuntime *runtime, struct java_lang_Object *obj, s64 field, struct java_lang_Object *value) {
+    func_org_mini_reflect_ReflectField_setFieldVal__Ljava_lang_Object_2JJ_V(runtime, obj, field, (s64) (intptr_t) value);
+}
+
 s64 func_org_mini_reflect_ReflectMethod_findMethod0__Ljava_lang_ClassLoader_2Ljava_lang_String_2Ljava_lang_String_2Ljava_lang_String_2_J(JThreadRuntime *runtime, struct java_lang_ClassLoader *p0, struct java_lang_String *p1, struct java_lang_String *p2, struct java_lang_String *p3) {
     JObject *jloader = (JObject *) p0;
     struct java_lang_String *jstr_clsName = p1;
@@ -3685,7 +3696,7 @@ s8 func_sun_misc_Unsafe_compareAndSwapObject__Ljava_lang_Object_2JLjava_lang_Obj
 
 
 s64 func_sun_misc_Unsafe_getAddress__J_J(JThreadRuntime *runtime, struct sun_misc_Unsafe *p0, s64 p1) {
-    intptr_t value;
+    uintptr_t value;
     memcpy(&value, (void *) (intptr_t) p1, sizeof(value));
     return (s64) value;
 }
@@ -3698,6 +3709,54 @@ s64 func_sun_misc_Unsafe_objectFieldBase__Ljava_lang_Object_2_J(JThreadRuntime *
     return ins ? (s64) (intptr_t) (ins->prop.type == INS_TYPE_ARRAY ? ins->prop.as_c8_arr : (c8 *) ins) : 0;
 }
 
+
+static c8 *unsafe_data(JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset) {
+    s64 addr = func_sun_misc_Unsafe_objectFieldBase__Ljava_lang_Object_2_J(rt, self, base);
+    return (c8 *) (intptr_t) (addr + offset);
+}
+
+s64 func_sun_misc_Unsafe_readBits__Ljava_lang_Object_2JI_J(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset, s32 width) {
+    c8 *p = unsafe_data(rt, self, base, offset);
+    switch (width) {
+        case 1: return *p;
+        case 2: { s16 x; memcpy(&x, p, sizeof(x)); return x; }
+        case 4: { s32 x; memcpy(&x, p, sizeof(x)); return x; }
+        default: { s64 x; memcpy(&x, p, sizeof(x)); return x; }
+    }
+}
+
+void func_sun_misc_Unsafe_writeBits__Ljava_lang_Object_2JIJ_V(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset, s32 width, s64 bits) {
+    c8 *p = unsafe_data(rt, self, base, offset);
+    switch (width) {
+        case 1: *p = (c8) bits; break;
+        case 2: { s16 x = (s16) bits; memcpy(p, &x, sizeof(x)); break; }
+        case 4: { s32 x = (s32) bits; memcpy(p, &x, sizeof(x)); break; }
+        default: memcpy(p, &bits, sizeof(bits)); break;
+    }
+}
+
+struct java_lang_Object *func_sun_misc_Unsafe_getObjectVolatile__Ljava_lang_Object_2J_Ljava_lang_Object_2(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset) {
+    return *(__refer volatile *) unsafe_data(rt, self, base, offset);
+}
+
+void func_sun_misc_Unsafe_putObjectVolatile__Ljava_lang_Object_2JLjava_lang_Object_2_V(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset, struct java_lang_Object *val) {
+    *(__refer volatile *) unsafe_data(rt, self, base, offset) = val;
+}
+
+void func_sun_misc_Unsafe_fillBytes__Ljava_lang_Object_2JIB_V(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *base, s64 offset, s32 n, s8 value) {
+    memset(unsafe_data(rt, self, base, offset), value, n);
+}
+
+void func_sun_misc_Unsafe_copyBytes__Ljava_lang_Object_2JLjava_lang_Object_2JI_V(
+        JThreadRuntime *rt, struct sun_misc_Unsafe *self, struct java_lang_Object *src, s64 from,
+        struct java_lang_Object *dst, s64 to, s32 n) {
+    memmove(unsafe_data(rt, self, dst, to), unsafe_data(rt, self, src, from), n);
+}
 
 s64 func_sun_misc_Unsafe_objectFieldOffset__J_J(JThreadRuntime *runtime, struct sun_misc_Unsafe *p0, s64 p1) {
     JObject *unsafe = (JObject *) p0;

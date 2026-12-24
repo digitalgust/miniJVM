@@ -12,16 +12,18 @@ void JNI_OnLoad_mini(MiniJVM *jvm) {
     JniEnv *env = jvm->env;
     refers.jvm = jvm;
     refers.env = env;
+    // Statically linked GLFM uses the same API as a cooperative desktop DLL.
+    refers.gc = native_gc_api_v2();
     refers.runtime_list = NULL;
     refers.audio_runtime_list = NULL;
     refers.runtime_registry_shutting_down = 0;
     refers.runtime_list_lock_initialized = ma_mutex_init(&refers.runtime_list_lock) == MA_SUCCESS;
 
     glfm_init_callbacks();
-    env->native_reg_lib(jvm, ptr_GlfmFuncTable(), count_GlfmFuncTable());
-    env->native_reg_lib(jvm, ptr_GLFuncTable(), count_GLFuncTable());
-    env->native_reg_lib(jvm, ptr_NanovgFuncTable(), count_NanovgFuncTable());
-    env->native_reg_lib(jvm, ptr_MiniAudioFuncTable(), count_MiniAudioFuncTable());
+    refers.gc->v1.register_methods(jvm, ptr_GlfmFuncTable(), count_GlfmFuncTable());
+    refers.gc->v1.register_methods(jvm, ptr_GLFuncTable(), count_GLFuncTable());
+    refers.gc->v1.register_methods(jvm, ptr_NanovgFuncTable(), count_NanovgFuncTable());
+    refers.gc->v1.register_methods(jvm, ptr_MiniAudioFuncTable(), count_MiniAudioFuncTable());
 }
 
 void JNI_OnUnload_mini(MiniJVM *jvm) {
@@ -96,9 +98,8 @@ static CallbackRuntimeEntry *get_or_create_runtime(CallbackRuntimeEntry **entrie
         env->runtime_destory(runtime);
         return NULL;
     }
-    // An audio lease alone does not execute Java. Start in the same idle
-    // state that execute_method restores when the outer callback returns.
-    if (entries == &refers.audio_runtime_list) env->jthread_block_enter(runtime);
+    // V2 owns the full callback scope. Older VMs bracket only execute_method.
+    if (!refers.gc && entries == &refers.audio_runtime_list) env->jthread_block_enter(runtime);
     entry->key = key;
     entry->thread_key = thread_key;
     entry->runtime = runtime;
@@ -142,11 +143,13 @@ Runtime *acquireRuntimeForAudioDevice(JniEnv *env, void *device, CallbackRuntime
         }
     }
     ma_mutex_unlock(&refers.runtime_list_lock);
+    if (runtime && refers.gc) refers.gc->callback_scope(runtime, 1);
     return runtime;
 }
 
 void releaseRuntimeForAudioCallback(JniEnv *env, CallbackRuntimeEntry *lease) {
     if (!lease || !refers.runtime_list_lock_initialized) return;
+    if (refers.gc) refers.gc->callback_scope(lease->runtime, 0);
     CallbackRuntimeEntry *destroy = NULL;
     ma_mutex_lock(&refers.runtime_list_lock);
     if (lease->active_callbacks > 0) lease->active_callbacks--;

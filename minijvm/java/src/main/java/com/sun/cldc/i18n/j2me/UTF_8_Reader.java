@@ -91,7 +91,8 @@ public final class UTF_8_Reader extends StreamReader {
             if (next < 0) {
                 return 0xfffd;
             }
-            if ((next & 0xc0) != 0x80) {
+            if ((next & 0xc0) != 0x80 || (i == 0 && ((first == 0xe0 && next < 0xa0)
+                    || (first == 0xf0 && next < 0x90) || (first == 0xf4 && next > 0x8f)))) {
                 pendingByte = next;
                 return 0xfffd;
             }
@@ -114,38 +115,57 @@ public final class UTF_8_Reader extends StreamReader {
     }
 
     public int sizeOf(byte[] input, int offset, int length) {
-        if (input == null) {
-            throw new NullPointerException();
-        }
-        if (offset < 0 || length < 0 || offset > input.length - length) {
+        return decodeInto(input, offset, length, null);
+    }
+
+    // Decode a bounded byte slice, including any embedded U+0000. Keep the ASCII
+    // case to one allocation and avoid retaining a large over-sized backing array.
+    public static char[] decode(byte[] input, int offset, int length) {
+        if (offset < 0 || length < 0 || offset > input.length - length)
             throw new IndexOutOfBoundsException();
-        }
+        char[] result = new char[length];
+        int used = decodeInto(input, offset, length, result);
+        if (used == length) return result;
+        char[] trimmed = new char[used];
+        System.arraycopy(result, 0, trimmed, 0, used);
+        return trimmed;
+    }
+
+    private static int decodeInto(byte[] input, int offset, int length, char[] output) {
+        if (input == null) throw new NullPointerException();
+        if (offset < 0 || length < 0 || offset > input.length - length)
+            throw new IndexOutOfBoundsException();
         int count = 0;
         int end = offset + length;
         while (offset < end) {
-            int first = input[offset++] & 0xff;
-            int needed = first < 0x80 ? 0 :
-                    (first >= 0xc2 && first <= 0xdf ? 1 :
-                    (first >= 0xe0 && first <= 0xef ? 2 :
-                    (first >= 0xf0 && first <= 0xf4 ? 3 : -1)));
-            if (needed < 0) {
+            int first = input[offset++] & 255;
+            if (first < 128) {
+                if (output != null) output[count] = (char) first;
                 count++;
                 continue;
             }
-            int value = first & (needed == 0 ? 0x7f :
-                    (needed == 1 ? 0x1f : (needed == 2 ? 0x0f : 0x07)));
+            int needed = first < 0xc2 || first > 0xf4 ? -1 : first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+            int value = first & (needed == 1 ? 31 : needed == 2 ? 15 : 7);
             int consumed = 0;
-            while (consumed < needed && offset < end &&
-                    (input[offset] & 0xc0) == 0x80) {
-                value = (value << 6) | (input[offset++] & 0x3f);
+            while (consumed < needed && offset < end) {
+                int next = input[offset] & 255;
+                if ((next & 0xc0) != 0x80) break;
+                // Leave the offending byte for the next iteration.
+                if (consumed == 0 && ((first == 0xe0 && next < 0xa0)
+                        || (first == 0xf0 && next < 0x90) || (first == 0xf4 && next > 0x8f))) break;
+                offset++;
+                value = (value << 6) | (next & 63);
                 consumed++;
             }
-            if (consumed != needed || value > 0x10ffff ||
-                    (value >= 0xd800 && value <= 0xdfff)) {
+            if (consumed != needed || (value >= 0xd800 && value <= 0xdfff)) value = 0xfffd;
+            if (value > 0xffff) {
+                value -= 0x10000;
+                if (output != null) output[count] = (char) (0xd800 | (value >>> 10));
                 count++;
-            } else {
-                count += value > 0xffff ? 2 : 1;
+                value = 0xdc00 | (value & 1023);
             }
+            if (output != null) output[count] = (char) value;
+            count++;
         }
         return count;
     }

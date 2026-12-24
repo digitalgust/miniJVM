@@ -47,6 +47,7 @@ s64 get_gl_proc(const char *namez);
 struct _GlobeRefer {
     MiniJVM *jvm;
     JniEnv *env;
+    const MiniJVMNativeGC2 *gc;
     //
     MethodInfo *_callback_minial_on_send_frames;
     MethodInfo *_callback_minial_on_recv_frames;
@@ -59,6 +60,24 @@ struct _GlobeRefer {
     s8 runtime_list_lock_initialized;
     s8 runtime_registry_shutting_down;
 };
+
+/* A legacy desktop VM uses JNI_OnLoad and prevents relocation globally.
+ * Only use expose_address when no reliable release event exists. */
+static inline void gui_expose_address(Runtime *runtime, Instance *owner) {
+    if (owner && refers.gc) refers.gc->v1.expose_address(runtime, owner);
+}
+
+static inline s32 gui_pin(Runtime *runtime, Instance *owner, uintptr_t group) {
+    return !refers.gc || refers.gc->pin(runtime, owner, group);
+}
+
+static inline void gui_unpin(Instance *owner, uintptr_t group) {
+    if (owner && refers.gc) refers.gc->unpin(refers.jvm, owner, group);
+}
+
+static inline void gui_unpin_group(uintptr_t group) {
+    if (refers.gc) refers.gc->unpin_group(refers.jvm, group);
+}
 
 struct _CallbackRuntimeEntry {
     intptr_t key;

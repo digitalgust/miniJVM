@@ -17,8 +17,10 @@ public class RefNative {
 
     public static native int refIdSize();
 
+    /** Legacy address export. Pins the object but does not keep it alive. */
     public static native long obj2id(Object o);
 
+    /** Only for a still-live object previously exported by obj2id, never for metadata IDs. */
     public static native Object id2obj(long objId);
 
     public static native Class[] getClasses();

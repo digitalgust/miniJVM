@@ -10,7 +10,6 @@ package org.mini.glwrap;
 import org.mini.gl.GL;
 import org.mini.nanovg.Nanovg;
 import org.mini.reflect.DirectMemObj;
-import org.mini.reflect.ReflectArray;
 import org.mini.util.SysLog;
 import org.mini.vm.RefNative;
 
@@ -84,8 +83,7 @@ public class GLUtil {
             throw new IndexOutOfBoundsException();
         }
         int[] x = {0}, y = {0}, n = {0};
-        long ptr = ReflectArray.getBodyPtr(fileCont);
-        long raw_data_handle = Nanovg.stbi_load_from_memory(ptr + start, len, x, y, n, 0);
+        long raw_data_handle = Nanovg.stbi_load_from_bytes(fileCont, start, len, x, y, n, 0);
         if (raw_data_handle == 0) {
             SysLog.error("failed to load image from file content start:" + start + ", size:" + len);
             new Exception().printStackTrace();
@@ -189,8 +187,7 @@ public class GLUtil {
             return;
         }
         int[] x = {0}, y = {0}, n = {0};
-        long ptr = ReflectArray.getBodyPtr(fileCont);
-        long data = Nanovg.stbi_load_from_memory(ptr, fileCont.length, x, y, n, 0);
+        long data = Nanovg.stbi_load_from_bytes(fileCont, 0, fileCont.length, x, y, n, 0);
         if (data == 0) {
             SysLog.error("failed to load image: " + fileCont);
             return;

@@ -167,7 +167,8 @@ public class Nanovg_java_2_c_for_cc {
                         } else if ("long".equals(returnType)) {
                             defReturnCode = "s64";
                             returnCode = nativeReurnType + " _re_val = ";
-                            pushCode += "return *((s64*)&_re_val);";
+                            pushCode += nativeReurnType.contains("*")
+                                    ? "return (s64) (intptr_t) _re_val;" : "return (s64) _re_val;";
                             javaReturnCode = "J";
                         } else if (returnType.contains("[]")) {
                             String cType = "", jvmType = "", jvmDesc = "";
@@ -341,6 +342,14 @@ public class Nanovg_java_2_c_for_cc {
                     String defMethodName = method2rawName(path[1], methodName, descript);
                     funcBodyCode = funcBodyCode.replace(DEF_METHOD_NAME, defMethodName);
 
+                    // Validate the Java array extents before borrowing their bodies.
+                    if ("stbi_load_from_bytes".equals(methodName)) {
+                        varCode += "    if (!pbuffer || pstart < 0 || plen <= 0 || pstart > pbuffer->prop.arr_length - plen\n"
+                                + "        || !px || !py || !pcomp || px->prop.arr_length < 1 || py->prop.arr_length < 1 || pcomp->prop.arr_length < 1) return 0;\n";
+                    } else if ("nvgTextBreakLinesOffsetsJni".equals(methodName)) {
+                        varCode += "    if (!pctx || !pstring || !poffsets || pstart < 0 || pend <= pstart || pend > pstring->prop.arr_length\n"
+                                + "        || pmaxRows <= 0 || pmaxRows > poffsets->prop.arr_length / 3) return 0;\n";
+                    }
                     funcBodyCode = funcBodyCode.replace(GET_VAR, varCode);
                     funcBodyCode = funcBodyCode.replace(NATIVE_ARGV, nativeArgvCode);
                     funcBodyCode = funcBodyCode.replace(PARA_LIST, nativeParaCode);

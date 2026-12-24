@@ -208,6 +208,8 @@ public class Nanovg {
     public static native void nvgTextBoxJni(long pctx, float px, float py, float pbreakRowWidth, byte[] pstring, int pstart, int pend); //NVGcontext*/*ptr*/,float,float,float,const char*,int,int, //void
     public static native float nvgTextBoundsJni(long pctx, float px, float py, byte[] pstring, int pstart, int pend, float[] pbounds); //NVGcontext*/*ptr*/,float,float,const char*,int,int,float*, //float
     public static native void nvgTextBoxBoundsJni(long pctx, float px, float py, float pbreakRowWidth, byte[] pstring, int pstart, int pend, float[] pbounds); //NVGcontext*/*ptr*/,float,float,float,const char*,int,int,float*, //void
+    public static native long  stbi_load_from_bytes(byte[] pbuffer, int pstart, int plen, int[] px, int[] py, int[] pcomp, int preq_comp); //const unsigned char*,int,int,int*,int*,int*,int, //stbi_uc*/*ptr*/
+    public static native int nvgTextBreakLinesOffsetsJni(long pctx, byte[] pstring, int pstart, int pend, float pbreakRowWidth, long prows, int pmaxRows, int[] poffsets); //NVGcontext*/*ptr*/,const char*,int,int,float,NVGtextRow*/*ptr*/,int,int*, //int
     public static native int nvgTextBreakLinesJni(long pctx, byte[] pstring, int pstart, int pend, float pbreakRowWidth, long prows, int pmaxRows); //NVGcontext*/*ptr*/,const char*,int,int,float,NVGtextRow*/*ptr*/,int, //int
     public static native int nvgTextGlyphPositionsJni(long pctx, float px, float py, byte[] pstring, int pstart, int pend, long ppositions, int pmaxPositions); //NVGcontext*/*ptr*/,float,float,const char*,int,int,NVGglyphPosition*/*ptr*/,int, //int
 

@@ -204,84 +204,60 @@ int org_mini_media_MiniAudio_ma_context_uninit(Runtime *runtime, JClass *clazz) 
 }
 
 
-int org_mini_media_MiniAudio_ma_decoder_init_file(Runtime *runtime, JClass *clazz) {
-    JniEnv *env = runtime->jnienv;
-    s32 pos = 0;
-    Instance *path = env->localvar_getRefer(runtime->localvar, pos++);
-    ma_result result;
+/* Keep ma_decoder at offset zero for native data-source handles. Each
+ * memory decoder owns exactly one pin, including when sharing a byte[]. */
+typedef struct GuiDecoder {
+    ma_decoder decoder;
+    Instance *source;
+} GuiDecoder;
 
-    ma_decoder *handle_decoder = env->jvm_calloc(sizeof(ma_decoder));
-    /* File-backed decoders perform synchronous VFS reads during initialization. */
-    env->jthread_block_enter(runtime);
-    result = ma_decoder_init_file(jarray_body(path), NULL, handle_decoder);
-    env->jthread_block_exit(runtime);
-    if (result != MA_SUCCESS) {
-        env->push_long(runtime->stack, 0);
-    } else {
-        env->push_long(runtime->stack, (s64) (intptr_t)
-                handle_decoder);
+static int gui_decoder_init(Runtime *runtime, s32 memory, s32 customized) {
+    JniEnv *env = runtime->jnienv;
+    Instance *data = env->localvar_getRefer(runtime->localvar, 0);
+    ma_decoder_config config;
+    if (customized) {
+        config = ma_decoder_config_init(env->localvar_getInt(runtime->localvar, 1),
+                                        env->localvar_getInt(runtime->localvar, 2),
+                                        env->localvar_getInt(runtime->localvar, 3));
     }
+    GuiDecoder *handle = data ? env->jvm_calloc(sizeof(GuiDecoder)) : NULL;
+    if (handle) {
+        ma_result result = MA_ERROR;
+        if (memory) {
+            if (gui_pin(runtime, data, 0)) {
+                handle->source = data;
+                result = ma_decoder_init_memory(jarray_body(data), jarray_length(data),
+                                                customized ? &config : NULL, &handle->decoder);
+            }
+        } else {
+            env->jthread_block_enter(runtime);
+            result = ma_decoder_init_file(jarray_body(data), customized ? &config : NULL, &handle->decoder);
+            env->jthread_block_exit(runtime);
+        }
+        if (result != MA_SUCCESS) {
+            gui_unpin(handle->source, 0);
+            env->jvm_free(handle);
+            handle = NULL;
+        }
+    }
+    env->push_long(runtime->stack, (s64) (intptr_t) handle);
     return 0;
 }
 
+int org_mini_media_MiniAudio_ma_decoder_init_file(Runtime *runtime, JClass *clazz) {
+    return gui_decoder_init(runtime, 0, 0);
+}
 
 int org_mini_media_MiniAudio_ma_decoder_init_file_ex(Runtime *runtime, JClass *clazz) {
-    JniEnv *env = runtime->jnienv;
-    s32 pos = 0;
-    Instance *path = env->localvar_getRefer(runtime->localvar, pos++);
-    s32 format = env->localvar_getInt(runtime->localvar, pos++);
-    s32 channels = env->localvar_getInt(runtime->localvar, pos++);
-    s32 sampleRate = env->localvar_getInt(runtime->localvar, pos++);
-    ma_result result;
-
-
-    ma_decoder_config mdc = ma_decoder_config_init(format, channels, sampleRate);
-
-    ma_decoder *handle_decoder = env->jvm_calloc(sizeof(ma_decoder));
-    env->jthread_block_enter(runtime);
-    result = ma_decoder_init_file(jarray_body(path), &mdc, handle_decoder);
-    env->jthread_block_exit(runtime);
-    if (result != MA_SUCCESS) {
-        env->push_long(runtime->stack, 0);
-    } else {
-        env->push_long(runtime->stack, (s64) (intptr_t)
-                handle_decoder);
-    }
-    return 0;
+    return gui_decoder_init(runtime, 0, 1);
 }
 
 int org_mini_media_MiniAudio_ma_decoder_init_memory(Runtime *runtime, JClass *clazz) {
-    JniEnv *env = runtime->jnienv;
-    s32 pos = 0;
-    Instance *data = env->localvar_getRefer(runtime->localvar, pos++);
-
-    ma_decoder *handle_decoder = env->jvm_calloc(sizeof(ma_decoder));
-    if (ma_decoder_init_memory(jarray_body(data), jarray_length(data), NULL, handle_decoder) != MA_SUCCESS) {
-        env->push_long(runtime->stack, 0);
-    } else {
-        env->push_long(runtime->stack, (s64) (intptr_t) handle_decoder);
-    }
-    return 0;
+    return gui_decoder_init(runtime, 1, 0);
 }
 
 int org_mini_media_MiniAudio_ma_decoder_init_memory_ex(Runtime *runtime, JClass *clazz) {
-    JniEnv *env = runtime->jnienv;
-    s32 pos = 0;
-    Instance *data = env->localvar_getRefer(runtime->localvar, pos++);
-    s32 format = env->localvar_getInt(runtime->localvar, pos++);
-    s32 channels = env->localvar_getInt(runtime->localvar, pos++);
-    s32 sampleRate = env->localvar_getInt(runtime->localvar, pos++);
-
-
-    ma_decoder_config mdc = ma_decoder_config_init(format, channels, sampleRate);
-
-    ma_decoder *handle_decoder = env->jvm_calloc(sizeof(ma_decoder));
-    if (ma_decoder_init_memory(jarray_body(data), jarray_length(data), &mdc, handle_decoder) != MA_SUCCESS) {
-        env->push_long(runtime->stack, 0);
-    } else {
-        env->push_long(runtime->stack, (s64) (intptr_t) handle_decoder);
-    }
-    return 0;
+    return gui_decoder_init(runtime, 1, 1);
 }
 
 int org_mini_media_MiniAudio_ma_decoder_get_para(Runtime *runtime, JClass *clazz) {
@@ -335,6 +311,7 @@ int org_mini_media_MiniAudio_ma_decoder_uninit(Runtime *runtime, JClass *clazz) 
         env->jthread_block_enter(runtime);
         ma_decoder_uninit(handle_decoder);
         env->jthread_block_exit(runtime);
+        gui_unpin(((GuiDecoder *) handle_decoder)->source, 0);
     }
     env->jvm_free(handle_decoder);
     return 0;

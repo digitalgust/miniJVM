@@ -7,7 +7,6 @@
  */
 package org.mini.reflect;
 
-import org.mini.vm.RefNative;
 
 /**
  *
@@ -94,8 +93,8 @@ public class StackFrame {
                 + "|" + Long.toString(byteCode, 16)
                 + "|pos:" + (pc - byteCode)
                 + "|this:" + Long.toString(localThis, 16)
-                + "|" + method.methodName
-                + "|" + RefNative.id2obj(classId);
+                + "|" + (method == null ? "" : method.methodName)
+                + "|" + (method == null ? "" : method.clazzObj);
     }
 
     final native void mapRuntime(long runtimeId);

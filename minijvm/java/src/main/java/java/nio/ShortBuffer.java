@@ -10,22 +10,17 @@
 
 package java.nio;
 
-public abstract class ShortBuffer
-        extends Buffer
-        implements Comparable<ShortBuffer> {
-    private final boolean readOnly;
-
-    protected ShortBuffer() {
-        this.readOnly = false;
-    }
+public abstract class ShortBuffer extends Buffer implements Comparable<ShortBuffer> {
+    protected ShortBuffer() {}
 
     protected ShortBuffer(boolean readOnly, int cap) {
-        this.readOnly = readOnly;
-        this.capacity = this.limit = cap;
+        readonly = readOnly;
+        capacity = limit = cap;
     }
 
     public static ShortBuffer allocate(int capacity) {
-        return new ShortBufferImpl(new short[capacity], 0, capacity, false);
+        if (capacity < 0) throw new IllegalArgumentException();
+        return wrap(new short[capacity]);
     }
 
     public static ShortBuffer wrap(short[] array) {
@@ -33,126 +28,78 @@ public abstract class ShortBuffer
     }
 
     public static ShortBuffer wrap(short[] array, int offset, int length) {
-        return new ShortBufferImpl(array, offset, length, false);
+        checkBounds(offset, length, array.length);
+        ShortBuffer b = new ShortBufferImpl(array, null, 0, array.length, false, false,
+                ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN);
+        b.position = offset;
+        b.limit = offset + length;
+        return b;
     }
 
     public abstract ShortBuffer asReadOnlyBuffer();
-
     public abstract ShortBuffer slice();
-
-    protected abstract void doPut(int offset, short value);
-
+    public abstract ShortBuffer duplicate();
+    public abstract ShortBuffer compact();
+    public abstract ByteOrder order();
+    public abstract short[] array();
+    public abstract ShortBuffer put(ShortBuffer src);
     public abstract ShortBuffer put(short[] src, int offset, int length);
-
-    protected abstract short doGet(int offset);
-
     public abstract ShortBuffer get(short[] dst, int offset, int length);
+    protected abstract void doPut(int index, short value);
+    protected abstract short doGet(int index);
 
-    public boolean hasArray() {
-        return false;
-    }
-
-    public ShortBuffer compact() {
-        int remaining = remaining();
-
-        if (position != 0) {
-            ShortBuffer b = slice();
-            position = 0;
-            put(b);
-        }
-
-        position = remaining;
-        limit(capacity());
-
+    public ShortBuffer put(int index, short value) {
+        checkWritable();
+        checkIndex(index, 1);
+        doPut(index, value);
         return this;
     }
 
-    public ShortBuffer put(ShortBuffer src) {
-        if (src.hasArray()) {
-            checkPut(position, src.remaining(), false);
-
-            put(src.array(), src.arrayOffset() + src.position, src.remaining());
-            src.position(src.position() + src.remaining());
-
-            return this;
-        } else {
-            short[] buffer = new short[src.remaining()];
-            src.get(buffer);
-            return put(buffer);
-        }
-    }
-
-    public int compareTo(ShortBuffer o) {
-        int end = (remaining() < o.remaining() ? remaining() : o.remaining());
-
-        for (int i = 0; i < end; ++i) {
-            int d = get(position + i) - o.get(o.position + i);
-            if (d != 0) {
-                return d;
-            }
-        }
-        return remaining() - o.remaining();
-    }
-
-    public boolean equals(Object o) {
-        return o instanceof ShortBuffer && compareTo((ShortBuffer) o) == 0;
-    }
-
-    public short[] array() {
-        throw new UnsupportedOperationException();
-    }
-
-    public int arrayOffset() {
-        throw new UnsupportedOperationException();
-    }
-
-    public ShortBuffer put(int offset, short val) {
-        checkPut(offset, 1, true);
-        doPut(offset, val);
+    public ShortBuffer put(short value) {
+        checkWritable();
+        if (!hasRemaining()) throw new BufferOverflowException();
+        doPut(position++, value);
         return this;
     }
 
-    public ShortBuffer put(short val) {
-        put(position, val);
-        ++position;
-        return this;
-    }
-
-    public ShortBuffer put(short[] arr) {
-        return put(arr, 0, arr.length);
+    public ShortBuffer put(short[] src) {
+        return put(src, 0, src.length);
     }
 
     public short get() {
-        checkGet(position, 1, false);
+        if (!hasRemaining()) throw new BufferUnderflowException();
         return doGet(position++);
     }
 
-    public short get(int position) {
-        checkGet(position, 1, true);
-        return doGet(position);
+    public short get(int index) {
+        checkIndex(index, 1);
+        return doGet(index);
     }
 
     public ShortBuffer get(short[] dst) {
         return get(dst, 0, dst.length);
     }
 
-    protected void checkPut(int position, int amount, boolean absolute) {
-        if (readOnly) {
-            throw new ReadOnlyBufferException();
-        }
-
-        if (position < 0 || position + amount > limit) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferOverflowException();
-        }
+    private static int compare(short x, short y) {
+        return x < y ? -1 : (x == y ? 0 : 1);
     }
 
-    protected void checkGet(int position, int amount, boolean absolute) {
-        if (amount > limit - position) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferUnderflowException();
+    public int compareTo(ShortBuffer other) {
+        int n = Math.min(remaining(), other.remaining());
+        for (int i = 0; i < n; i++) {
+            int c = compare(get(position + i), other.get(other.position + i));
+            if (c != 0) return c;
         }
+        return remaining() - other.remaining();
+    }
+
+    public boolean equals(Object other) {
+        return other == this || other instanceof ShortBuffer && compareTo((ShortBuffer) other) == 0;
+    }
+
+    public int hashCode() {
+        int hash = 1;
+        for (int i = limit - 1; i >= position; i--) hash = 31 * hash + (int) get(i);
+        return hash;
     }
 }

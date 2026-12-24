@@ -3664,6 +3664,7 @@ int org_mini_gl_GL_glFeedbackBuffer(Runtime *runtime, JClass *clazz) {
         offset_pbuffer *= env->data_type_bytes[pbuffer->mb.arr_type_index];
         ptr_pbuffer = jarray_body(pbuffer) + offset_pbuffer;
     } else if(offset_pbuffer) { ptr_pbuffer = (__refer)(intptr_t)offset_pbuffer;}
+    gui_expose_address(runtime, pbuffer);
 
     glFeedbackBuffer((GLsizei)psize, (GLenum)ptype, (GLfloat*)(ptr_pbuffer));
     
@@ -3683,6 +3684,7 @@ int org_mini_gl_GL_glSelectBuffer(Runtime *runtime, JClass *clazz) {
         offset_pbuffer *= env->data_type_bytes[pbuffer->mb.arr_type_index];
         ptr_pbuffer = jarray_body(pbuffer) + offset_pbuffer;
     } else if(offset_pbuffer) { ptr_pbuffer = (__refer)(intptr_t)offset_pbuffer;}
+    gui_expose_address(runtime, pbuffer);
 
     glSelectBuffer((GLsizei)psize, (GLuint*)(ptr_pbuffer));
     
@@ -5179,6 +5181,7 @@ int org_mini_gl_GL_glColorPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glColorPointer((GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5210,6 +5213,7 @@ int org_mini_gl_GL_glEdgeFlagPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glEdgeFlagPointer((GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5242,6 +5246,7 @@ int org_mini_gl_GL_glIndexPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glIndexPointer((GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5262,6 +5267,7 @@ int org_mini_gl_GL_glInterleavedArrays(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glInterleavedArrays((GLenum)pformat, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5282,6 +5288,7 @@ int org_mini_gl_GL_glNormalPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glNormalPointer((GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5303,6 +5310,7 @@ int org_mini_gl_GL_glTexCoordPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glTexCoordPointer((GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -5324,6 +5332,7 @@ int org_mini_gl_GL_glVertexPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexPointer((GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -6552,6 +6561,7 @@ int org_mini_gl_GL_glFogCoordPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glFogCoordPointer((GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -6819,6 +6829,7 @@ int org_mini_gl_GL_glSecondaryColorPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glSecondaryColorPointer((GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -9028,6 +9039,7 @@ int org_mini_gl_GL_glVertexAttribPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexAttribPointer((GLuint)pindex, (GLint)psize, (GLenum)ptype, (GLboolean)pnormalized, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -9417,6 +9429,7 @@ int org_mini_gl_GL_glVertexAttribIPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexAttribIPointer((GLuint)pindex, (GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -14393,6 +14406,7 @@ int org_mini_gl_GL_glVertexAttribLPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexAttribLPointer((GLuint)pindex, (GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     

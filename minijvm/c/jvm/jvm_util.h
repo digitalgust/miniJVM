@@ -297,6 +297,15 @@ void jthread_set_stackframe_value(MiniJVM *jvm, Instance *ins, void *val);
 
 __refer jthread_get_name_value(MiniJVM *jvm, Instance *ins);
 
+/* Acquire the state before using a monitor pointer. Monitors are never
+ * deflated on live objects. The plain word can change during inflation. */
+static inline ThreadLock *jthreadlock_get(MemoryBlock *mb) {
+    return (ATOMIC_LOAD_ACQUIRE8(&mb->gcflag) & GCFLAG_WORD_MASK) == GCWORD_MONITOR
+           ? (ThreadLock *) mb->mark_word : NULL;
+}
+
+s32 object_identity_hash(Runtime *runtime, Instance *object);
+
 void jthreadlock_create(Runtime *runtime, MemoryBlock *mb);
 
 void jthreadlock_destroy(MemoryBlock *mb);
@@ -334,6 +343,7 @@ void jthread_block_enter(Runtime *runtime);
 s32 check_throw_interruptexception(Runtime *runtime);
 
 s32 check_suspend_and_pause(Runtime *runtime);
+s32 check_java_poll(Runtime *runtime);
 
 void thread_add_held_lock(Runtime *runtime, MemoryBlock *lock);
 

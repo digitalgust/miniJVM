@@ -155,7 +155,7 @@ s64 func_org_mini_nanovg_Nanovg_stbi_1load___3B_3I_3I_3II_J(JThreadRuntime *runt
     __refer ptr_pcomp = pcomp?pcomp->prop.as_s8_arr:NULL;
 
     stbi_uc*/*ptr*/ _re_val = stbi_load((char const*)(ptr_pfilename), (int*)(ptr_px), (int*)(ptr_py), (int*)(ptr_pcomp), (int)preq_comp);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -166,7 +166,7 @@ s64 func_org_mini_nanovg_Nanovg_stbi_1load_1from_1memory__JI_3I_3I_3II_J(JThread
     __refer ptr_pcomp = pcomp?pcomp->prop.as_s8_arr:NULL;
 
     stbi_uc*/*ptr*/ _re_val = stbi_load_from_memory((stbi_uc const*/*ptr*/)pbuffer, (int)plen, (int*)(ptr_px), (int*)(ptr_py), (int*)(ptr_pcomp), (int)preq_comp);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1066,7 +1066,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgCreateGLES3__I_J(JThreadRuntime *runtime, s32
     
 
     NVGcontext*/*ptr*/ _re_val = nvgCreateGLES3((int)pflags);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1098,7 +1098,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgCreateNVGtextRow__I_J(JThreadRuntime *runtime
     
 
     struct NVGtextRow*/*ptr*/ _re_val = nvgCreateNVGtextRow((int)pcount);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1122,7 +1122,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgNVGtextRow_1start__JI_J(JThreadRuntime *runti
     
 
     void*/*ptr*/ _re_val = nvgNVGtextRow_start((struct NVGtextRow*/*ptr*/)pptr, (int)pindex);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1130,7 +1130,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgNVGtextRow_1end__JI_J(JThreadRuntime *runtime
     
 
     void*/*ptr*/ _re_val = nvgNVGtextRow_end((struct NVGtextRow*/*ptr*/)pptr, (int)pindex);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1138,7 +1138,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgNVGtextRow_1next__JI_J(JThreadRuntime *runtim
     
 
     void*/*ptr*/ _re_val = nvgNVGtextRow_next((struct NVGtextRow*/*ptr*/)pptr, (int)pindex);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1146,7 +1146,7 @@ s64 func_org_mini_nanovg_Nanovg_nvgCreateNVGglyphPosition__I_J(JThreadRuntime *r
     
 
     struct NVGglyphPosition*/*ptr*/ _re_val = nvgCreateNVGglyphPosition((int)pcount);
-    return *((s64*)&_re_val);
+    return (s64) (intptr_t) _re_val;
     
 }
 
@@ -1202,6 +1202,32 @@ void func_org_mini_nanovg_Nanovg_nvgTextBoxBoundsJni__JFFF_3BII_3F_V(JThreadRunt
     nvgTextBoxBoundsJni((NVGcontext*/*ptr*/)pctx, (float)px, (float)py, (float)pbreakRowWidth, (const char*)(ptr_pstring), (int)pstart, (int)pend, (float*)(ptr_pbounds));
     
     
+}
+
+s64 func_org_mini_nanovg_Nanovg_stbi_1load_1from_1bytes___3BII_3I_3I_3II_J(JThreadRuntime *runtime, JArray *pbuffer, s32 pstart, s32 plen, JArray *px, JArray *py, JArray *pcomp, s32 preq_comp) {
+
+    __refer ptr_pbuffer = pbuffer?pbuffer->prop.as_s8_arr:NULL;
+    __refer ptr_px = px?px->prop.as_s8_arr:NULL;
+    __refer ptr_py = py?py->prop.as_s8_arr:NULL;
+    __refer ptr_pcomp = pcomp?pcomp->prop.as_s8_arr:NULL;
+    if (!pbuffer || pstart < 0 || plen <= 0 || pstart > pbuffer->prop.arr_length - plen
+        || !px || !py || !pcomp || px->prop.arr_length < 1 || py->prop.arr_length < 1 || pcomp->prop.arr_length < 1) return 0;
+
+    stbi_uc*/*ptr*/ _re_val = stbi_load_from_bytes((const unsigned char*)(ptr_pbuffer), (int)pstart, (int)plen, (int*)(ptr_px), (int*)(ptr_py), (int*)(ptr_pcomp), (int)preq_comp);
+    return (s64) (intptr_t) _re_val;
+
+}
+
+s32 func_org_mini_nanovg_Nanovg_nvgTextBreakLinesOffsetsJni__J_3BIIFJI_3I_I(JThreadRuntime *runtime, s64 pctx, JArray *pstring, s32 pstart, s32 pend, f32 pbreakRowWidth, s64 prows, s32 pmaxRows, JArray *poffsets) {
+
+    __refer ptr_pstring = pstring?pstring->prop.as_s8_arr:NULL;
+    __refer ptr_poffsets = poffsets?poffsets->prop.as_s8_arr:NULL;
+    if (!pctx || !pstring || !poffsets || pstart < 0 || pend <= pstart || pend > pstring->prop.arr_length
+        || pmaxRows <= 0 || pmaxRows > poffsets->prop.arr_length / 3) return 0;
+
+    int _re_val = nvgTextBreakLinesOffsetsJni((NVGcontext*/*ptr*/)pctx, (const char*)(ptr_pstring), (int)pstart, (int)pend, (float)pbreakRowWidth, (NVGtextRow*/*ptr*/)prows, (int)pmaxRows, (int*)(ptr_poffsets));
+    return *((s32*)&_re_val);
+
 }
 
 s32 func_org_mini_nanovg_Nanovg_nvgTextBreakLinesJni__J_3BIIFJI_I(JThreadRuntime *runtime, s64 pctx, JArray *pstring, s32 pstart, s32 pend, f32 pbreakRowWidth, s64 prows, s32 pmaxRows) {

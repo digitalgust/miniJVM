@@ -7,16 +7,7 @@
  */
 package org.mini.reflect;
 
-/**
- * 反射一个数组实例，如
- *
- * int[] a=new int[3]; Array rarr = new Array(RefNative.obj2id(a)); int
- * v=(int)rarr.getVal(2);
- *
- * 即可通过rarr 访问内数组成员
- *
- * @author gust
- */
+/** Native array allocation and legacy interoperability. Use java.lang.reflect.Array for element access. */
 public class ReflectArray {
 
     public long arrayId;
@@ -36,6 +27,10 @@ public class ReflectArray {
 
     public static native byte getTypeTag(Object arr);
 
+    /**
+     * Exports a stable address for legacy native code. This pins the array for
+     * its lifetime, but callers must still keep a strong reference to it.
+     */
     public static native long getBodyPtr(Object array);
 
     /*

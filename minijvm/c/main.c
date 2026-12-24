@@ -92,7 +92,7 @@ int main(int argc, char **argv) {
     s32 main_set = 0;
     ArrayList *java_para = arraylist_create(0);
     s32 jdwp_enable = 0;
-    c8 *gc_backend = NULL; //NULL: auto (immix), or "immix"/"malloc"
+    c8 *gc_backend = NULL; //NULL: auto (immix), or "immix"/"immix-move"/"malloc"
     s32 jdwp_suspend_on_start = 0;
     s32 jdwp_port = JDWP_TCP_PORT;
     char jdwp_host[256] = {0};
@@ -212,6 +212,8 @@ int main(int argc, char **argv) {
                 //                if (!jdwp_enable) {
                 //                    printf("binary not support debug, please recompile and define JDWP_DEBUG as 1 ");
                 //                }
+            } else if (strcmp(argv[i], "-Xgcimmix-move") == 0) {
+                gc_backend = "immix-move";
             } else if (strcmp(argv[i], "-Xgcimmix") == 0) {
                 gc_backend = "immix";
             } else if (strcmp(argv[i], "-Xgcmalloc") == 0) {

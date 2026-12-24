@@ -126,8 +126,7 @@ public class GToolkit {
             System.out.println("ERROR: image parse file content is null");
         }
         int[] x = {0}, y = {0}, n = {0};
-        long ptr = ReflectArray.getBodyPtr(fileCont);
-        long raw_data_handle = Nanovg.stbi_load_from_memory(ptr + start, len, x, y, n, 0);
+        long raw_data_handle = Nanovg.stbi_load_from_bytes(fileCont, start, len, x, y, n, 0);
         if (raw_data_handle == 0) {
             System.out.println("ERROR: failed to load image from file content start:" + start + ", size:" + len);
             new Exception().printStackTrace();

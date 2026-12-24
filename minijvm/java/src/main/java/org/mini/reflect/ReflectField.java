@@ -8,7 +8,6 @@
 package org.mini.reflect;
 
 import org.mini.vm.RConst;
-import org.mini.vm.RefNative;
 
 import java.lang.reflect.Type;
 
@@ -103,7 +102,7 @@ public class ReflectField {
                 break;
             }
             case 'R': {
-                setFieldVal(object, fieldId, RefNative.obj2id(val));
+                setFieldRef(object, fieldId, val);
                 break;
             }
             default: {
@@ -138,7 +137,7 @@ public class ReflectField {
                 }
                 return lv;
             case 'R': {
-                return RefNative.id2obj(getFieldVal(object, fieldId));
+                return getFieldRef(object, fieldId);
             }
             default: {
                 throw new IllegalArgumentException();
@@ -147,6 +146,10 @@ public class ReflectField {
     }
 
     native void mapField(long fid);
+
+    // Keep references in GC-visible slots throughout the native call, including class initialization.
+    private static native Object getFieldRef(Object obj, long fieldId);
+    private static native void setFieldRef(Object obj, long fieldId, Object value);
 
     static native long getFieldVal(Object obj, long fieldId);
 

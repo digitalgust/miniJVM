@@ -68,10 +68,21 @@ extern "C" {
 #endif
 
 
+#define GC_PIN_BUCKETS 64u
+typedef struct GcPin GcPin;
+s32 gc_pin(Runtime *runtime, Instance *owner, uintptr_t group);
+s32 gc_unpin(MiniJVM *jvm, Instance *owner, uintptr_t group);
+void gc_unpin_group(MiniJVM *jvm, uintptr_t group);
+
 // GC thread entities
 
 
 // Each thread has its own garbage bin; too many threads would be a disaster.
+typedef struct {
+    __refer *items;
+    s32 count, capacity;
+} GcMarkStack;
+
 struct _GcCollectorType {
     MiniJVM *jvm;
 
@@ -124,6 +135,12 @@ struct _GcCollectorType {
     ArrayList *immix_pending_enqueue;  //weak references to enqueue after resume
     ArrayList *immix_pending_runtimes; //dead jthread runtimes to destroy after resume
     ArrayList *immix_pending_loaders;  //dead classloaders to destroy after resume
+    /* Java hints only. Protected by lock, independent of allocator requests. */
+    s64 java_gc_interval_ms;
+    s64 last_completed_ms;
+    u64 explicit_accepted;
+    u64 explicit_ignored;
+    u64 tracked_after_gc; /* GC thread only */
     volatile s32 gc_request;     //async collection request from a mutator
     ImmixCollectionReason gc_request_reason;
 
@@ -133,9 +150,8 @@ struct _GcCollectorType {
     // here and drained iteratively in the same _gc_mark_object call, so
     // the external "fully marked on return" contract is unchanged and the
     // depth is bounded by realloc growth, not the C stack.
-    __refer *mark_stack;
-    s32 mark_stack_count;
-    s32 mark_stack_cap;
+    GcMarkStack marks;
+    u8 mark_threads;
     size_t gc_requested_bytes;
     s32 gc_draining;             //request consumed, cycle incomplete; under lock
     volatile s64 gc_gen;         //incremented after every completed cycle
@@ -152,7 +168,42 @@ struct _GcCollectorType {
     s16 exit_flag;
     s16 exit_code;
     volatile s64 stw_total_ns;
+    u8 move_enabled;
+    u8 move_trace;
+    u8 move_verify;
+    volatile s32 move_disabled; /* sticky after loading an untracked native library */
+    spinlock_t pin_lock;
+    GcPin *pins[GC_PIN_BUCKETS];
+    u32 pin_entries, pin_refs;
+    u32 snapshot_pin_entries, snapshot_pin_refs;
 };
+
+/* Release-publish an independent flag without losing concurrent address
+ * exposure or monitor publication. Only STW may set the forwarding tag. */
+static inline void gc_publish_flag(MemoryBlock *mb, u8 bit) {
+    u8 *flags = &mb->gcflag;
+    if (ATOMIC_LOAD_ACQUIRE8(flags) & bit) return;
+#if defined(_MSC_VER)
+    _InterlockedOr8((volatile char *) flags, bit);
+#elif defined(__GNUC__)
+    __atomic_fetch_or(flags, bit, __ATOMIC_RELEASE);
+#else
+    pthread_mutex_lock(&atomic_mutex);
+    *flags |= bit;
+    pthread_mutex_unlock(&atomic_mutex);
+#endif
+}
+
+/* A legacy address has no release operation. Pin until death without
+ * adding a strong root. Call before passing the address out of the VM. */
+static inline void gc_expose_address(Runtime *runtime, Instance *object) {
+    if (object && runtime->jvm->collector->move_enabled)
+        gc_publish_flag(&object->mb, GCFLAG_ADDRESS_EXPOSED);
+}
+
+static inline void gc_disable_moving(MiniJVM *jvm) {
+    if (jvm->collector) ATOMIC_STORE_RELEASE32(&jvm->collector->move_disabled, 1);
+}
 
 enum {
     GARBAGE_THREAD_NORMAL,
@@ -176,6 +227,7 @@ void gc_make_room(MiniJVM *jvm);
 
 /* Asynchronously request a Java-visible explicit collection. */
 void gc_request_explicit(MiniJVM *jvm);
+void gc_request_java(MiniJVM *jvm);
 
 void gc_resume(GcCollector *collector);
 

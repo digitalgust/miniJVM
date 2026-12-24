@@ -7,7 +7,6 @@
  */
 package org.mini.reflect;
 
-import org.mini.vm.RefNative;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -15,7 +14,7 @@ import java.util.List;
 /**
  * <code>
  * Class cla = "xxx".getClass();
- * Reference ref = new Reference(RefNative.obj2id(cla));
+ * ReflectClass ref = new ReflectClass(cla.getClassHandler());
  * System.out.println("ref.name=" + ref.className);
  * try {
  * String s = (String) cla.newInstance();
@@ -171,7 +170,9 @@ public class ReflectClass {
     }
 
     public static byte getReferenceTypeTag(long classId) {
-        Class clazz = RefNative.id2obj(classId).getClass();
+        // classId names VM class metadata, not a java.lang.Class instance.
+        Class clazz = new ReflectClass(classId).getClassObj();
+        if (clazz == null) throw new IllegalArgumentException();
         if (clazz.isArray()) {
             return ARRAY;
         } else if (clazz.isInterface()) {

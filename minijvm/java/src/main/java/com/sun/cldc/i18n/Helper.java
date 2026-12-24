@@ -82,6 +82,9 @@ public final class Helper {
                                          String encoding)
             throws UnsupportedEncodingException {
         checkBounds(data == null ? -1 : data.length, offset, length);
+        if ("UTF-8".equalsIgnoreCase(encoding) || "UTF8".equalsIgnoreCase(encoding)) {
+            return UTF_8_Reader.decode(data, offset, length);
+        }
         StreamReader reader = newReader(encoding);
         char[] result = new char[reader.sizeOf(data, offset, length)];
         reader.open(new ByteArrayInputStream(data, offset, length), encoding);

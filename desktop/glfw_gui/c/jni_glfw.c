@@ -1079,12 +1079,18 @@ s32 org_mini_glfw_utils_Gutil_img_draw(Runtime *runtime, JClass *clazz) {
 // holds a single Java callback, owned by the last registered window.
 static GLFWwindow *callback_window;
 
+static void release_callback_owner(Runtime *runtime, Instance *owner) {
+    if (!owner) return;
+    if (refers.gc) gui_unpin(owner, 0);
+    else runtime->jnienv->instance_release_from_thread(owner, runtime);
+}
+
 static void release_glfw_callback(Runtime *runtime) {
     Instance *old = refers.glfw_callback;
     callback_window = NULL;
     refers.glfw_callback = NULL;
     glfwSetErrorCallback(_callback_error_before_init);
-    if (old) runtime->jnienv->instance_release_from_thread(old, runtime);
+    release_callback_owner(runtime, old);
 }
 
 int org_mini_glfw_Glfw_glfwSetCallback(Runtime *runtime, JClass *clazz) {
@@ -1098,7 +1104,8 @@ int org_mini_glfw_Glfw_glfwSetCallback(Runtime *runtime, JClass *clazz) {
         if (window == callback_window) release_glfw_callback(runtime);
         return 0;
     }
-    if (env->instance_hold_to_thread(new_callback, runtime) != 0) {
+    if (refers.gc ? !gui_pin(runtime, new_callback, 0)
+                  : env->instance_hold_to_thread(new_callback, runtime) != 0) {
         if (runtime->jvm->out_of_memory_error) {
             env->push_ref(runtime->stack, runtime->jvm->out_of_memory_error);
         }
@@ -1107,7 +1114,7 @@ int org_mini_glfw_Glfw_glfwSetCallback(Runtime *runtime, JClass *clazz) {
     Instance *old_callback = refers.glfw_callback;
     callback_window = window;
     refers.glfw_callback = new_callback;
-    if (old_callback) env->instance_release_from_thread(old_callback, runtime);
+    release_callback_owner(runtime, old_callback);
 
     glfwSetErrorCallback(_callback_error);
     glfwSetKeyCallback(window, _callback_key);

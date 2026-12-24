@@ -240,6 +240,8 @@ NUTIL_API float nvgTextJni(NVGcontext* ctx, float x, float y, const char* string
 NUTIL_API void nvgTextBoxJni(NVGcontext* ctx, float x, float y, float breakRowWidth, const char* string, int start, int end);
 NUTIL_API float nvgTextBoundsJni(NVGcontext* ctx, float x, float y, const char* string, int start, int end, float* bounds);
 NUTIL_API void nvgTextBoxBoundsJni(NVGcontext* ctx, float x, float y, float breakRowWidth, const char* string, int start, int end, float* bounds);
+NUTIL_API stbi_uc *stbi_load_from_bytes(const unsigned char* buffer, int start, int len, int* x, int* y, int* comp, int req_comp);
+NUTIL_API int nvgTextBreakLinesOffsetsJni(NVGcontext* ctx, const char* string, int start, int end, float breakRowWidth, NVGtextRow* rows, int maxRows, int* offsets);
 NUTIL_API int nvgTextBreakLinesJni(NVGcontext* ctx, const char* string, int start, int end, float breakRowWidth, NVGtextRow* rows, int maxRows);
 NUTIL_API int nvgTextGlyphPositionsJni(NVGcontext* ctx, float x, float y, const char* string, int start,int end, NVGglyphPosition* positions, int maxPositions);
 
@@ -266,6 +268,27 @@ void nvgTextBoxBoundsJni(NVGcontext *ctx, float x, float y, float breakRowWidth,
 int nvgTextBreakLinesJni(NVGcontext *ctx, const char *string, int start, int end, float breakRowWidth, NVGtextRow *rows,
                          int maxRows) {
     return nvgTextBreakLines(ctx, string + start, string + end, breakRowWidth, rows, maxRows);
+}
+
+// Borrow the array body only for the duration of this call.
+stbi_uc *stbi_load_from_bytes(const unsigned char *buffer, int start, int len,
+                              int *x, int *y, int *comp, int req_comp) {
+    if (!buffer || start < 0 || len <= 0) return NULL;
+    return stbi_load_from_memory(buffer + start, len, x, y, comp, req_comp);
+}
+
+// Each output triple is relative to the start of the original byte array.
+int nvgTextBreakLinesOffsetsJni(NVGcontext *ctx, const char *string, int start, int end,
+                                float width, NVGtextRow *rows, int maxRows, int *offsets) {
+    if (!string || !rows || !offsets || start < 0 || end <= start || maxRows <= 0) return 0;
+    int count = nvgTextBreakLinesJni(ctx, string, start, end, width, rows, maxRows);
+    for (int i = 0; i < count; i++) {
+        offsets[3*i] = (int) (rows[i].start - string);
+        offsets[3*i+1] = (int) (rows[i].end - string);
+        offsets[3*i+2] = rows[i].next ? (int) (rows[i].next - string) : end;
+        rows[i].start = rows[i].end = rows[i].next = NULL;
+    }
+    return count;
 }
 
 int nvgTextGlyphPositionsJni(NVGcontext *ctx, float x, float y, const char *string, int start, int end,

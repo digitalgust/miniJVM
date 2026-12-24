@@ -10,22 +10,17 @@
 
 package java.nio;
 
-public abstract class CharBuffer
-        extends Buffer
-        implements Comparable<CharBuffer> {
-    private final boolean readOnly;
-
-    protected CharBuffer() {
-        this.readOnly = false;
-    }
+public abstract class CharBuffer extends Buffer implements Comparable<CharBuffer>, CharSequence {
+    protected CharBuffer() {}
 
     protected CharBuffer(boolean readOnly, int cap) {
-        this.readOnly = readOnly;
-        this.capacity = this.limit = cap;
+        readonly = readOnly;
+        capacity = limit = cap;
     }
 
     public static CharBuffer allocate(int capacity) {
-        return new CharBufferImpl(new char[capacity], 0, capacity, false);
+        if (capacity < 0) throw new IllegalArgumentException();
+        return wrap(new char[capacity]);
     }
 
     public static CharBuffer wrap(char[] array) {
@@ -33,126 +28,102 @@ public abstract class CharBuffer
     }
 
     public static CharBuffer wrap(char[] array, int offset, int length) {
-        return new CharBufferImpl(array, offset, length, false);
+        checkBounds(offset, length, array.length);
+        CharBuffer b = new CharBufferImpl(array, null, 0, array.length, false, false,
+                ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN);
+        b.position = offset;
+        b.limit = offset + length;
+        return b;
     }
 
     public abstract CharBuffer asReadOnlyBuffer();
-
     public abstract CharBuffer slice();
-
-    protected abstract void doPut(int offset, char value);
-
+    public abstract CharBuffer duplicate();
+    public abstract CharBuffer compact();
+    public abstract ByteOrder order();
+    public abstract char[] array();
+    public abstract CharBuffer put(CharBuffer src);
     public abstract CharBuffer put(char[] src, int offset, int length);
-
-    protected abstract char doGet(int offset);
-
     public abstract CharBuffer get(char[] dst, int offset, int length);
+    protected abstract void doPut(int index, char value);
+    protected abstract char doGet(int index);
 
-    public boolean hasArray() {
-        return false;
-    }
-
-    public CharBuffer compact() {
-        int remaining = remaining();
-
-        if (position != 0) {
-            CharBuffer b = slice();
-            position = 0;
-            put(b);
-        }
-
-        position = remaining;
-        limit(capacity());
-
+    public CharBuffer put(int index, char value) {
+        checkWritable();
+        checkIndex(index, 1);
+        doPut(index, value);
         return this;
     }
 
-    public CharBuffer put(CharBuffer src) {
-        if (src.hasArray()) {
-            checkPut(position, src.remaining(), false);
-
-            put(src.array(), src.arrayOffset() + src.position, src.remaining());
-            src.position(src.position() + src.remaining());
-
-            return this;
-        } else {
-            char[] buffer = new char[src.remaining()];
-            src.get(buffer);
-            return put(buffer);
-        }
-    }
-
-    public int compareTo(CharBuffer o) {
-        int end = (remaining() < o.remaining() ? remaining() : o.remaining());
-
-        for (int i = 0; i < end; ++i) {
-            int d = get(position + i) - o.get(o.position + i);
-            if (d != 0) {
-                return d;
-            }
-        }
-        return remaining() - o.remaining();
-    }
-
-    public boolean equals(Object o) {
-        return o instanceof CharBuffer && compareTo((CharBuffer) o) == 0;
-    }
-
-    public char[] array() {
-        throw new UnsupportedOperationException();
-    }
-
-    public int arrayOffset() {
-        throw new UnsupportedOperationException();
-    }
-
-    public CharBuffer put(int offset, char val) {
-        checkPut(offset, 1, true);
-        doPut(offset, val);
+    public CharBuffer put(char value) {
+        checkWritable();
+        if (!hasRemaining()) throw new BufferOverflowException();
+        doPut(position++, value);
         return this;
     }
 
-    public CharBuffer put(char val) {
-        put(position, val);
-        ++position;
-        return this;
-    }
-
-    public CharBuffer put(char[] arr) {
-        return put(arr, 0, arr.length);
+    public CharBuffer put(char[] src) {
+        return put(src, 0, src.length);
     }
 
     public char get() {
-        checkGet(position, 1, false);
+        if (!hasRemaining()) throw new BufferUnderflowException();
         return doGet(position++);
     }
 
-    public char get(int position) {
-        checkGet(position, 1, true);
-        return doGet(position);
+    public char get(int index) {
+        checkIndex(index, 1);
+        return doGet(index);
     }
 
     public CharBuffer get(char[] dst) {
         return get(dst, 0, dst.length);
     }
 
-    protected void checkPut(int position, int amount, boolean absolute) {
-        if (readOnly) {
-            throw new ReadOnlyBufferException();
-        }
-
-        if (position < 0 || position + amount > limit) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferOverflowException();
-        }
+    public int length() {
+        return remaining();
     }
 
-    protected void checkGet(int position, int amount, boolean absolute) {
-        if (amount > limit - position) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferUnderflowException();
+    public char charAt(int index) {
+        checkBounds(index, 1, remaining());
+        return get(position + index);
+    }
+
+    public CharBuffer subSequence(int start, int end) {
+        if (start < 0 || end < start || end > remaining()) throw new IndexOutOfBoundsException();
+        CharBuffer b = duplicate();
+        b.mark = -1;
+        b.position = position + start;
+        b.limit = position + end;
+        return b;
+    }
+
+    public String toString() {
+        char[] chars = new char[remaining()];
+        duplicate().get(chars);
+        return new String(chars);
+    }
+
+    private static int compare(char x, char y) {
+        return x < y ? -1 : (x == y ? 0 : 1);
+    }
+
+    public int compareTo(CharBuffer other) {
+        int n = Math.min(remaining(), other.remaining());
+        for (int i = 0; i < n; i++) {
+            int c = compare(get(position + i), other.get(other.position + i));
+            if (c != 0) return c;
         }
+        return remaining() - other.remaining();
+    }
+
+    public boolean equals(Object other) {
+        return other == this || other instanceof CharBuffer && compareTo((CharBuffer) other) == 0;
+    }
+
+    public int hashCode() {
+        int hash = 1;
+        for (int i = limit - 1; i >= position; i--) hash = 31 * hash + (int) get(i);
+        return hash;
     }
 }

@@ -124,15 +124,20 @@ public final class AppLoader {
 
         @Override
         public void threadCreated(Thread thread) {
-            GApplication owner = resolveOwner(thread);
-            if (owner != null) {
-                owner.addThread(thread);
-            } else if (launchingCL != null && belongsToLaunching(thread)) {
+            ClassLoader owner = ownerLoader(thread);
+            if (owner == null) return;
+            for (GApplication app : AppManager.getInstance().getRunningApps()) {
+                if (app.getClass().getClassLoader() == owner) {
+                    app.addThread(thread);
+                    return;
+                }
+            }
+            if (owner == launchingCL) {
                 //thread whose task belongs to the app being launched (clinit/
                 //constructor window): park it, runApp adopts it right after
                 //the application instance exists
                 synchronized (pendingThreads) {
-                    pendingThreads.add(thread);
+                    if (owner == launchingCL) pendingThreads.add(thread);
                 }
             }
         }
@@ -157,23 +162,19 @@ public final class AppLoader {
          *    executing app work on a boot thread)
          * 4. pure boot -> not an app thread
          */
-        private GApplication resolveOwner(Thread thread) {
+        private ClassLoader ownerLoader(Thread thread) {
             ClassLoader cl = taskClassLoader(thread);
             if (isBoot(cl)) {
                 cl = Thread.currentThread().getContextClassLoader();
             }
-            if (isBoot(cl) || cl == null) {
-                return null;
+            // A plugin (e.g. FreeJ2ME's MIDletLoader) defines its own tasks.
+            // Attribute them to the nearest app in the parent chain, even
+            // when another app happens to be the current thread's context.
+            while (!isBoot(cl)) {
+                if (cl instanceof StandalongGuiAppClassLoader) return cl;
+                cl = cl.getParent();
             }
-            for (GApplication a : AppManager.getInstance().getRunningApps()) {
-                if (a.getClass().getClassLoader() == cl) return a;
-            }
-            return null; //launching window handled by the caller
-        }
-
-        private boolean belongsToLaunching(Thread thread) {
-            return taskClassLoader(thread) == launchingCL
-                    || Thread.currentThread().getContextClassLoader() == launchingCL;
+            return null;
         }
 
         private ClassLoader taskClassLoader(Thread thread) {

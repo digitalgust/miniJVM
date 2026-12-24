@@ -382,12 +382,38 @@ public class Nanovg_java_2_c {
                         }
                         nativeArgvCode += curArgvType + curArgvName;
                     }
+                    // Validate the Java array extents before borrowing their bodies.
+                    if ("stbi_load_from_bytes".equals(methodName)) {
+                        varCode += "    if (!pbuffer || pstart < 0 || plen <= 0 || pstart > jarray_length(pbuffer) - plen\n"
+                                + "        || !px || !py || !pcomp || jarray_length(px) < 1 || jarray_length(py) < 1 || jarray_length(pcomp) < 1) { env->push_long(runtime->stack, 0); return 0; }\n";
+                    } else if ("nvgTextBreakLinesOffsetsJni".equals(methodName)) {
+                        varCode += "    if (!pctx || !pstring || !poffsets || pstart < 0 || pend <= pstart || pend > jarray_length(pstring)\n"
+                                + "        || pmaxRows <= 0 || pmaxRows > jarray_length(poffsets) / 3) { env->push_int(runtime->stack, 0); return 0; }\n";
+                    }
+                    // A font's data is borrowed until the context is destroyed.
+                    if ("nvgCreateFontMem".equals(methodName)) {
+                        varCode += "    if (!pctx || !pname || !jarray_length(pname) || !pdata || pndata <= 0 || pndata > jarray_length(pdata) || pfreeData\n"
+                                + "        || !gui_pin(runtime, pdata, (uintptr_t) pctx)) { env->push_int(runtime->stack, -1); return 0; }\n";
+                        releaseMemCode += "if (_re_val < 0) gui_unpin(pdata, (uintptr_t) pctx);";
+                    } else if ("nvgDeleteGL3".equals(methodName)) {
+                        // Fontstash never reads or frees borrowed bytes during teardown (freeData == 0).
+                        // Release before free(ctx) can let another thread reuse the same group key.
+                        varCode += "    gui_unpin_group((uintptr_t) pctx);\n";
+                    } else if ("stbtt_InitFont".equals(methodName)) {
+                        varCode += "    gui_expose_address(runtime, pdata2);\n";
+                    } else if ("nvgTextBreakLinesJni".equals(methodName) || "nvgTextGlyphPositionsJni".equals(methodName)) {
+                        varCode += "    gui_expose_address(runtime, pstring);\n";
+                    }
                     funcBodyCode = funcBodyCode.replace(GET_VAR, varCode);
                     funcBodyCode = funcBodyCode.replace(NATIVE_ARGV, nativeArgvCode);
                     funcBodyCode = funcBodyCode.replace(RELEASE_MEM, releaseMemCode);
                     funcTableLine = funcTableLine.replace(JAVA_ARGV, javaArgvCode);
 
                     if (!Util.isTypes(ignore_list, methodName)) {
+                        if ("stbi_load_from_bytes".equals(methodName) || "nvgTextBreakLinesOffsetsJni".equals(methodName)
+                                || "nvgDeleteGL3".equals(methodName)) {
+                            funcBodyCode = funcBodyCode.replace("\n    \n", "\n\n");
+                        }
                         bw.write(funcBodyCode);
                         funcTable.add(funcTableLine);
                     }

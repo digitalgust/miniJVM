@@ -74,12 +74,8 @@ void glfm_init_callbacks(void) {
 
 static void replace_callbacks_locked(GlfmCallbacks next) {
     Instance *old = callbacks.glfm_callback;
-    // objs_holder is a set. Re-registering the same receiver must keep its root.
-    if (old != next.glfm_callback && next.glfm_callback)
-        refers.env->garbage_refer_hold(refers.jvm->collector, next.glfm_callback);
     callbacks = next;
-    if (old != next.glfm_callback && old)
-        refers.env->garbage_refer_release(refers.jvm->collector, old);
+    gui_unpin(old, 0);
 }
 
 void glfmDetach(GLFMDisplay *display) {
@@ -99,7 +95,8 @@ void glfm_unload_callbacks(void) {
     pthread_mutex_unlock(&callback_lock);
 }
 
-static void end_callback(void) {
+static void end_callback(Runtime *runtime) {
+    if (runtime) refers.gc->callback_scope(runtime, 0);
     pthread_mutex_lock(&callback_lock);
     if (--active_callbacks == 0 && unloading) pthread_cond_broadcast(&callbacks_idle);
     pthread_mutex_unlock(&callback_lock);
@@ -117,19 +114,17 @@ static Runtime *begin_callback(GLFMDisplay *window, MethodInfo **slot, MethodInf
     JniEnv *env = refers.env;
     Runtime *runtime = getRuntimeCurThread(env);
     if (!runtime) {
-        end_callback();
+        end_callback(runtime);
         return NULL;
     }
     // Leave the idle state before publishing the receiver on the Java stack.
-    bool outer = runtime->thrd_info->top_runtime->son == NULL;
-    if (outer) env->jthread_block_exit(runtime);
+    refers.gc->callback_scope(runtime, 1);
     pthread_mutex_lock(&callback_lock);
     *method = callbacks.display == window ? *slot : NULL;
     if (*method) env->push_ref(runtime->stack, callbacks.glfm_callback);
     pthread_mutex_unlock(&callback_lock);
     if (!*method) {
-        if (outer) env->jthread_block_enter(runtime);
-        end_callback();
+        end_callback(runtime);
         return NULL;
     }
     return runtime;
@@ -149,7 +144,7 @@ static void _callback_surface_error(GLFMDisplay *window, const char *description
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -169,10 +164,10 @@ static bool _callback_key(GLFMDisplay *window, GLFMKey key, GLFMKeyAction action
             env->print_exception(runtime);
         } else {
             bool result = env->pop_int(runtime->stack);
-            end_callback();
+            end_callback(runtime);
             return result;
         }
-        end_callback();
+        end_callback(runtime);
     }
     return false;
 }
@@ -192,7 +187,7 @@ static void _callback_character(GLFMDisplay *window, const char *utf8, int modif
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -209,7 +204,7 @@ static void _callback_render(GLFMDisplay *window) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -224,7 +219,7 @@ void _callback_memory_warning(GLFMDisplay *window) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -245,7 +240,7 @@ void _callback_keyboard_visible(GLFMDisplay *window, bool visible, f64 x, f64 y,
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -266,10 +261,10 @@ bool _callback_touch(GLFMDisplay *window, s32 touch, GLFMTouchPhase phase, f64 x
             env->print_exception(runtime);
         } else {
             bool result = env->pop_int(runtime->stack);
-            end_callback();
+            end_callback(runtime);
             return result;
         }
-        end_callback();
+        end_callback(runtime);
     }
     return 1;
 }
@@ -289,7 +284,7 @@ void _callback_surface_resized(GLFMDisplay *window, s32 w, s32 h) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -305,7 +300,7 @@ void _callback_surface_destroyed(GLFMDisplay *window) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -322,7 +317,7 @@ void _callback_app_focus(GLFMDisplay *window, bool focus) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -341,7 +336,7 @@ void _callback_surface_created(GLFMDisplay *window, s32 w, s32 h) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -379,12 +374,11 @@ _callback_photo_picked(GLFMDisplay *window, s32 uid, const c8 *url, c8 *data, s3
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
         return;
 photo_failed:
         env->pop_ref(runtime->stack);
-        if (runtime->thrd_info->top_runtime->son == NULL) env->jthread_block_enter(runtime);
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -405,7 +399,7 @@ void _callback_notify(GLFMDisplay *window, const c8 *key, const c8 *val) {
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -422,7 +416,7 @@ void _callback_orientation_changed(GLFMDisplay *window, GLFMInterfaceOrientation
         } else if (ret == RUNTIME_STATUS_EXCEPTION) {
             env->print_exception(runtime);
         }
-        end_callback();
+        end_callback(runtime);
     }
 }
 
@@ -466,6 +460,12 @@ int org_mini_glfm_Glfm_glfmSetCallBack(Runtime *runtime, JClass *clazz) {
     if (unloading) {
         pthread_mutex_unlock(&callback_lock);
         return 0;
+    }
+    // Acquire before releasing the previous receiver, even on re-registration.
+    if (!gui_pin(runtime, receiver, 0)) {
+        pthread_mutex_unlock(&callback_lock);
+        env->push_ref(runtime->stack, runtime->jvm->out_of_memory_error);
+        return RUNTIME_STATUS_EXCEPTION;
     }
     replace_callbacks_locked(next);
     pthread_mutex_unlock(&callback_lock);

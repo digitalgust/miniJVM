@@ -1,9 +1,7 @@
 //
 // miniJVM Immix heap architecture.
 //
-// Phase A provides an allocation-backend boundary while retaining the current
-// per-object allocator and collector. Phase B will implement a non-moving
-// Immix block/line heap for Java instances and arrays. The exact root scanner,
+// The block/line backend optionally evacuates sparse blocks. The root scanner,
 // Java reference semantics, finalization, weak references and class unloading
 // remain owned by garbage.c.
 //
@@ -22,7 +20,7 @@ extern "C" {
 #define IMMIX_API_VERSION 2u
 
 #define IMMIX_DEFAULT_BLOCK_SIZE (32u * 1024u)
-#define IMMIX_DEFAULT_LINE_SIZE 256u
+#define IMMIX_DEFAULT_LINE_SIZE 64u
 #define IMMIX_DEFAULT_OBJECT_ALIGNMENT 8u
 #define IMMIX_DEFAULT_LARGE_OBJECT_THRESHOLD (8u * 1024u)
 #define IMMIX_DEFAULT_CHUNK_SIZE (1024u * 1024u)
@@ -51,8 +49,7 @@ typedef enum ImmixResult {
 /*
  * MALLOC is the Phase-A compatibility backend. It keeps the current
  * jvm_malloc/jvm_free behavior and does not own object enumeration or sweep.
- * BLOCK is the Phase-B non-moving Immix backend. It is deliberately disabled
- * until its block allocator and collector are implemented and verified.
+ * BLOCK supports both ordinary and selectively moving collections.
  */
 typedef enum ImmixBackend {
     IMMIX_BACKEND_MALLOC = 0,
@@ -73,15 +70,22 @@ typedef enum ImmixBlockState {
     IMMIX_BLOCK_RECYCLABLE = 3,
     IMMIX_BLOCK_FULL = 4,
     IMMIX_BLOCK_COLLECTING = 5,
-    IMMIX_BLOCK_DECOMMITTED = 6
+    IMMIX_BLOCK_DECOMMITTED = 6,
+    IMMIX_BLOCK_EVAC_SOURCE = 7, /* STW only */
+    IMMIX_BLOCK_SLIDE_TARGET = 8
 } ImmixBlockState;
 
 typedef enum ImmixCollectionReason {
+    IMMIX_GC_NONE = -1,
     IMMIX_GC_ALLOCATION_DEBT = 0,
     IMMIX_GC_HEAP_LIMIT = 1,
     IMMIX_GC_EXPLICIT = 2,
     IMMIX_GC_MEMORY_PRESSURE = 3,
-    IMMIX_GC_SHUTDOWN = 4
+    IMMIX_GC_SHUTDOWN = 4,
+    IMMIX_GC_JAVA = 5,
+    IMMIX_GC_HEAP_OCCUPANCY = 6,
+    IMMIX_GC_URGENT_DEBT = 7,
+    IMMIX_GC_NATIVE_PRESSURE = 8
 } ImmixCollectionReason;
 
 typedef enum ImmixMemoryPressure {
@@ -140,7 +144,7 @@ typedef struct ImmixConfig {
     u8 zero_on_allocate;
     u8 enable_decommit;
     u8 enable_validation;
-    u8 reserved;
+    u8 exact_holes; /* 1: precise holes; 2: additionally verify partitions */
 } ImmixConfig;
 
 typedef struct ImmixStats {
@@ -160,6 +164,10 @@ typedef struct ImmixStats {
     u64 reclaimed_bytes;
     u64 reclaimed_object_count;
     u64 failed_allocation_count;
+    /* Cumulative bytes consumed from precise gaps when a block is returned
+     * or a collection starts. The second counter is a subset of the first. */
+    u64 exact_reused_bytes;
+    u64 exact_subline_bytes;
 
     u32 chunk_count;
     u32 free_block_count;
@@ -254,12 +262,32 @@ ImmixResult immix_collection_mark(ImmixHeap *heap,
                                   MemoryBlock *object,
                                   size_t object_size);
 
+/* STW only. Each marker has a private, initially NULL hint and owns
+ * the object's mark. Only line bitmap words can have multiple writers. */
+ImmixResult immix_parallel_mark(ImmixHeap *heap, MemoryBlock *object,
+                                size_t object_size, ImmixChunk **hint);
+
 ImmixResult immix_collection_sweep(ImmixHeap *heap,
                                    const ImmixSweepOps *ops);
 
 ImmixResult immix_collection_end(ImmixHeap *heap);
 
 void immix_collection_abort(ImmixHeap *heap);
+
+/* Optional STW phase after all pending starts have been swept. Pinning
+ * applies to the current collection only and never marks an object live. */
+typedef struct ImmixMoveStats {
+    u32 candidates, pinned, sources, targets, holes;
+    u32 pinned_roots, pinned_addresses, pinned_monitors, hashes;
+    u64 objects, bytes, slots;
+    u32 compacted, slid_objects, compact_skipped;
+    u64 slid_bytes; /* subset of bytes, excludes an unmoved prefix */
+    u64 net_free_block_bytes; /* whole-block capacity gained by evacuation */
+} ImmixMoveStats;
+
+void immix_pin_block(ImmixHeap *heap, const void *object);
+void immix_evacuate(ImmixHeap *heap, ImmixMoveStats *stats,
+                    void (*fix_references)(void *context, s32 verify), void *context, s32 verify);
 
 /* Heap enumeration and ownership queries. */
 ImmixResult immix_visit_objects(ImmixHeap *heap,
@@ -277,6 +305,8 @@ s32 immix_is_large_object(const ImmixHeap *heap, const void *object);
 s32 immix_is_object_start(const ImmixHeap *heap, const void *address);
 
 /* Triggering, pressure response, accounting and diagnostics. */
+ImmixCollectionReason immix_collection_trigger(const ImmixHeap *heap, size_t incoming_bytes);
+s32 immix_pressure_rearmed(u64 baseline, u64 current, u64 trigger, u64 ceiling);
 s32 immix_should_collect(const ImmixHeap *heap, size_t incoming_bytes);
 s32 immix_debt_is_urgent(const ImmixHeap *heap);
 

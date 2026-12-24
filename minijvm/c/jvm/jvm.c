@@ -1315,7 +1315,8 @@ s32 execute_method(MethodInfo *method, Runtime *runtime) {
         jthread_block_exit(runtime);
     }
     s32 ret = execute_method_impl(method, runtime);
-    if (runtime->thrd_info->top_runtime->son == NULL) {
+    // A cooperative callback still owns its return value or exception.
+    if (!runtime->thrd_info->callback_depth && runtime->thrd_info->top_runtime->son == NULL) {
         jthread_block_enter(runtime);
     }
     return ret;

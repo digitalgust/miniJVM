@@ -7,9 +7,7 @@
  */
 package org.mini.http;
 
-import org.mini.reflect.ReflectArray;
 import org.mini.util.SysLog;
-import org.mini.vm.RefNative;
 
 import java.io.*;
 import java.net.ServerSocket;
@@ -502,17 +500,17 @@ public class MiniHttpServer extends Thread {
             if (data != null) {
                 ContentReader creader = new ContentReader(data);
                 String ct = req.getContentType();
-                if (!ct.contains(BOUNDARY_TAG)) {
-                    return;
+                if (ct == null) return;
+                String boundary = null;
+                for (String part : ct.split(";")) {
+                    int eq = part.indexOf('=');
+                    if (eq < 0 || !part.substring(0, eq).trim().equalsIgnoreCase(BOUNDARY_TAG)) continue;
+                    boundary = part.substring(eq + 1).trim();
+                    if (boundary.length() >= 2 && boundary.startsWith("\"") && boundary.endsWith("\""))
+                        boundary = boundary.substring(1, boundary.length() - 1);
+                    break;
                 }
-                String boundary = ct.substring(ct.indexOf("=") + 1);
-                try {
-                    FileOutputStream fos = new FileOutputStream("tmp.dat");
-                    fos.write(data);
-                    fos.close();
-                } catch (IOException e) {
-                    e.printStackTrace();
-                }
+                if (boundary == null || boundary.length() == 0) return;
 
                 byte[] tmpb = null;
                 while ((tmpb = creader.readUntil(boundary)) != null) {
@@ -627,18 +625,14 @@ public class MiniHttpServer extends Thread {
             }
 
             String readLine() {
-                long dataAddr = ReflectArray.getBodyPtr(data);
-                long keyAddr = ReflectArray.getBodyPtr(key0);
-                int tmppos = RefNative.heap_bin_search(dataAddr + pos, data.length - pos, keyAddr, key0.length);// MiniHttpServer.binSearch(data,
-                // key0,
-                // pos);
+                int tmppos = binSearch(data, key0, pos);
                 if (tmppos < 0) {
                     return null;
                 }
                 String line = null;
                 try {
-                    line = new String(data, pos, tmppos, FORM_DECODE);
-                    pos += tmppos + key0.length;
+                    line = new String(data, pos, tmppos - pos, FORM_DECODE);
+                    pos = tmppos + key0.length;
                 } catch (UnsupportedEncodingException ex) {
                     return null;
                 }
@@ -651,31 +645,23 @@ public class MiniHttpServer extends Thread {
                     return null;
                 }
 
-                byte[] bound_split = ("--" + boundary + "\r\n").getBytes();
-                byte[] bound_end = ("--" + boundary + "--").getBytes();
-
-                long dataAddr = ReflectArray.getBodyPtr(data);
-                long splitAddr = ReflectArray.getBodyPtr(bound_split);
-                long endAddr = ReflectArray.getBodyPtr(bound_end);
-
-                int boundLen = bound_split.length;
-                int nextpos = RefNative.heap_bin_search(dataAddr + pos, data.length - pos, splitAddr,
-                        bound_split.length);// MiniHttpServer.binSearch(data, bound_split.getBytes(), pos);
-                if (nextpos < 0) {
-                    int endpos = RefNative.heap_bin_search(dataAddr + pos, data.length - pos, endAddr,
-                            bound_end.length);// MiniHttpServer.binSearch(data, bound_end.getBytes(), pos);
-                    if (endpos > 0) { // 如果下个块就是尾巴,则读到尾
-                        boundLen = bound_end.length;
-                        nextpos = endpos;
-                    } else {
-                        return null;
-                    }
-                }
-                int len = nextpos;
+                byte[] marker = ("--" + boundary).getBytes();
                 int start = pos;
-                pos += len + boundLen;
-                if (len >= key0.length) {
-                    len -= key0.length;// 去掉末尾的回车换行
+                int len;
+                for (;;) {
+                    int at = binSearch(data, marker, pos);
+                    if (at < 0) return null;
+                    int after = at + marker.length;
+                    if (after > data.length - 2) return null;
+                    boolean first = at == 0;
+                    boolean lineStart = first || (at >= 2 && data[at - 2] == '\r' && data[at - 1] == '\n');
+                    boolean closing = data[after] == '-' && data[after + 1] == '-';
+                    if (lineStart && (closing || (data[after] == '\r' && data[after + 1] == '\n'))) {
+                        len = Math.max(0, at - start - (first ? 0 : 2));
+                        pos = closing ? data.length : after + 2;
+                        break;
+                    }
+                    pos = at + 1;
                 }
                 byte[] tmp = new byte[len];
                 System.arraycopy(data, start, tmp, 0, len);
@@ -779,7 +765,7 @@ public class MiniHttpServer extends Thread {
      * @return
      */
     static public int binSearch(byte[] src, byte[] key, int startPos) {
-        if (src == null || key == null || src.length == 0 || key.length == 0 || startPos >= src.length) {
+        if (src == null || key == null || src.length == 0 || key.length == 0 || startPos < 0 || startPos >= src.length) {
             return -1;
         }
         int keyLastPos = key.length - 1;

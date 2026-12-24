@@ -1350,8 +1350,6 @@ public class GTextBox extends GTextObject {
                     // The text break API can be used to fill a large buffer of rows,
                     // or to iterate over the text just few lines (or just one) at a time.
                     // The "next" variable of the last returned item tells where to continue.
-                    //取UTF8字符串的内存地址，供NATIVE API调用
-                    long ptr = GToolkit.getArrayDataPtr(local_arr);
                     int start = 0;
                     int end = local_arr.length - 1;
 
@@ -1380,7 +1378,9 @@ public class GTextBox extends GTextObject {
                         /**
                          * nvgTextBreakLinesJni 断行后，包括起点和终点字符在本行
                          */
-                        while ((nrows = nvgTextBreakLinesJni(vg, local_arr, start, end, text_area[WIDTH], rowsHandle, rowCount)) != 0) {
+                        int[] offsets = new int[3 * rowCount];
+                        while ((nrows = nvgTextBreakLinesOffsetsJni(vg, local_arr, start, end, text_area[WIDTH],
+                                rowsHandle, rowCount, offsets)) != 0) {
 
                             //循环绘制行
                             for (i = 0; i < nrows; i++) {
@@ -1390,8 +1390,8 @@ public class GTextBox extends GTextObject {
                                     float row_width = Nanovg.nvgNVGtextRow_width(rowsHandle, i);
 
                                     //返回 i 行的起始和结束位置
-                                    int byte_starti = (int) (Nanovg.nvgNVGtextRow_start(rowsHandle, i) - ptr);
-                                    int byte_endi = (int) (Nanovg.nvgNVGtextRow_end(rowsHandle, i) - ptr) + 1;
+                                    int byte_starti = offsets[3 * i];
+                                    int byte_endi = offsets[3 * i + 1] + 1;
                                     if (byte_endi > local_arr.length) {
                                         byte_endi = local_arr.length;
                                     }
@@ -1594,8 +1594,9 @@ public class GTextBox extends GTextObject {
                                 row_index++;
                             }
 
-                            long next = Nanovg.nvgNVGtextRow_next(rowsHandle, nrows - 1);
-                            start = (int) (next - ptr);
+                            int next = offsets[3 * nrows - 1];
+                            if (next <= start) break;
+                            start = next;
                         }
 
                         //计算moveToIndex，滚动到需要显示的行

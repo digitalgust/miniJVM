@@ -38,6 +38,7 @@ int org_mini_nanovg_Nanovg_stbtt_InitFont(Runtime *runtime, JClass *clazz) {
         ptr_pdata2 = jarray_body(pdata2);
     }
     s32 pfontstart = env->localvar_getInt(runtime->localvar, pos++);
+    gui_expose_address(runtime, pdata2);
 
     int _re_val = stbtt_InitFont((stbtt_fontinfo*/*ptr*/)(pinfo), (const unsigned char*)(ptr_pdata2), (int)pfontstart);
     s32 ret_value = (s32)_re_val;env->push_int(runtime->stack, ret_value);
@@ -1805,10 +1806,12 @@ int org_mini_nanovg_Nanovg_nvgCreateFontMem(Runtime *runtime, JClass *clazz) {
     }
     s32 pndata = env->localvar_getInt(runtime->localvar, pos++);
     s32 pfreeData = env->localvar_getInt(runtime->localvar, pos++);
+    if (!pctx || !pname || !jarray_length(pname) || !pdata || pndata <= 0 || pndata > jarray_length(pdata) || pfreeData
+        || !gui_pin(runtime, pdata, (uintptr_t) pctx)) { env->push_int(runtime->stack, -1); return 0; }
 
     int _re_val = nvgCreateFontMem((NVGcontext*/*ptr*/)(pctx), (const char*)(ptr_pname), (unsigned char*)(ptr_pdata), (int)pndata, (int)pfreeData);
     s32 ret_value = (s32)_re_val;env->push_int(runtime->stack, ret_value);
-    
+    if (_re_val < 0) gui_unpin(pdata, (uintptr_t) pctx);
     return 0;
 }
 
@@ -2002,11 +2005,12 @@ int org_mini_nanovg_Nanovg_nvgCreateGLES3(Runtime *runtime, JClass *clazz) {
 int org_mini_nanovg_Nanovg_nvgDeleteGLES3(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
     s32 pos = 0;
-    
+
     intptr_t pctx = env->localvar_getLong_2slot(runtime->localvar, pos);pos += 2;
+    gui_unpin_group((uintptr_t) pctx);
 
     nvgDeleteGLES3((NVGcontext*/*ptr*/)(pctx));
-    
+
     
     return 0;
 }
@@ -2249,6 +2253,71 @@ int org_mini_nanovg_Nanovg_nvgTextBoxBoundsJni(Runtime *runtime, JClass *clazz) 
     return 0;
 }
 
+int org_mini_nanovg_Nanovg_stbi_load_from_bytes(Runtime *runtime, JClass *clazz) {
+    JniEnv *env = runtime->jnienv;
+    s32 pos = 0;
+
+    Instance *pbuffer = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_pbuffer = NULL;
+    if(pbuffer){
+        ptr_pbuffer = jarray_body(pbuffer);
+    }
+    s32 pstart = env->localvar_getInt(runtime->localvar, pos++);
+    s32 plen = env->localvar_getInt(runtime->localvar, pos++);
+    Instance *px = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_px = NULL;
+    if(px){
+        ptr_px = jarray_body(px);
+    }
+    Instance *py = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_py = NULL;
+    if(py){
+        ptr_py = jarray_body(py);
+    }
+    Instance *pcomp = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_pcomp = NULL;
+    if(pcomp){
+        ptr_pcomp = jarray_body(pcomp);
+    }
+    s32 preq_comp = env->localvar_getInt(runtime->localvar, pos++);
+    if (!pbuffer || pstart < 0 || plen <= 0 || pstart > jarray_length(pbuffer) - plen
+        || !px || !py || !pcomp || jarray_length(px) < 1 || jarray_length(py) < 1 || jarray_length(pcomp) < 1) { env->push_long(runtime->stack, 0); return 0; }
+
+    stbi_uc*/*ptr*/ _re_val = stbi_load_from_bytes((const unsigned char*)(ptr_pbuffer), (int)pstart, (int)plen, (int*)(ptr_px), (int*)(ptr_py), (int*)(ptr_pcomp), (int)preq_comp);
+    s64 ret_value = (s64)(intptr_t)_re_val;env->push_long(runtime->stack, ret_value);
+
+    return 0;
+}
+
+int org_mini_nanovg_Nanovg_nvgTextBreakLinesOffsetsJni(Runtime *runtime, JClass *clazz) {
+    JniEnv *env = runtime->jnienv;
+    s32 pos = 0;
+
+    intptr_t pctx = env->localvar_getLong_2slot(runtime->localvar, pos);pos += 2;
+    Instance *pstring = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_pstring = NULL;
+    if(pstring){
+        ptr_pstring = jarray_body(pstring);
+    }
+    s32 pstart = env->localvar_getInt(runtime->localvar, pos++);
+    s32 pend = env->localvar_getInt(runtime->localvar, pos++);
+    Int2Float pbreakRowWidth;pbreakRowWidth.i = env->localvar_getInt(runtime->localvar, pos++);
+    intptr_t prows = env->localvar_getLong_2slot(runtime->localvar, pos);pos += 2;
+    s32 pmaxRows = env->localvar_getInt(runtime->localvar, pos++);
+    Instance *poffsets = env->localvar_getRefer(runtime->localvar, pos++);
+    __refer ptr_poffsets = NULL;
+    if(poffsets){
+        ptr_poffsets = jarray_body(poffsets);
+    }
+    if (!pctx || !pstring || !poffsets || pstart < 0 || pend <= pstart || pend > jarray_length(pstring)
+        || pmaxRows <= 0 || pmaxRows > jarray_length(poffsets) / 3) { env->push_int(runtime->stack, 0); return 0; }
+
+    int _re_val = nvgTextBreakLinesOffsetsJni((NVGcontext*/*ptr*/)(pctx), (const char*)(ptr_pstring), (int)pstart, (int)pend, (float)pbreakRowWidth.f, (NVGtextRow*/*ptr*/)(prows), (int)pmaxRows, (int*)(ptr_poffsets));
+    s32 ret_value = (s32)_re_val;env->push_int(runtime->stack, ret_value);
+
+    return 0;
+}
+
 int org_mini_nanovg_Nanovg_nvgTextBreakLinesJni(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
     s32 pos = 0;
@@ -2264,6 +2333,7 @@ int org_mini_nanovg_Nanovg_nvgTextBreakLinesJni(Runtime *runtime, JClass *clazz)
     Int2Float pbreakRowWidth;pbreakRowWidth.i = env->localvar_getInt(runtime->localvar, pos++);
     intptr_t prows = env->localvar_getLong_2slot(runtime->localvar, pos);pos += 2;
     s32 pmaxRows = env->localvar_getInt(runtime->localvar, pos++);
+    gui_expose_address(runtime, pstring);
 
     int _re_val = nvgTextBreakLinesJni((NVGcontext*/*ptr*/)(pctx), (const char*)(ptr_pstring), (int)pstart, (int)pend, (float)pbreakRowWidth.f, (NVGtextRow*/*ptr*/)(prows), (int)pmaxRows);
     s32 ret_value = (s32)_re_val;env->push_int(runtime->stack, ret_value);
@@ -2287,6 +2357,7 @@ int org_mini_nanovg_Nanovg_nvgTextGlyphPositionsJni(Runtime *runtime, JClass *cl
     s32 pend = env->localvar_getInt(runtime->localvar, pos++);
     intptr_t ppositions = env->localvar_getLong_2slot(runtime->localvar, pos);pos += 2;
     s32 pmaxPositions = env->localvar_getInt(runtime->localvar, pos++);
+    gui_expose_address(runtime, pstring);
 
     int _re_val = nvgTextGlyphPositionsJni((NVGcontext*/*ptr*/)(pctx), (float)px.f, (float)py.f, (const char*)(ptr_pstring), (int)pstart, (int)pend, (NVGglyphPosition*/*ptr*/)(ppositions), (int)pmaxPositions);
     s32 ret_value = (s32)_re_val;env->push_int(runtime->stack, ret_value);
@@ -2421,6 +2492,8 @@ static java_native_method method_nanovg_table[] = {
 {"org/mini/nanovg/Nanovg",  "nvgTextBoxJni",  "(JFFF[BII)V",  org_mini_nanovg_Nanovg_nvgTextBoxJni},
 {"org/mini/nanovg/Nanovg",  "nvgTextBoundsJni",  "(JFF[BII[F)F",  org_mini_nanovg_Nanovg_nvgTextBoundsJni},
 {"org/mini/nanovg/Nanovg",  "nvgTextBoxBoundsJni",  "(JFFF[BII[F)V",  org_mini_nanovg_Nanovg_nvgTextBoxBoundsJni},
+{"org/mini/nanovg/Nanovg",  "stbi_load_from_bytes",  "([BII[I[I[II)J",  org_mini_nanovg_Nanovg_stbi_load_from_bytes},
+{"org/mini/nanovg/Nanovg",  "nvgTextBreakLinesOffsetsJni",  "(J[BIIFJI[I)I",  org_mini_nanovg_Nanovg_nvgTextBreakLinesOffsetsJni},
 {"org/mini/nanovg/Nanovg",  "nvgTextBreakLinesJni",  "(J[BIIFJI)I",  org_mini_nanovg_Nanovg_nvgTextBreakLinesJni},
 {"org/mini/nanovg/Nanovg",  "nvgTextGlyphPositionsJni",  "(JFF[BIIJI)I",  org_mini_nanovg_Nanovg_nvgTextGlyphPositionsJni},
 };

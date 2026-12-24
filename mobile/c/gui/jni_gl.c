@@ -2376,6 +2376,7 @@ int org_mini_gl_GL_glVertexAttribPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexAttribPointer((GLuint)pindex, (GLint)psize, (GLenum)ptype, (GLboolean)pnormalized, (GLsizei)pstride, (const void*)(ptr_ppointer));
     
@@ -3140,6 +3141,7 @@ int org_mini_gl_GL_glVertexAttribIPointer(Runtime *runtime, JClass *clazz) {
         offset_ppointer *= env->data_type_bytes[ppointer->mb.arr_type_index];
         ptr_ppointer = jarray_body(ppointer) + offset_ppointer;
     } else if(offset_ppointer) { ptr_ppointer = (__refer)(intptr_t)offset_ppointer;}
+    gui_expose_address(runtime, ppointer);
 
     glVertexAttribIPointer((GLuint)pindex, (GLint)psize, (GLenum)ptype, (GLsizei)pstride, (const void*)(ptr_ppointer));
     

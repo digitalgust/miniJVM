@@ -10,22 +10,17 @@
 
 package java.nio;
 
-public abstract class DoubleBuffer
-        extends Buffer
-        implements Comparable<DoubleBuffer> {
-    private final boolean readOnly;
-
-    protected DoubleBuffer() {
-        this.readOnly = false;
-    }
+public abstract class DoubleBuffer extends Buffer implements Comparable<DoubleBuffer> {
+    protected DoubleBuffer() {}
 
     protected DoubleBuffer(boolean readOnly, int cap) {
-        this.readOnly = readOnly;
-        this.capacity = this.limit = cap;
+        readonly = readOnly;
+        capacity = limit = cap;
     }
 
     public static DoubleBuffer allocate(int capacity) {
-        return new DoubleBufferImpl(new double[capacity], 0, capacity, false);
+        if (capacity < 0) throw new IllegalArgumentException();
+        return wrap(new double[capacity]);
     }
 
     public static DoubleBuffer wrap(double[] array) {
@@ -33,126 +28,80 @@ public abstract class DoubleBuffer
     }
 
     public static DoubleBuffer wrap(double[] array, int offset, int length) {
-        return new DoubleBufferImpl(array, offset, length, false);
+        checkBounds(offset, length, array.length);
+        DoubleBuffer b = new DoubleBufferImpl(array, null, 0, array.length, false, false,
+                ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN);
+        b.position = offset;
+        b.limit = offset + length;
+        return b;
     }
 
     public abstract DoubleBuffer asReadOnlyBuffer();
-
     public abstract DoubleBuffer slice();
-
-    protected abstract void doPut(int offset, double value);
-
+    public abstract DoubleBuffer duplicate();
+    public abstract DoubleBuffer compact();
+    public abstract ByteOrder order();
+    public abstract double[] array();
+    public abstract DoubleBuffer put(DoubleBuffer src);
     public abstract DoubleBuffer put(double[] src, int offset, int length);
-
-    protected abstract double doGet(int offset);
-
     public abstract DoubleBuffer get(double[] dst, int offset, int length);
+    protected abstract void doPut(int index, double value);
+    protected abstract double doGet(int index);
 
-    public boolean hasArray() {
-        return false;
-    }
-
-    public DoubleBuffer compact() {
-        int remaining = remaining();
-
-        if (position != 0) {
-            DoubleBuffer b = slice();
-            position = 0;
-            put(b);
-        }
-
-        position = remaining;
-        limit(capacity());
-
+    public DoubleBuffer put(int index, double value) {
+        checkWritable();
+        checkIndex(index, 1);
+        doPut(index, value);
         return this;
     }
 
-    public DoubleBuffer put(DoubleBuffer src) {
-        if (src.hasArray()) {
-            checkPut(position, src.remaining(), false);
-
-            put(src.array(), src.arrayOffset() + src.position, src.remaining());
-            src.position(src.position() + src.remaining());
-
-            return this;
-        } else {
-            double[] buffer = new double[src.remaining()];
-            src.get(buffer);
-            return put(buffer);
-        }
-    }
-
-    public int compareTo(DoubleBuffer o) {
-        int end = (remaining() < o.remaining() ? remaining() : o.remaining());
-
-        for (int i = 0; i < end; ++i) {
-            double d = get(position + i) - o.get(o.position + i);
-            if (d != 0) {
-                return (int) d;
-            }
-        }
-        return remaining() - o.remaining();
-    }
-
-    public boolean equals(Object o) {
-        return o instanceof DoubleBuffer && compareTo((DoubleBuffer) o) == 0;
-    }
-
-    public double[] array() {
-        throw new UnsupportedOperationException();
-    }
-
-    public int arrayOffset() {
-        throw new UnsupportedOperationException();
-    }
-
-    public DoubleBuffer put(int offset, double val) {
-        checkPut(offset, 1, true);
-        doPut(offset, val);
+    public DoubleBuffer put(double value) {
+        checkWritable();
+        if (!hasRemaining()) throw new BufferOverflowException();
+        doPut(position++, value);
         return this;
     }
 
-    public DoubleBuffer put(double val) {
-        put(position, val);
-        ++position;
-        return this;
-    }
-
-    public DoubleBuffer put(double[] arr) {
-        return put(arr, 0, arr.length);
+    public DoubleBuffer put(double[] src) {
+        return put(src, 0, src.length);
     }
 
     public double get() {
-        checkGet(position, 1, false);
+        if (!hasRemaining()) throw new BufferUnderflowException();
         return doGet(position++);
     }
 
-    public double get(int position) {
-        checkGet(position, 1, true);
-        return doGet(position);
+    public double get(int index) {
+        checkIndex(index, 1);
+        return doGet(index);
     }
 
     public DoubleBuffer get(double[] dst) {
         return get(dst, 0, dst.length);
     }
 
-    protected void checkPut(int position, int amount, boolean absolute) {
-        if (readOnly) {
-            throw new ReadOnlyBufferException();
-        }
-
-        if (position < 0 || position + amount > limit) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferOverflowException();
-        }
+    private static int compare(double x, double y) {
+        if (x == y) return 0;
+        if (x != x) return y != y ? 0 : 1;
+        return y != y || x < y ? -1 : 1;
     }
 
-    protected void checkGet(int position, int amount, boolean absolute) {
-        if (amount > limit - position) {
-            throw absolute
-                    ? new IndexOutOfBoundsException()
-                    : new BufferUnderflowException();
+    public int compareTo(DoubleBuffer other) {
+        int n = Math.min(remaining(), other.remaining());
+        for (int i = 0; i < n; i++) {
+            int c = compare(get(position + i), other.get(other.position + i));
+            if (c != 0) return c;
         }
+        return remaining() - other.remaining();
+    }
+
+    public boolean equals(Object other) {
+        return other == this || other instanceof DoubleBuffer && compareTo((DoubleBuffer) other) == 0;
+    }
+
+    public int hashCode() {
+        int hash = 1;
+        for (int i = limit - 1; i >= position; i--) hash = 31 * hash + (int) get(i);
+        return hash;
     }
 }

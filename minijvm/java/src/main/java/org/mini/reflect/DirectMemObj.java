@@ -31,7 +31,7 @@ public class DirectMemObj {
     char typeDesc; //'1','2','4','8','R'
 
     //
-    public byte typeTag;  //RConst.TAG...
+    public final byte typeTag;  //RConst.TAG...
     DMOFinalizer finalizer;
 
     //
@@ -59,6 +59,7 @@ public class DirectMemObj {
      * @param type
      */
     public DirectMemObj(long mem_addr, int len, byte type) {
+        if (len < 0) throw new IllegalArgumentException();
         this.memAddr = mem_addr;
         this.typeTag = type;
         this.length = len;
@@ -100,62 +101,49 @@ public class DirectMemObj {
         return wrap(arr);
     }
 
-    Object arrayHolder;//持有warp的数组,防止回收了
+    // Keep a real GC edge. A raw address is exported only on an explicit getDataPtr().
+    private Object arrayHolder;
+    private int arrayOffset;
 
     public static <T> DirectMemObj wrap(T array) {
         return wrap(array, 0, Array.getLength(array));
     }
 
     public static <T> DirectMemObj wrap(T array, int offset, int length) {
-
-        long ptr = ReflectArray.getBodyPtr(array);
-        int bytes = 1;
-        byte tag = 0;
-        if (array instanceof byte[]) {
-            bytes = 1;
-            tag = RConst.TAG_BYTE;
-        } else if (array instanceof short[]) {
-            bytes = 2;
-            tag = RConst.TAG_SHORT;
-        } else if (array instanceof char[]) {
-            bytes = 2;
-            tag = RConst.TAG_CHAR;
-        } else if (array instanceof int[]) {
-            bytes = 4;
-            tag = RConst.TAG_INT;
-        } else if (array instanceof long[]) {
-            bytes = 8;
-            tag = RConst.TAG_LONG;
-        } else if (array instanceof float[]) {
-            bytes = 4;
-            tag = RConst.TAG_FLOAT;
-        } else if (array instanceof double[]) {
-            bytes = 8;
-            tag = RConst.TAG_DOUBLE;
-        } else if (array instanceof boolean[]) {
-            bytes = 1;
-            tag = RConst.TAG_BOOLEAN;
-        } else {
-            bytes = RefNative.refIdSize();
-            tag = RConst.TAG_OBJECT;
-        }
-        if (ptr == 0 || tag == 0 || ReflectArray.getLength(array) > offset + length) {
-            throw new IllegalArgumentException("espected array " + Long.toHexString(ptr) + " tag:" + (char) tag);
-        }
-
-        ptr += offset * bytes;
-        DirectMemObj dmo = new DirectMemObj(ptr, length, tag);
+        checkRange(offset, length, Array.getLength(array));
+        DirectMemObj dmo = new DirectMemObj(0, length, arrayTag(array));
         dmo.arrayHolder = array;
+        dmo.arrayOffset = offset;
         return dmo;
     }
 
-    /**
-     * return data start memory address
-     *
-     * @return
-     */
+    private static byte arrayTag(Object array) {
+        if (array instanceof byte[]) return RConst.TAG_BYTE;
+        if (array instanceof short[]) return RConst.TAG_SHORT;
+        if (array instanceof char[]) return RConst.TAG_CHAR;
+        if (array instanceof int[]) return RConst.TAG_INT;
+        if (array instanceof long[]) return RConst.TAG_LONG;
+        if (array instanceof float[]) return RConst.TAG_FLOAT;
+        if (array instanceof double[]) return RConst.TAG_DOUBLE;
+        if (array instanceof boolean[]) return RConst.TAG_BOOLEAN;
+        if (array instanceof Object[]) return RConst.TAG_OBJECT;
+        throw new IllegalArgumentException();
+    }
+
+    private static void checkRange(int start, int count, int size) {
+        if (start < 0 || count < 0 || start > size - count) throw new IndexOutOfBoundsException();
+    }
+
+    private void checkAccess(int index, int count) {
+        checkRange(index, count, length);
+        if (arrayHolder == null && memAddr == 0 && count != 0) throw new NullPointerException();
+    }
+
+    /** Keep this wrapper alive while using the returned pointer. Off-heap references are not GC roots. */
     public long getDataPtr() {
-        return memAddr;
+        if (arrayHolder == null) return memAddr;
+        int width = typeDesc == 'R' ? RefNative.refIdSize() : typeDesc - '0';
+        return ReflectArray.getBodyPtr(arrayHolder) + (long) arrayOffset * width;
     }
 
     public int getLength() {
@@ -171,144 +159,162 @@ public class DirectMemObj {
     }
 
     public void setValObj(int index, Object val) {
-        switch (typeDesc) {
-            case '1': {
-                if (typeTag == RConst.TAG_BOOLEAN) {
-                    setVal(index, ((Boolean) val) ? 1 : 0);
-
-                } else {
-                    setVal(index, (Byte) val);
-                }
-                break;
-            }
-            case '2': {
-                if (typeTag == RConst.TAG_CHAR) {
-                    setVal(index, (Character) val);
-
-                } else {
-                    setVal(index, (Byte) val);
-                }
-                break;
-            }
-            case '4': {
-                setVal(index, (Integer) val);
-                break;
-            }
-            case '8': {
-                setVal(index, (Long) val);
-                break;
-            }
-            case 'R': {
-                setVal(index, RefNative.obj2id(val));
-                break;
-            }
-            default: {
-
-                throw new IllegalArgumentException();
-            }
+        checkAccess(index, 1);
+        if (arrayHolder != null) {
+            Array.set(arrayHolder, arrayOffset + index, val);
+            return;
+        }
+        if (typeDesc == 'R') {
+            RefNative.heap_put_ref(memAddr + (long) index * RefNative.refIdSize(), 0, val);
+            return;
+        }
+        switch (typeTag) {
+            case RConst.TAG_BOOLEAN: setVal(index, (Boolean) val ? 1 : 0); break;
+            case RConst.TAG_BYTE: setByte(index, (Byte) val); break;
+            case RConst.TAG_SHORT: setShort(index, (Short) val); break;
+            case RConst.TAG_CHAR: setChar(index, (Character) val); break;
+            case RConst.TAG_INT: setInt(index, (Integer) val); break;
+            case RConst.TAG_FLOAT: setFloat(index, (Float) val); break;
+            case RConst.TAG_LONG: setLong(index, (Long) val); break;
+            case RConst.TAG_DOUBLE: setDouble(index, (Double) val); break;
+            default: throw new IllegalArgumentException();
         }
     }
 
     public Object getValObj(int index) {
-
-        switch (typeDesc) {
-            case '1':
-                if (typeTag == RConst.TAG_BOOLEAN) {
-                    return getVal(index) != 0;
-                }
-                return ((byte) getVal(index));
-
-            case '2':
-                if (typeTag == RConst.TAG_CHAR) {
-                    return ((char) getVal(index));
-                }
-                return ((short) getVal(index));
-            case '4':
-                return ((int) getVal(index));
-            case '8':
-                return getVal(index);
-            case 'R': {
-                long objptr = getVal(index);
-                if (objptr != 0) {
-                    return RefNative.id2obj(objptr);
-                }
-                return null;
-            }
+        checkAccess(index, 1);
+        if (arrayHolder != null) return Array.get(arrayHolder, arrayOffset + index);
+        if (typeDesc == 'R') return getObject(index);
+        switch (typeTag) {
+            case RConst.TAG_BOOLEAN: return getVal(index) != 0;
+            case RConst.TAG_BYTE: return getByte(index);
+            case RConst.TAG_SHORT: return getShort(index);
+            case RConst.TAG_CHAR: return getChar(index);
+            case RConst.TAG_INT: return getInt(index);
+            case RConst.TAG_FLOAT: return getFloat(index);
+            case RConst.TAG_LONG: return getLong(index);
+            case RConst.TAG_DOUBLE: return getDouble(index);
+            default: throw new IllegalArgumentException();
         }
-        throw new IllegalArgumentException();
     }
 
     public Object getObject(int index) {
-        return RefNative.id2obj(getVal(index));
+        checkAccess(index, 1);
+        if (typeDesc != 'R') throw new IllegalArgumentException();
+        if (arrayHolder != null) return ((Object[]) arrayHolder)[arrayOffset + index];
+        return RefNative.heap_get_ref(memAddr + (long) index * RefNative.refIdSize(), 0);
+    }
+
+    // Preserve raw numeric reinterpretation but never convert a reference into a number.
+    private long readBits(int index) {
+        checkAccess(index, 1);
+        if (typeDesc == 'R') throw new IllegalArgumentException();
+        if (arrayHolder == null) return getVal(index);
+        int i = arrayOffset + index;
+        switch (typeTag) {
+            case RConst.TAG_BOOLEAN: return ((boolean[]) arrayHolder)[i] ? 1 : 0;
+            case RConst.TAG_BYTE: return ((byte[]) arrayHolder)[i];
+            case RConst.TAG_SHORT: return ((short[]) arrayHolder)[i];
+            case RConst.TAG_CHAR: return ((char[]) arrayHolder)[i];
+            case RConst.TAG_INT: return ((int[]) arrayHolder)[i];
+            case RConst.TAG_FLOAT: return Float.floatToRawIntBits(((float[]) arrayHolder)[i]);
+            case RConst.TAG_LONG: return ((long[]) arrayHolder)[i];
+            case RConst.TAG_DOUBLE: return Double.doubleToRawLongBits(((double[]) arrayHolder)[i]);
+            default: throw new IllegalArgumentException();
+        }
+    }
+
+    private void writeBits(int index, long bits) {
+        checkAccess(index, 1);
+        if (typeDesc == 'R') throw new IllegalArgumentException();
+        if (arrayHolder == null) {
+            setVal(index, bits);
+            return;
+        }
+        int i = arrayOffset + index;
+        switch (typeTag) {
+            case RConst.TAG_BOOLEAN: ((boolean[]) arrayHolder)[i] = bits != 0; break;
+            case RConst.TAG_BYTE: ((byte[]) arrayHolder)[i] = (byte) bits; break;
+            case RConst.TAG_SHORT: ((short[]) arrayHolder)[i] = (short) bits; break;
+            case RConst.TAG_CHAR: ((char[]) arrayHolder)[i] = (char) bits; break;
+            case RConst.TAG_INT: ((int[]) arrayHolder)[i] = (int) bits; break;
+            case RConst.TAG_FLOAT: ((float[]) arrayHolder)[i] = Float.intBitsToFloat((int) bits); break;
+            case RConst.TAG_LONG: ((long[]) arrayHolder)[i] = bits; break;
+            case RConst.TAG_DOUBLE: ((double[]) arrayHolder)[i] = Double.longBitsToDouble(bits); break;
+            default: throw new IllegalArgumentException();
+        }
     }
 
     public byte getByte(int index) {
-        return (byte) getVal(index);
+        return (byte) readBits(index);
     }
 
     public short getShort(int index) {
-        return (short) getVal(index);
+        return (short) readBits(index);
     }
 
     public char getChar(int index) {
-        return (char) getVal(index);
+        return (char) readBits(index);
     }
 
     public int getInt(int index) {
-        return (int) getVal(index);
+        return (int) readBits(index);
     }
 
     public long getLong(int index) {
-        return (long) getVal(index);
+        return (long) readBits(index);
     }
 
     public float getFloat(int index) {
-        return Float.intBitsToFloat((int) getVal(index));
+        return Float.intBitsToFloat((int) readBits(index));
     }
 
     public double getDouble(int index) {
-        return Double.longBitsToDouble(getVal(index));
+        return Double.longBitsToDouble(readBits(index));
     }
 
     public void setByte(int index, byte val) {
-        setVal(index, val);
+        writeBits(index, val);
     }
 
     public void setShort(int index, short val) {
-        setVal(index, val);
+        writeBits(index, val);
     }
 
     public void setChar(int index, char val) {
-        setVal(index, val);
+        writeBits(index, val);
     }
 
     public void setInt(int index, int val) {
-        setVal(index, val);
+        writeBits(index, val);
     }
 
     public void setLong(int index, long val) {
-        setVal(index, val);
+        writeBits(index, val);
     }
 
     public void setFloat(int index, float val) {
-        setVal(index, Float.floatToIntBits(val));
+        writeBits(index, Float.floatToRawIntBits(val));
     }
 
     public void setDouble(int index, double val) {
-        setVal(index, Double.doubleToLongBits(val));
+        writeBits(index, Double.doubleToRawLongBits(val));
     }
 
     public void copyTo(Object targetArray) {
         copyTo(0, targetArray, 0, length);
     }
 
-    public void copyTo(int src_offset, Object targetArray, int tgt_offset, int len) {
-        Class cls = targetArray.getClass();
-        //System.out.println("arrtype:"+cls.getName());
-        if (cls.isArray() && cls.getName().charAt(1) == typeTag) {
-            copyTo0(src_offset, targetArray, tgt_offset, len);
-        } else {
-            throw new IllegalArgumentException("espected array and same datatype: " + typeTag);
+    public void copyTo(int from, Object dst, int to, int count) {
+        checkAccess(from, count);
+        checkRange(to, count, Array.getLength(dst));
+        if (arrayTag(dst) != (typeDesc == 'R' ? RConst.TAG_OBJECT : typeTag)) throw new IllegalArgumentException();
+        if (arrayHolder != null) {
+            System.arraycopy(arrayHolder, arrayOffset + from, dst, to, count);
+        } else if (typeDesc == 'R') {
+            for (int i = 0; i < count; i++) ((Object[]) dst)[to + i] = getObject(from + i);
+        } else if (count != 0) {
+            copyTo0(from, dst, to, count);
         }
     }
 
@@ -316,13 +322,16 @@ public class DirectMemObj {
         copyFrom(0, srcArray, 0, length);
     }
 
-    public void copyFrom(int src_offset, Object srcArray, int tgt_offset, int len) {
-        Class cls = srcArray.getClass();
-        //System.out.println("arrtype:"+cls.getName());
-        if (cls.isArray() && cls.getName().charAt(1) == typeTag) {
-            copyFrom0(src_offset, srcArray, tgt_offset, len);
-        } else {
-            throw new IllegalArgumentException("espected array and same datatype: " + typeTag);
+    public void copyFrom(int from, Object src, int to, int count) {
+        checkAccess(to, count);
+        checkRange(from, count, Array.getLength(src));
+        if (arrayTag(src) != (typeDesc == 'R' ? RConst.TAG_OBJECT : typeTag)) throw new IllegalArgumentException();
+        if (arrayHolder != null) {
+            System.arraycopy(src, from, arrayHolder, arrayOffset + to, count);
+        } else if (typeDesc == 'R') {
+            for (int i = 0; i < count; i++) setValObj(to + i, ((Object[]) src)[from + i]);
+        } else if (count != 0) {
+            copyFrom0(from, src, to, count);
         }
     }
 

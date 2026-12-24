@@ -8,6 +8,7 @@
 package org.mini.gui.callback;
 
 import org.mini.apploader.AppLoader;
+import org.mini.apploader.StandalongGuiAppClassLoader;
 
 import org.mini.glfm.Glfm;
 import org.mini.gui.GObject;
@@ -76,7 +77,8 @@ public class GCmdHandler extends GPanel implements GCallbackUI {
         }
 
         for (int i = 0, imax = cmdQueue.size(); i < imax; i++) {
-            GCmd cmd = cmdQueue.get(i);
+            // A completed command must not keep its app loader until the next frame.
+            GCmd cmd = cmdQueue.set(i, null);
             try {
                 switch (cmd.cmdId) {
                     case GCmd.GCMD_SHOW_MESSAGE: {
@@ -229,6 +231,10 @@ public class GCmdHandler extends GPanel implements GCallbackUI {
                 //restore, otherwise the LAST app GCmd leaves the GUI thread
                 //pinning that app's classloader forever (a live thread's
                 //context classloader is a GC root)
+                // The command itself may have closed the previous app.
+                if (prev instanceof StandalongGuiAppClassLoader && !AppLoader.isLiveAppClassLoader(prev)) {
+                    prev = null;
+                }
                 Thread.currentThread().setContextClassLoader(prev);
             }
         }
