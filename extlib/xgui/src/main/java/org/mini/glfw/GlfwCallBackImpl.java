@@ -42,7 +42,7 @@ public class GlfwCallBackImpl extends GCallBack {
 
     int winWidth, winHeight;
     int fbWidth, fbHeight;
-    float pxRatio;
+    float pxRatio = 1f;
 
     public int mouseX, mouseY, button;
     long mouseLastPressed;
@@ -107,8 +107,8 @@ public class GlfwCallBackImpl extends GCallBack {
 
 
     public void init(int width, int height) {
-        this.winWidth = width;
-        this.winHeight = height;
+        this.winWidth = this.fbWidth = width;
+        this.winHeight = this.fbHeight = height;
 
         if (!Glfw.glfwInit()) {
             SysLog.error("glfw init error.");
@@ -397,50 +397,43 @@ public class GlfwCallBackImpl extends GCallBack {
 
     private void reloadWindow() {
         try {
-            winWidth = Glfw.glfwGetWindowWidth(display);
-            winHeight = Glfw.glfwGetWindowHeight(display);
-            fbWidth = Glfw.glfwGetFramebufferWidth(display);
-            fbHeight = Glfw.glfwGetFramebufferHeight(display);
-            // Calculate pixel ration for hi-dpi devices.
-            pxRatio = (float) fbWidth / (float) winWidth;
+            int width = Glfw.glfwGetWindowWidth(display);
+            int height = Glfw.glfwGetWindowHeight(display);
+            int bufferWidth = Glfw.glfwGetFramebufferWidth(display);
+            int bufferHeight = Glfw.glfwGetFramebufferHeight(display);
+            // Minimized windows may report 0x0. Keep the last valid layout and
+            // pixel ratio because background updates still measure text.
+            if (width <= 0 || height <= 0 || bufferWidth <= 0 || bufferHeight <= 0) {
+                return;
+            }
+            boolean resized = winWidth != width || winHeight != height;
+            winWidth = width;
+            winHeight = height;
+            fbWidth = bufferWidth;
+            fbHeight = bufferHeight;
+            pxRatio = (float) fbWidth / winWidth;
+            if (desktop != null) {
+                if (resized) {
+                    desktop.onDeviceSizeChanged(winWidth, winHeight);
+                }
+                GDesktop.flush();
+            }
         } catch (Exception ex) {
             ex.printStackTrace();
-
         }
     }
 
     @Override
     public void windowSize(long window, int width, int height) {
-        //System.out.println("windowsize" + width + "," + height);
-        try {
-            if (winWidth == width && winHeight == height) {
-                return;
-            }
+        if (width > 0 && height > 0) {
             reloadWindow();
-
-            if (desktop == null) {
-                return;
-            }
-            desktop.setSize(width, height);
-            desktop.onDeviceSizeChanged(width, height);
-            GDesktop.flush();
-        } catch (Exception ex) {
-            ex.printStackTrace();
-
         }
     }
 
     @Override
     public void framebufferSize(long window, int x, int y) {
-        try {
-            if (desktop == null) {
-                return;
-            }
-            desktop.setSize(x, y);
-            GDesktop.flush();
-        } catch (Exception ex) {
-            ex.printStackTrace();
-
+        if (x > 0 && y > 0) {
+            reloadWindow();
         }
     }
 
