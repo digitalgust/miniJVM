@@ -6,6 +6,11 @@ enable_language(C)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+option(MINI_JVM_ENABLE_JIT "Enable the JIT on supported platforms" ON)
+if (NOT MINI_JVM_ENABLE_JIT)
+    add_definitions(-DMINI_JVM_ENABLE_JIT=0)
+endif()
+
 option(MINI_JVM_ENABLE_JDWP "Enable the JDWP server and interpreter debug probes" ON)
 if (NOT MINI_JVM_ENABLE_JDWP)
     add_definitions(-DMINI_JVM_ENABLE_JDWP=0)

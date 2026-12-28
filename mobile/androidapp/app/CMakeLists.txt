@@ -61,6 +61,11 @@ else() # Assume iOS
 endif()
 
 add_library(minijvm  SHARED  ${GUI_SOURCE_FILES} ${MINI_JVM_SOURCE_FILES} ${GLFM_SOURCE_FILES} ${GLFMAPP_SOURCE_FILES})
+option(MINI_JVM_ENABLE_JIT "Enable the JIT on supported platforms" ON)
+if (NOT MINI_JVM_ENABLE_JIT)
+    target_compile_definitions(minijvm PRIVATE MINI_JVM_ENABLE_JIT=0)
+endif()
+
 option(MINI_JVM_ENABLE_JDWP "Enable the JDWP server and interpreter debug probes" ON)
 if (NOT MINI_JVM_ENABLE_JDWP)
     target_compile_definitions(minijvm PRIVATE MINI_JVM_ENABLE_JDWP=0)
