@@ -15,7 +15,7 @@ extern "C" {
 #if __JVM_OS_IOS__ || __JVM_OS_CYGWIN__ || __JVM_ARCH_32__ || (defined(MINI_JVM_ENABLE_JIT) && !MINI_JVM_ENABLE_JIT)
 #define JIT_ENABLE 0
 #else
-#define JIT_ENABLE 1
+#define JIT_ENABLE 0
 #endif
 
 #define JIT_COMPILE_EXEC_COUNT 500

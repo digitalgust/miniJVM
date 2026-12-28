@@ -128,32 +128,37 @@ Preferred IDEs: Eclipse, NetBeans, or JetBrains IntelliJ IDEA.
 
 ## How to Debug Source
 
-Most Java IDEs support remote debugging. The IDE connects to miniJVM's debug port over TCP and starts a debugging session. miniJVM provides two options: enable debugging, and suspend on startup (wait for the IDE to attach before executing bytecode). Configure both options before initializing the VM.
-These options are defined in `jvm.h`:
+### Debug Java code with JDWP
 
+The same binary supports normal execution and JDWP debugging. miniJVM selects the interpreter at startup. JDWP is off by default. Enabling it disables JIT compilation for the entire session, even when no debugger is connected.
+
+**Desktop**
+
+From the platform directory under `binary`, run the following command with your application JAR and main class. On Windows, use `mini_jvm.exe`.
+
+```sh
+./mini_jvm '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:5005' -bootclasspath ../lib/minijvm_rt.jar -cp app.jar com.example.Main
 ```
-struct _MiniJVM {
-    ...
-    s32 jdwp_enable; // 0: disable Java debug, 1: enable Java debug and disable JIT
-    s32 jdwp_suspend_on_start;
-    ...
-};
-```
 
-1. Enable miniJVM debug mode.
-   **Desktop**: Run `mini_jvm` with `-Xdebug`, add parameter if needed `-Xjdwp:transport=dt_socket,server=y,suspend=n,address=5005`, or set it in source before building.
-   `/minijvm/c/main.c`: `jvm->jdwp_enable = 1;`
-   **iOS/Android**: set it in source before building.
-   `/mobile/c/glfmapp/main.c`: `jvm->jdwp_enable = 1;`
-   For device debugging, check the device IP address in Settings -> Wi-Fi -> (i).
+Open the matching Java sources in your IDE and attach a remote JVM debugger to `127.0.0.1` on port `5005`. Set breakpoints and resume execution.
 
-2. Run the VM with JARs, for example:
-   `mini_jvm.exe -Xdebug -bootclasspath ../lib/minijvm_rt.jar -cp ../libex/glfw_gui.jar org.mini.glfw.GlfwMain`
-3. Open a project in your IDE, for example: `/mobile/java/ExApp`
-   **IntelliJ IDEA**: Run -> Edit Configurations -> + Remote; Transport: Socket; Debugger mode: Attach; host/port of your `mini_jvm`, for example `127.0.0.1:5005` or `192.168.0.32:5005`.
-   **Eclipse**: configure similarly.
-   **NetBeans**: Debug -> Attach Debugger; Connector: SocketAttach; host/port of your `mini_jvm`, for example `localhost:5005`; Timeout: `10000`.
-4. Set breakpoints, pause the VM, and inspect variables.
+- Use `suspend=y` to wait for the debugger at startup. Use `suspend=n` to run immediately and attach or reconnect later.
+- The launcher also accepts `-Xrunjdwp:` in place of `-agentlib:jdwp=`. Both use the built-in socket server with `transport=dt_socket,server=y`.
+- For local debugging, specify `127.0.0.1` explicitly. The shorthand `-Xdebug` uses the default port `5005` and listens on all IPv4 interfaces.
+
+**Android, iOS and embedded applications**
+
+Set `jvm->jdwp_enable = 1` before initializing the VM. Set `jvm->jdwp_suspend_on_start = 1` to wait for a debugger, or leave it at `0` to start immediately. The [mobile launcher](mobile/c/glfmapp/main.c) uses `refers.jvm` for these settings. Attach to the device's reachable IP address on port `5005`.
+
+**Build migration**
+
+Remove `-DMINI_JVM_ENABLE_JDWP=OFF` or `=ON` from existing CMake commands. The build-time switch has been removed. To keep debugging disabled, omit the desktop debug options or leave `jdwp_enable` at `0`. The separate `-DMINI_JVM_ENABLE_JIT=OFF` option still builds an interpreter-only VM.
+
+### Debug the native interpreter
+
+[interpreter.c](minijvm/c/jvm/interpreter.c) includes [interpreter_body.inc](minijvm/c/jvm/interpreter_body.inc) twice to build `execute_normal` and `execute_debug` from one set of bytecode handlers. Keep the files together in custom builds and compile only the `.c` file.
+
+Use a native Debug build with symbols and optimizations disabled. Set a breakpoint on an executable line in `interpreter_body.inc`, such as `switch (opcode)`. A shared line can resolve to two breakpoint locations. Check the current function in the call stack to identify the active interpreter. You can step through the handlers and inspect `pc`, `sp` and `opcode` in either mode.
 
 ## Profiling
 

@@ -11,11 +11,6 @@ if (NOT MINI_JVM_ENABLE_JIT)
     add_definitions(-DMINI_JVM_ENABLE_JIT=0)
 endif()
 
-option(MINI_JVM_ENABLE_JDWP "Enable the JDWP server and interpreter debug probes" ON)
-if (NOT MINI_JVM_ENABLE_JDWP)
-    add_definitions(-DMINI_JVM_ENABLE_JDWP=0)
-endif()
-
 #option(MINI_JVM_BUILD_LIB "Build the mini_jvm library" OFF)
 
 IF (MSVC)
@@ -33,6 +28,10 @@ include_directories(jvm/ utils/ utils/sljit/ utils/https/ utils/https/mbedtls/in
 # CONFIGURE_DEPENDS: re-glob when sources are added/removed, so new .c files
 # in these dirs are picked up without manually re-running CMake configure.
 file(GLOB SOURCE_JVM CONFIGURE_DEPENDS ./jvm/*.c)
+# Ninja may miss localized MSVC /showIncludes output. Rebuild both targets
+# when only the shared interpreter body changes.
+set_property(SOURCE jvm/interpreter.c APPEND PROPERTY OBJECT_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/jvm/interpreter_body.inc")
 file(GLOB SOURCE_UTILS CONFIGURE_DEPENDS ./utils/*.c)
 file(GLOB SOURCE_HTTPS CONFIGURE_DEPENDS ./utils/https/*.c)
 file(GLOB SOURCE_TLS CONFIGURE_DEPENDS ./utils/https/mbedtls/library/*.c)

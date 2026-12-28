@@ -283,11 +283,6 @@ static int jdwp_bind(JdwpServer *srv, const char *ip, const char *port) {
 
 s32 jdwp_start_server(MiniJVM *jvm) {
     if (!jvm->jdwp_enable)return 0;
-    if (!MINI_JVM_ENABLE_JDWP) {
-        jvm_printf("[WARN] JDWP disabled at build time, ignoring debugger request.\n");
-        jvm->jdwp_enable = 0;
-        return 0;
-    }
     JdwpServer *jdwpserver = jvm_calloc(sizeof(JdwpServer));
     jdwpserver->jvm = jvm;
     const char *ip = jvm->jdwp_host ? jvm->jdwp_host : "0.0.0.0";

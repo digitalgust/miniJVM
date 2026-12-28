@@ -36,12 +36,6 @@ extern "C" {
 #define _JVM_DEBUG_SLOW_CALL_PROFILE _JVM_DEBUG_METHOD_PROFILE
 #define _JVM_DEBUG_GARBAGE 0
 
-// Embedded builds can omit debugger probes from the interpreter loop.
-#ifndef MINI_JVM_ENABLE_JDWP
-#define MINI_JVM_ENABLE_JDWP 1
-#endif
-
-
 #define GARBAGE_OVERLOAD_DEFAULT 80  // overload of max heap size ,will active garbage collection
 #define GARBAGE_PERIOD_MS_DEFAULT 10 * 1000
 #define MAX_HEAP_SIZE_DEFAULT  256 * 1024 * 1024
