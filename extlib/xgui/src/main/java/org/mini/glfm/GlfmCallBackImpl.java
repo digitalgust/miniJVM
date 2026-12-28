@@ -8,7 +8,6 @@
 package org.mini.glfm;
 
 import org.mini.apploader.AppLoader;
-import org.mini.apploader.Sync;
 import org.mini.glfw.Glfw;
 import org.mini.gui.GForm;
 import org.mini.gui.GObject;
@@ -54,9 +53,10 @@ public class GlfmCallBackImpl extends GCallBack {
     long vg;
 
     float fps = FPS_DEFAULT;   //初值给默认值,避免启动首秒/严重卡顿秒窗口返回0导致 GViewPort 惯性除零
-    float fpsExpect = FPS_DEFAULT;
-    long startAt, cost;
-    long last = System.currentTimeMillis(), now;
+    private volatile float fpsExpect = FPS_DEFAULT;
+    private float appliedFps;
+    private boolean nativeFramePacing;
+    private long last;
     int count = 0;
 
 
@@ -175,7 +175,14 @@ public class GlfmCallBackImpl extends GCallBack {
     @Override
     public void onRender(long display) {
         try {
-            startAt = System.currentTimeMillis();
+            // setFps may be called from a worker. Only touch the display on its render thread.
+            float target = fpsExpect;
+            if (target != appliedFps) {
+                nativeFramePacing = Glfm.glfmSetFrameRate(display, target);
+                appliedFps = target;
+                last = 0;
+            }
+            long startAt = nativeFramePacing ? 0 : System.currentTimeMillis();
             if (gapp == null) {
                 return;
             }
@@ -195,25 +202,25 @@ public class GlfmCallBackImpl extends GCallBack {
                     desktop.display(vg);
                 }
             }
-            //
-            count++;
-            now = System.currentTimeMillis();
-            if (now - last > 1000) {
-                //System.out.println("fps:" + count);
-                //count正常应>=1,兜底防止任何情况把0写进fps
-                fps = count > 0 ? count : FPS_DEFAULT;
+            long now = System.currentTimeMillis();
+            if (last == 0 || now < last) {
                 last = now;
                 count = 0;
+            } else {
+                count++;
+                if (now - last >= 1000) {
+                    fps = Math.round(count * 10000f / (now - last)) / 10f;
+                    last = now;
+                    count = 0;
+                }
             }
-//
             Glfm.glfmSwapBuffers(display);
-            cost = now - startAt;
-            //System.out.println(cost);
-            if (cost < 0) cost = 0;
-            if (cost < 1000 / fpsExpect) {
-                Thread.sleep((long) (1000 / fpsExpect - cost));
+            if (!nativeFramePacing) {
+                long cost = Math.max(0L, now - startAt);
+                if (cost < 1000 / target) {
+                    Thread.sleep((long) (1000 / target - cost));
+                }
             }
-//            Sync.sync((int) fpsExpect);
         } catch (Exception e) {
             e.printStackTrace();
         }
@@ -221,6 +228,7 @@ public class GlfmCallBackImpl extends GCallBack {
 
     @Override
     public void onSurfaceCreated(long display, int width, int height) {
+        appliedFps = 0;
         init();
         SysLog.info("onSurfaceCreated " + width + "," + height + "," + pxRatio);
         Glfm.glfmSetMultitouchEnabled(display, true);
@@ -412,6 +420,7 @@ public class GlfmCallBackImpl extends GCallBack {
 
     @Override
     public void onAppFocus(long display, boolean focused) {
+        last = 0;
         if (desktop == null) {
             return;
         }

@@ -203,6 +203,10 @@ public class Glfm {
     public static void glfmSwapBuffers(long display) {
     }
 
+    public static boolean glfmSetFrameRate(long display, float fps) {
+        return false;
+    }
+
     public static boolean glfmIsHapticFeedbackSupported(long display) {
         return false;
     }

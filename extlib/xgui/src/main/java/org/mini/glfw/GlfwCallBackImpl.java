@@ -11,7 +11,6 @@ package org.mini.glfw;
 import org.mini.apploader.AppLoader;
 import org.mini.apploader.AppManager;
 import org.mini.apploader.SharedFileImporter;
-import org.mini.apploader.Sync;
 import org.mini.glfm.Glfm;
 import org.mini.glwrap.GLUtil;
 import org.mini.gui.GFrame;
@@ -58,7 +57,7 @@ public class GlfwCallBackImpl extends GCallBack {
     //not in mobile
     //初值给默认值,否则启动首秒getFps()返回0,惯性计算1000/0=Infinity最终产生NaN污染视口
     float fps = FPS_DEFAULT;
-    float fpsExpect = FPS_DEFAULT;
+    private volatile float fpsExpect = FPS_DEFAULT;
 
     Thread openglThread;
 
@@ -155,15 +154,20 @@ public class GlfwCallBackImpl extends GCallBack {
 
     @Override
     public void mainLoop() {
-        //
-        long last = System.currentTimeMillis(), now;
+        long last = System.nanoTime();
+        long deadline = last;
+        float target = 0;
         int count = 0;
-
-        long startAt, cost;
         while (!Glfw.glfwWindowShouldClose(display)) {
             try {
                 if (gapp == null) {
                     return;
+                }
+                float requested = fpsExpect;
+                if (requested != target) {
+                    target = requested;
+                    deadline = last = System.nanoTime();
+                    count = 0;
                 }
                 try {
                     setOpenglThread(gapp.getClass().getClassLoader());
@@ -174,7 +178,7 @@ public class GlfwCallBackImpl extends GCallBack {
                     desktop.addMessage("Init error: " + e.getMessage());
                     e.printStackTrace();
                 }
-                startAt = System.currentTimeMillis();
+
                 //user define contents
                 if (desktop.flushReq()) {
                     desktop.display(vg);
@@ -182,23 +186,25 @@ public class GlfwCallBackImpl extends GCallBack {
                     Glfw.glfwSwapBuffers(display);
                 }
                 Glfw.glfwPollEvents();
+                // SwapInterval(1) may already have waited for vsync. Keep an absolute
+                // deadline for fast swaps, high-refresh displays and idle frames.
+                long now = System.nanoTime();
+                long period = (long) (1_000_000_000.0 / target);
+                deadline += period;
+                if (now < last || now - deadline >= period) {
+                    deadline = now;
+                }
+                long waitMillis = (deadline - now) / 1_000_000L;
+                if (waitMillis > 0) {
+                    Thread.sleep(waitMillis);
+                    now = System.nanoTime();
+                }
                 count++;
-                now = System.currentTimeMillis();
-                if (now - last > 1000) {
-                    //System.out.println("fps:" + count);
-                    //count正常应>=1,兜底防止任何情况把0写进fps
-                    fps = count > 0 ? count : FPS_DEFAULT;
+                if (now < last || now - last >= 1_000_000_000L) {
+                    if (now > last) fps = Math.round(count * 1.0e10f / (now - last)) / 10f;
                     last = now;
                     count = 0;
                 }
-
-                cost = now - startAt;
-                //System.out.println(cost);
-                if (cost < 0) cost = 0;
-                if (cost < 1000 / fpsExpect) {
-                    Thread.sleep((long) (1000 / fpsExpect - cost));
-                }
-//                Sync.sync((int) fpsExpect);
             } catch (Exception ex) {
                 ex.printStackTrace();
 

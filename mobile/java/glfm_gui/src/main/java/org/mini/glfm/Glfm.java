@@ -184,6 +184,9 @@ public class Glfm {
 
     public static native void glfmSwapBuffers(long display);
 
+    /** Called on the render thread. Returns true if GLFM schedules the frames. */
+    public static native boolean glfmSetFrameRate(long display, float fps);
+
     public static native boolean glfmIsHapticFeedbackSupported(long display);
 
     public static native void glfmPerformHapticFeedback(long display, int style);

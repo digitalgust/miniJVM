@@ -469,6 +469,10 @@ void func_org_mini_glfm_Glfm_glfmPerformHapticFeedback__JI_V(JThreadRuntime *run
     glfmPerformHapticFeedback(window, style);
 }
 
+s8 func_org_mini_glfm_Glfm_glfmSetFrameRate__JF_Z(JThreadRuntime *runtime, s64 p0, f32 p2) {
+    return 0; // The standalone J2C GLFM backend uses Java frame pacing.
+}
+
 void func_org_mini_glfm_Glfm_glfmSwapBuffers__J_V(JThreadRuntime *runtime, s64 p0) {
     GLFMDisplay *window = (__refer) ((intptr_t) p0);
     glfmSwapBuffers(window);

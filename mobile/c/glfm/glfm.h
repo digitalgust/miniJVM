@@ -372,6 +372,18 @@ void *glfmGetUserData(GLFMDisplay *display);
 /// must happen in application code.
 void glfmSwapBuffers(GLFMDisplay *display);
 
+/// Request display-paced rendering from the render callback. A false return
+/// leaves pacing to the caller.
+#if defined(GLFM_PLATFORM_IOS) || defined(GLFM_PLATFORM_ANDROID)
+bool glfmSetFrameRate(GLFMDisplay *display, float fps);
+#else
+static inline bool glfmSetFrameRate(GLFMDisplay *display, float fps) {
+    (void)display;
+    (void)fps;
+    return false;
+}
+#endif
+
 /// Deprecated. Use glfmGetSupportedInterfaceOrientation
 GLFMUserInterfaceOrientation glfmGetUserInterfaceOrientation(GLFMDisplay *display) GLFM_DEPRECATED;
 

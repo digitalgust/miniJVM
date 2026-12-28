@@ -26,6 +26,8 @@
 #include "glfm_internal.h"
 #include <EGL/egl.h>
 #include <android/log.h>
+#include <android/choreographer.h>
+#include <math.h>
 #include <android/sensor.h>
 #include <android/window.h>
 #include <dlfcn.h>
@@ -61,8 +63,6 @@ static void glfm__reportOrientationChangeIfNeeded(GLFMDisplay *display);
 
 static void glfm__updateSurfaceSizeIfNeeded(GLFMDisplay *display, bool force);
 
-static float glfm__getRefreshRate(GLFMDisplay *display);
-
 typedef struct {
     struct android_app *app;
 
@@ -75,8 +75,12 @@ typedef struct {
     bool animating;
     bool hasInited;
     bool refreshRequested;
-    bool swapCalled;
-    double lastSwapTime;
+    AChoreographer *choreographer;
+    void (*postFrame)(AChoreographer *, void (*)(int64_t, void *), void *);
+    bool framePending;
+    bool frameReady;
+    double framePeriod;
+    double nextFrame;
 
     EGLDisplay eglDisplay;
     EGLSurface eglSurface;
@@ -947,6 +951,8 @@ static void glfm__updateKeyboardVisibility(GLFMPlatformData *platformData) {
 static void glfm__setAnimating(GLFMPlatformData *platformData, bool animating) {
     if (platformData->animating != animating) {
         platformData->animating = animating;
+        platformData->frameReady = false;
+        platformData->nextFrame = 0;
         platformData->refreshRequested = true;
         if (!platformData->hasInited && animating) {
             platformData->hasInited = true;
@@ -1387,6 +1393,50 @@ static int copyFile2ExternData(struct android_app *app) {
 
 // MARK: Main entry point
 
+// Keep the deadline on the display timeline, including fractional refresh ratios.
+static bool glfm__frameDue(GLFMPlatformData *data, double now, double tolerance) {
+    if (now + tolerance < data->nextFrame) return false;
+    if (now - data->nextFrame >= data->framePeriod) data->nextFrame = now;
+    data->nextFrame += data->framePeriod;
+    return true;
+}
+
+static void glfm__onVsync(int64_t frameTimeNanos, void *context) {
+    GLFMPlatformData *data = context;
+    data->framePending = false;
+    if (data->animating) {
+        data->frameReady = glfm__frameDue(data, frameTimeNanos * 1e-9, 0.001);
+    }
+}
+
+static void glfm__requestVsync(GLFMPlatformData *data) {
+    if (data->choreographer && !data->framePending) {
+        data->framePending = true;
+        data->postFrame(data->choreographer, glfm__onVsync, data);
+    }
+}
+
+// Wait in the input looper so touches and lifecycle events can interrupt the wait.
+static int glfm__pollTimeout(GLFMPlatformData *data) {
+    if (!data->animating) return -1;
+    if (data->frameReady) return 0;
+    if (data->choreographer) {
+        glfm__requestVsync(data);
+        return -1;
+    }
+    return (int)ceil(fmax(0, data->nextFrame - glfmGetTime()) * 1000);
+}
+
+bool glfmSetFrameRate(GLFMDisplay *display, float fps) {
+    if (!display || !display->platformData || !isfinite(fps) || fps < 1) return false;
+    GLFMPlatformData *data = display->platformData;
+    if (data->nextFrame > 0) {
+        data->nextFrame += 1.0 / fps - data->framePeriod;
+    }
+    data->framePeriod = 1.0 / fps;
+    return true;
+}
+
 void android_main(struct android_app *app) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -1410,7 +1460,14 @@ void android_main(struct android_app *app) {
     LOG_DEBUG("Registered onContentRectChanged callback: %p", glfm__onContentRectChanged);
     platformData->app = app;
     platformData->refreshRequested = true;
-    platformData->lastSwapTime = glfmGetTime();
+    // Resolve at runtime so API 21 devices can still load the library.
+    AChoreographer *(*getChoreographer)(void) = dlsym(RTLD_DEFAULT, "AChoreographer_getInstance");
+    platformData->postFrame = dlsym(RTLD_DEFAULT, "AChoreographer_postFrameCallback64");
+    platformData->choreographer = getChoreographer && platformData->postFrame ? getChoreographer() : NULL;
+    platformData->framePending = false;
+    platformData->frameReady = false;
+    platformData->nextFrame = 0;
+    platformData->framePeriod = 1.0 / 60;
     // Initialize screen control variables
     platformData->screenSaverEnabled = true;  // Default: allow screen to turn off
     platformData->screenBrightness = -1.0f;   // Default: use system brightness
@@ -1496,7 +1553,7 @@ void android_main(struct android_app *app) {
         int events;
         struct android_poll_source *source;
 
-        while ((eventIdentifier = ALooper_pollOnce(platformData->animating ? 0 : -1, NULL, &events,
+        while ((eventIdentifier = ALooper_pollOnce(glfm__pollTimeout(platformData), NULL, &events,
                                                    (void **) &source)) >= 0) {
             if (source) {
                 source->process(app, source);
@@ -1607,29 +1664,12 @@ void android_main(struct android_app *app) {
         }
 
         if (platformData->animating && platformData->display) {
-            platformData->swapCalled = false;
-            glfm__drawFrame(platformData);
-            if (!platformData->swapCalled) {
-                // Sleep until next swap time (1/60 second after last swap time)
-                const float refreshRate = glfm__getRefreshRate(platformData->display);
-                const double sleepUntilTime = platformData->lastSwapTime + 1.0 / (double) refreshRate;
-                double now = glfmGetTime();
-                if (now >= sleepUntilTime) {
-                    platformData->lastSwapTime = now;
-                } else {
-                    // Sleep until 500 microseconds before deadline
-                    const double offset = 0.0005;
-                    while (true) {
-                        double sleepDuration = sleepUntilTime - now - offset;
-                        if (sleepDuration <= 0) {
-                            platformData->lastSwapTime = sleepUntilTime;
-                            break;
-                        }
-                        useconds_t sleepDurationMicroseconds = (useconds_t) (sleepDuration * 1000000);
-                        usleep(sleepDurationMicroseconds);
-                        now = glfmGetTime();
-                    }
-                }
+            if (platformData->choreographer ? platformData->frameReady
+                                            : glfm__frameDue(platformData, glfmGetTime(), 0)) {
+                platformData->frameReady = false;
+                // Queue before drawing so a blocking EGL swap cannot miss registration.
+                glfm__requestVsync(platformData);
+                glfm__drawFrame(platformData);
             }
         }
     }
@@ -1666,39 +1706,10 @@ void glfmSwapBuffers(GLFMDisplay *display) {
     if (display) {
         GLFMPlatformData *platformData = (GLFMPlatformData *) display->platformData;
         EGLBoolean result = eglSwapBuffers(platformData->eglDisplay, platformData->eglSurface);
-        platformData->swapCalled = true;
-        platformData->lastSwapTime = glfmGetTime();
         if (!result) {
             glfm__eglCheckError(platformData);
         }
     }
-}
-
-static float glfm__getRefreshRate(GLFMDisplay *display) {
-    GLFMPlatformData *platformData = (GLFMPlatformData *) display->platformData;
-    JNIEnv *jni = platformData->jniEnv;
-    jobject activity = platformData->app->activity->clazz;
-    glfm__clearJavaException()
-    jobject window = glfm__callJavaMethod(jni, activity, "getWindow", "()Landroid/view/Window;", Object);
-    if (!window || glfm__wasJavaExceptionThrown()) {
-        return 60;
-    }
-    jobject windowManager = glfm__callJavaMethod(jni, window, "getWindowManager", "()Landroid/view/WindowManager;", Object);
-    (*jni)->DeleteLocalRef(jni, window);
-    if (!windowManager || glfm__wasJavaExceptionThrown()) {
-        return 60;
-    }
-    jobject windowDisplay = glfm__callJavaMethod(jni, windowManager, "getDefaultDisplay", "()Landroid/view/Display;", Object);
-    (*jni)->DeleteLocalRef(jni, windowManager);
-    if (!windowDisplay || glfm__wasJavaExceptionThrown()) {
-        return 60;
-    }
-    float refreshRate = glfm__callJavaMethod(jni, windowDisplay, "getRefreshRate", "()F", Float);
-    (*jni)->DeleteLocalRef(jni, windowDisplay);
-    if (glfm__wasJavaExceptionThrown() || refreshRate <= 0) {
-        return 60;
-    }
-    return refreshRate;
 }
 
 void glfmSetSupportedInterfaceOrientation(GLFMDisplay *display, GLFMInterfaceOrientation supportedOrientations) {

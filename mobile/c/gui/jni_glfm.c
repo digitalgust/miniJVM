@@ -506,6 +506,15 @@ int org_mini_glfm_Glfm_glfmSetDisplayConfig(Runtime *runtime, JClass *clazz) {//
     return 0;
 }
 
+int org_mini_glfm_Glfm_glfmSetFrameRate(Runtime *runtime, JClass *clazz) {
+    JniEnv *env = runtime->jnienv;
+    GLFMDisplay *window = (GLFMDisplay *)(intptr_t) env->localvar_getLong_2slot(runtime->localvar, 0);
+    Int2Float fps;
+    fps.i = env->localvar_getInt(runtime->localvar, 2);
+    env->push_int(runtime->stack, glfmSetFrameRate(window, fps.f));
+    return 0;
+}
+
 int org_mini_glfm_Glfm_glfmSwapBuffers(Runtime *runtime, JClass *clazz) {
     JniEnv *env = runtime->jnienv;
     s32 pos = 0;
@@ -1847,6 +1856,7 @@ static java_native_method method_glfm_table[] = {
         {"org/mini/glfm/Glfm", "glfmRequestDestroyApp",                "()V",                                     org_mini_glfm_Glfm_glfmRequestDestroyApp},
         {"org/mini/glfm/Glfm", "glfmSetDisplayConfig",                 "(JIIIII)V",                                org_mini_glfm_Glfm_glfmSetDisplayConfig},
         {"org/mini/glfm/Glfm", "glfmSwapBuffers",                      "(J)V",                                     org_mini_glfm_Glfm_glfmSwapBuffers},
+        {"org/mini/glfm/Glfm", "glfmSetFrameRate",                     "(JF)Z",                                    org_mini_glfm_Glfm_glfmSetFrameRate},
         {"org/mini/glfm/Glfm", "glfmIsHapticFeedbackSupported",        "(J)Z",                                     org_mini_glfm_Glfm_glfmIsHapticFeedbackSupported},
         {"org/mini/glfm/Glfm", "glfmPerformHapticFeedback",            "(JI)V",                                    org_mini_glfm_Glfm_glfmPerformHapticFeedback},
         {"org/mini/glfm/Glfm", "glfmIsMetalSupported",                 "(J)Z",                                     org_mini_glfm_Glfm_glfmIsMetalSupported},

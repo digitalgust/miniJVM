@@ -363,6 +363,8 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 @property(nonatomic, assign) GLFMDisplay *glfmDisplay;
 @property(nonatomic, assign) GLFMRenderingAPI renderingAPI;
 @property(nonatomic, strong) CADisplayLink *displayLink;
+@property(nonatomic, assign) float requestedFps;
+- (void)applyFrameRate;
 @property(nonatomic, strong) EAGLContext *context;
 @property(nonatomic, strong) NSString *colorFormat;
 @property(nonatomic, assign) BOOL preserveBackbuffer;
@@ -481,6 +483,17 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
     return (self.displayLink != nil);
 }
 
+- (void)applyFrameRate {
+    if (!self.displayLink || self.requestedFps <= 0) return;
+    UIScreen *screen = self.window.screen ?: [UIScreen mainScreen];
+    float fps = fminf(self.requestedFps, screen.maximumFramesPerSecond);
+    if (@available(iOS 15.0, tvOS 15.0, *)) {
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(fps, fps, fps);
+    } else {
+        self.displayLink.preferredFramesPerSecond = (NSInteger)roundf(fps);
+    }
+}
+
 - (void)setAnimating:(BOOL)animating {
     if (self.animating != animating) {
         [self requestRefresh];
@@ -490,6 +503,7 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
         } else {
             self.displayLink = [CADisplayLink displayLinkWithTarget:self
                                                            selector:@selector(render:)];
+            [self applyFrameRate];
             [self.displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
         }
     }
@@ -2674,6 +2688,19 @@ GLFMProc glfmGetProcAddress(const char *functionName) {
     }
     return handle ? (GLFMProc)dlsym(handle, functionName) : NULL;
 }
+
+#if defined(GLFM_PLATFORM_IOS)
+bool glfmSetFrameRate(GLFMDisplay *display, float fps) {
+    if (!display || !display->platformData || ![NSThread isMainThread] ||
+        !isfinite(fps) || fps < 1) return false;
+    GLFMViewController *vc = (__bridge GLFMViewController *)display->platformData;
+    if (![vc.viewIfLoaded isKindOfClass:[GLFMOpenGLView class]]) return false;
+    GLFMOpenGLView *view = (GLFMOpenGLView *)vc.viewIfLoaded;
+    view.requestedFps = fps;
+    [view applyFrameRate];
+    return true;
+}
+#endif
 
 void glfmSwapBuffers(GLFMDisplay *display) {
     if (display && display->platformData) {
