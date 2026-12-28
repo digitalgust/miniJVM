@@ -2762,6 +2762,10 @@ label_method_entry:
                             }
                             callee = selected;
                             if (opcode == op_invokeinterface) {
+                                // Only an InterfaceMethodref has space for the cache.
+                                if (method_ref->item.tag != CONSTANT_INTERFACE_METHOD_REF) goto label_invoke_5;
+                                interface_cache_add(vm, (ConstantInterfaceMethodRef *) method_ref,
+                                                    receiver->mb.clazz->dispatch_id, selected);
                                 // Use the reserved byte only as a hint. The receiver may change.
                                 if (kind == DISP_ITABLE) {
                                     JClass *rc = receiver->mb.clazz;
@@ -3669,12 +3673,17 @@ label_method_entry:
                         }
 
                         case op_invokeinterface_fast: {
-                            method_ref = class_get_constant_method_ref(clazz, bc_read_u16(pc + 1));
+                            ConstantInterfaceMethodRef *cache = class_get_constant_interface_method_ref(clazz, bc_read_u16(pc + 1));
+                            method_ref = &cache->ref;
 
                             receiver = (sp - 1 - method_ref->para_slots)->rvalue;
                             if (!receiver) {
                                 goto label_null_throw;
                             } else {
+                                JClass *rc = receiver->mb.clazz;
+                                callee = interface_cache_lookup(cache, rc->dispatch_id);
+                                if (callee) goto label_invoke_5;
+
                                 MethodInfo *m = NULL;
                                 s32 kind = dispatch_kind_load(method_ref);
                                 if (kind == DISP_UNRESOLVED) {
@@ -3685,7 +3694,6 @@ label_method_entry:
                                  * A different receiver or a racing resolver can change the row
                                  * index. Check identity and status on the current class only. */
                                 if (kind == DISP_ITABLE) {
-                                    JClass *rc = receiver->mb.clazz;
                                     u8 i = ATOMIC_LOAD_ACQUIRE8(pc + 4);
                                     if (i < rc->itable_length) {
                                         ItableRow *row = &rc->itable->rows[i];
@@ -3693,17 +3701,17 @@ label_method_entry:
                                         if (row->interface_class == method_ref->disp_owner
                                             && (u32) slot < (u32) row->entry.slot_count
                                             && row->entry.status[slot] == ISLOT_OK) {
-                                            callee = row->entry.methods[slot];
-                                            if (callee) goto label_invoke_5;
+                                            m = row->entry.methods[slot];
                                         }
                                     }
                                 }
-                                s32 derr = select_dispatch_target_resolved(method_ref, receiver, op_invokeinterface, kind, &m);
+                                s32 derr = m ? 0 : select_dispatch_target_resolved(method_ref, receiver, op_invokeinterface, kind, &m);
                                 if (derr) {
                                     stack->sp = sp;
                                     push_ref(stack, exception_create_dispatch(derr, r));
                                     goto label_exception_handle;
                                 }
+                                interface_cache_add(vm, cache, rc->dispatch_id, m);
                                 callee = m;
                                 goto label_invoke_5;
                             }

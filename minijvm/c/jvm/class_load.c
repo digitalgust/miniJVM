@@ -194,11 +194,14 @@ void *_parseCPField(JClass *_this, ByteBuf *buf, s32 index) {
 }
 
 /* parse Constant Pool Method */
-void *_parseCPMethod(JClass *_this, ByteBuf *buf, s32 index) {
-    ConstantMethodRef *ptr = jvm_calloc(sizeof(ConstantMethodRef));
+static void *_parseCPMethod(JClass *_this, ByteBuf *buf, s32 index, u8 tag) {
+    // Both tags use the same resolution list. Only interface references
+    // need trailing cache storage, freed with the constant pool entry.
+    ConstantMethodRef *ptr = jvm_calloc(tag == CONSTANT_INTERFACE_METHOD_REF
+                                        ? sizeof(ConstantInterfaceMethodRef) : sizeof(ConstantMethodRef));
     ptr->para_slots = -1;
 
-    ptr->item.tag = CONSTANT_METHOD_REF;
+    ptr->item.tag = tag;
     ptr->item.index = index;
 
     //fread(short_tmp, 2, 1, fp);
@@ -213,27 +216,6 @@ void *_parseCPMethod(JClass *_this, ByteBuf *buf, s32 index) {
     ptr->nameAndTypeIndex = s2c.s;
 
     arraylist_push_back(_this->constantPool.methodRef, ptr);
-    return ptr;
-}
-
-void *_parseCPInterfaceMethod(JClass *_this, ByteBuf *buf, s32 index) {
-    ConstantInterfaceMethodRef *ptr = jvm_calloc(sizeof(ConstantInterfaceMethodRef));
-
-    ptr->item.tag = CONSTANT_INTERFACE_METHOD_REF;
-    ptr->item.index = index;
-
-    //fread(short_tmp, 2, 1, fp);
-    Short2Char s2c;
-    s2c.c1 = (u8) bytebuf_read(buf); //short_tmp[0];
-    s2c.c0 = (u8) bytebuf_read(buf); //short_tmp[1];
-    ptr->classIndex = s2c.s;
-
-    //fread(short_tmp, 2, 1, fp);
-    s2c.c1 = (u8) bytebuf_read(buf); //short_tmp[0];
-    s2c.c0 = (u8) bytebuf_read(buf); //short_tmp[1];
-    ptr->nameAndTypeIndex = s2c.s;
-
-    arraylist_push_back(_this->constantPool.interfaceMethodRef, ptr);
     return ptr;
 }
 
@@ -691,10 +673,8 @@ s32 _parse_constant_pool(JClass *_this, ByteBuf *buf, s32 count) {
                 ptr = _parseCPField(_this, buf, i);
                 break;
             case CONSTANT_METHOD_REF:
-                ptr = _parseCPMethod(_this, buf, i);
-                break;
             case CONSTANT_INTERFACE_METHOD_REF:
-                ptr = _parseCPMethod(_this, buf, i); //parseCPInterface(_this, fp, i);
+                ptr = _parseCPMethod(_this, buf, i, tag);
                 break;
             case CONSTANT_NAME_AND_TYPE:
                 ptr = _parseCPNameAndType(_this, buf, i);

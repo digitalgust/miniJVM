@@ -517,6 +517,32 @@ static inline s32 try_inline_accessor(MethodInfo *target, StackEntry *args) {
     return 1;
 }
 
+/* Slots are appended in order and never replaced. A live receiver with
+ * the same ID keeps the target valid. Never read targets of unloaded IDs. */
+static inline MethodInfo *interface_cache_lookup(ConstantInterfaceMethodRef *cache, s32 id) {
+    for (s32 i = 0; i < INTERFACE_CACHE_SLOTS; ++i) {
+        s32 key = ATOMIC_LOAD_ACQUIRE32(&cache->class_ids[i]);
+        if (!key) break;
+        if (key == id) return cache->targets[i];
+    }
+    return NULL;
+}
+
+static void interface_cache_add(MiniJVM *vm, ConstantInterfaceMethodRef *cache, s32 id, MethodInfo *target) {
+    if (!id || ATOMIC_LOAD_ACQUIRE32(&cache->class_ids[INTERFACE_CACHE_SLOTS - 1])) return;
+    spin_lock(&vm->lock_cloader);
+    for (s32 i = 0; i < INTERFACE_CACHE_SLOTS; ++i) {
+        s32 key = ATOMIC_LOAD_ACQUIRE32(&cache->class_ids[i]);
+        if (key == id) break;
+        if (!key) {
+            cache->targets[i] = target;
+            ATOMIC_STORE_RELEASE32(&cache->class_ids[i], id);
+            break;
+        }
+    }
+    spin_unlock(&vm->lock_cloader);
+}
+
 /* The VM selects a mode at startup. Include the same handlers in both
  * functions so a native debugger can step through the shared source.
  * Recursive Java calls keep the selected mode. VM callbacks enter below. */

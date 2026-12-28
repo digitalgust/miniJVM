@@ -15,6 +15,12 @@ JClass *class_create(Runtime *runtime) {
     s32 jcsize = sizeof(JClass);
     JClass *clazz = jvm_calloc(jcsize);
     if (!clazz) return NULL;
+    // Never recycle a PIC key, even when a loader unloads and its class
+    // address is reused. After exhaustion new classes use normal dispatch.
+    MiniJVM *vm = runtime->jvm;
+    spin_lock(&vm->lock_cloader);
+    if (vm->last_dispatch_id < INT32_MAX) clazz->dispatch_id = ++vm->last_dispatch_id;
+    spin_unlock(&vm->lock_cloader);
     clazz->mb.heap_size = jcsize;
     clazz->mb.clazz = clazz;
     clazz->mb.type = MEM_TYPE_CLASS;

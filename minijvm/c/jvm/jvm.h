@@ -973,7 +973,16 @@ typedef struct _ConstantMethodRef {
     s32 disp_slot;
     JClass *disp_owner;
     JClass *symbolic_owner;
-} ConstantMethodRef, ConstantInterfaceMethodRef;
+} ConstantMethodRef;
+
+/* Only InterfaceMethodref constants carry a PIC. Separate arrays avoid
+ * padding after each 32-bit key (4 entries on 64-bit, 8 on 32-bit). */
+enum { INTERFACE_CACHE_SLOTS = 32 / sizeof(MethodInfo *) };
+typedef struct _ConstantInterfaceMethodRef {
+    ConstantMethodRef ref;
+    s32 class_ids[INTERFACE_CACHE_SLOTS];
+    MethodInfo *targets[INTERFACE_CACHE_SLOTS];
+} ConstantInterfaceMethodRef;
 
 #if defined(_MSC_VER) || defined(__GNUC__)
 static inline s32 dispatch_kind_load(ConstantMethodRef *cmr) {
@@ -1385,6 +1394,7 @@ struct _ClassType {
 #if _JVM_DEBUG_SLOW_CALL_PROFILE
     u16 slow_profile_class_id;
 #endif
+    s32 dispatch_id; // VM-unique, zero disables caching
     MethodInfo **vtable;
     s32 vtable_length;
     struct _Itable *itable;
@@ -2450,6 +2460,7 @@ struct _MiniJVM {
     PeerClassLoader *boot_classloader;
     ArrayList *classloaders;
     spinlock_t lock_cloader;
+    s32 last_dispatch_id; // protected by lock_cloader
 
     Hashtable *table_jstring_const; //for cache same string
 
