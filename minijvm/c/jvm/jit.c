@@ -3630,6 +3630,34 @@ static s32 _jit_callsite_has_exception_handler(Runtime *compile_runtime) {
     return 0;
 }
 
+/* R1 holds the receiver class. Only snapshot published, non-recycled IDs:
+ * the implementation may already have unloaded. The cache itself belongs
+ * to the caller. Load its immutable target into R2 only on a live ID match.
+ * Misses, including types seen after compilation, fall through to itable. */
+enum { JIT_INTERFACE_GUARDS = 2 };
+static s32 jit_emit_interface_guards(struct sljit_compiler *C, ConstantMethodRef *cmr,
+                                      struct sljit_jump **hits) {
+    ConstantInterfaceMethodRef *cache;
+    s32 count = 0;
+    if (cmr->item.tag != CONSTANT_INTERFACE_METHOD_REF) return 0;
+    cache = (ConstantInterfaceMethodRef *) cmr;
+    for (; count < JIT_INTERFACE_GUARDS && count < INTERFACE_CACHE_SLOTS; ++count) {
+        struct sljit_jump *miss;
+        s32 id = ATOMIC_LOAD_ACQUIRE32(&cache->class_ids[count]);
+        if (!id) break;
+        if (!count) {
+            sljit_emit_op1(C, SLJIT_MOV_S32, SLJIT_R3, 0, SLJIT_MEM1(SLJIT_R1),
+                           SLJIT_OFFSETOF(JClass, dispatch_id));
+        }
+        miss = sljit_emit_cmp(C, SLJIT_NOT_EQUAL, SLJIT_R3, 0, SLJIT_IMM, id);
+        sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R2, 0, SLJIT_MEM0(),
+                       (sljit_sw) &cache->targets[count]);
+        hits[count] = sljit_emit_jump(C, SLJIT_JUMP);
+        sljit_set_label(miss, sljit_emit_label(C));
+    }
+    return count;
+}
+
 /*
  * Emits guarded fast path + generic fallback.  Returns 1 when the
  * sequence was emitted, 0 when the caller should use the plain generic
@@ -3696,7 +3724,7 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
          * invokevirtual (plan resolved at JIT compile time):
          *   DISP_VTABLE  -> 3 loads + 2 compares, no cache at all
          *   DISP_ITABLE  -> compile-time link to default method, emit table
-         * invokeinterface: immutable symbolic-interface row + slot */
+         * invokeinterface: cached receiver IDs, then symbolic-interface row + slot */
         struct sljit_jump *jump_loop, *jump_hit;
         struct sljit_label *label_loop, *label_hit;
         /* receiver = args slot 0: [SP - A*16 + rvalue_off] */
@@ -3734,6 +3762,9 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
                            sizeof(MethodInfo *) * cmr->disp_slot);
             to_slow[slow_count++] = sljit_emit_cmp(C, SLJIT_EQUAL, SLJIT_R2, 0, SLJIT_IMM, 0);
         } else {
+            struct sljit_jump *hits[JIT_INTERFACE_GUARDS];
+            s32 hit_count = opcode == op_invokeinterface ? jit_emit_interface_guards(C, cmr, hits) : 0;
+
             /* Interface tables are small; scan rows directly and let the
              * generic selector handle misses and error statuses. */
             sljit_emit_op1(C, SLJIT_MOV_P, SLJIT_R4, 0, SLJIT_MEM1(SLJIT_R1),
@@ -3775,6 +3806,10 @@ static s32 _jit_emit_direct_invoke(struct sljit_compiler *C, MethodInfo *m,
 
             sljit_set_label(jump_loop, label_loop);
             sljit_set_label(jump_hit, label_hit);
+            if (hit_count) {
+                struct sljit_label *selected = sljit_emit_label(C);
+                for (i = 0; i < hit_count; ++i) sljit_set_label(hits[i], selected);
+            }
         }
 
         /* R4 keeps the selected method and R0 its CodeAttribute until
