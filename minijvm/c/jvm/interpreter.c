@@ -429,131 +429,6 @@ s32 jit_synchronized_entry(Runtime *r, JClass *unused) {
     return status;
 }
 
-static inline s32 _optimize_inline_getter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
-    RuntimeStack *stack = runtime->stack;
-    FieldInfo *fi = field_ref_load(class_get_constant_fieldref(clazz, cfrIdx));
-    if (!fi) {
-        ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, cfrIdx);
-        fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        field_ref_publish(cfr, fi);
-        if (!fi) {
-            _nosuchfield_check_exception(utf8_cstr(cfr->name), runtime->stack, runtime);
-            return RUNTIME_STATUS_EXCEPTION;
-        }
-    }
-    Instance *fins = pop_ref(stack);
-    if (!fins) {
-        _null_throw_exception(stack, runtime);
-        return RUNTIME_STATUS_EXCEPTION;
-    }
-    if (fi->isrefer) {
-        push_ref(stack, *((__refer *) (getInstanceFieldPtr(fins, fi))));
-    } else {
-        // check variable type to determine s64/s32/f64/f32
-        s32 data_bytes = fi->datatype_bytes;
-        switch (data_bytes) {
-            case 4: {
-                push_int(stack, *((s32 *) (getInstanceFieldPtr(fins, fi))));
-                break;
-            }
-            case 1: {
-                push_int(stack, *((s8 *) (getInstanceFieldPtr(fins, fi))));
-                break;
-            }
-            case 8: {
-                push_long(stack, *((s64 *) (getInstanceFieldPtr(fins, fi))));
-                break;
-            }
-            case 2: {
-                if (fi->datatype_idx == DATATYPE_JCHAR) {
-                    push_int(stack, *((u16 *) (getInstanceFieldPtr(fins, fi))));
-                } else {
-                    push_int(stack, *((s16 *) (getInstanceFieldPtr(fins, fi))));
-                }
-                break;
-            }
-            default: {
-                break;
-            }
-        }
-    }
-    return RUNTIME_STATUS_NORMAL;
-}
-
-static inline s32 _optimize_inline_setter(JClass *clazz, s32 cfrIdx, Runtime *runtime) {
-    RuntimeStack *stack = runtime->stack;
-    FieldInfo *fi = field_ref_load(class_get_constant_fieldref(clazz, cfrIdx));
-    if (!fi) {
-        ConstantFieldRef *cfr = class_get_constant_fieldref(clazz, cfrIdx);
-        fi = find_fieldInfo_by_fieldref(clazz, cfr->item.index, runtime);
-        field_ref_publish(cfr, fi);
-        if (!fi) {
-            _nosuchfield_check_exception(utf8_cstr(cfr->name), runtime->stack, runtime);
-            return RUNTIME_STATUS_EXCEPTION;
-        }
-    }
-
-    if (fi->isrefer) {
-        __refer v = pop_ref(stack);
-        Instance *fins = pop_ref(stack);
-        if (!fins) {
-            _null_throw_exception(stack, runtime);
-            return RUNTIME_STATUS_EXCEPTION;
-        }
-        *((__refer *) (getInstanceFieldPtr(fins, fi))) = v;
-    } else {
-        // check variable type to determine s64/s32/f64/f32
-        s32 data_bytes = fi->datatype_bytes;
-        switch (data_bytes) {
-            case 4: {
-                s32 v = pop_int(stack);
-                Instance *fins = pop_ref(stack);
-                if (!fins) {
-                    _null_throw_exception(stack, runtime);
-                    return RUNTIME_STATUS_EXCEPTION;
-                }
-                *((s32 *) (getInstanceFieldPtr(fins, fi))) = v;
-                break;
-            }
-            case 1: {
-                s32 v = pop_int(stack);
-                Instance *fins = pop_ref(stack);
-                if (!fins) {
-                    _null_throw_exception(stack, runtime);
-                    return RUNTIME_STATUS_EXCEPTION;
-                }
-                *((s8 *) (getInstanceFieldPtr(fins, fi))) = v;
-                break;
-            }
-            case 8: {
-                s64 v = pop_long(stack);
-                Instance *fins = pop_ref(stack);
-                if (!fins) {
-                    _null_throw_exception(stack, runtime);
-                    return RUNTIME_STATUS_EXCEPTION;
-                }
-                *((s64 *) (getInstanceFieldPtr(fins, fi))) = v;
-                break;
-            }
-            case 2: {
-                s32 v = pop_int(stack);
-                Instance *fins = pop_ref(stack);
-                if (!fins) {
-                    _null_throw_exception(stack, runtime);
-                    return RUNTIME_STATUS_EXCEPTION;
-                }
-                *((u16 *) (getInstanceFieldPtr(fins, fi))) = v;
-                break;
-            }
-            default: {
-                break;
-            }
-        }
-    }
-    return RUNTIME_STATUS_NORMAL;
-}
-
-
 /* Shared result handling for one compiled-code call.  Since the calling
  * convention unification, a compiled java body and a resolved JNI native
  * are the same callable shape (Runtime*, JClass*), so this tail is common:
@@ -620,6 +495,45 @@ static s32 _finish_compiled_call(MethodInfo *method, Runtime *r, s32 ret) {
 #define INTERP_CHAIN_CALLS 0
 #endif
 
+#define INTERP_INLINE_ACCESSORS (INTERP_FUSE && !_JVM_DEBUG_METHOD_PROFILE && !_JVM_DEBUG_SLOW_CALL_PROFILE)
+#if INTERP_INLINE_ACCESSORS
+/* is_getter/is_setter are shape hints computed from the original code.
+ * Only replace a resolved, non-throwing instance field operation. On a miss
+ * the normal call handles class initialization, resolution and exceptions.
+ * A static compiler-generated accessor may also load a receiver in slot 0. */
+static inline s32 try_inline_accessor(MethodInfo *target, StackEntry *args) {
+    JClass *owner = target->_this_class;
+    if (target->is_sync || target->is_native || !target->converted_code
+        || target->converted_code->exception_table_length || !args->rvalue
+        || !class_is_initialized(owner)) return 0;
+    const u8 *code = target->converted_code->bytecode_for_jit;
+    s32 get = target->is_getter;
+    u16 index = bc_read_u16(code + (get ? 2 : 3));
+    FieldInfo *fi = field_ref_load(class_get_constant_fieldref(owner, index));
+    if (!fi || fi->isvolatile || (fi->access_flags & ACC_STATIC)) return 0;
+
+    c8 *field = getInstanceFieldPtr(args->rvalue, fi);
+    if (get) {
+        if (target->para_slots != 1 || target->return_slots != 1) return 0;
+        if (fi->isrefer && code[4] == op_areturn) {
+            args->rvalue = getFieldRefer(field);
+        } else if (!fi->isrefer && fi->datatype_bytes == 4
+                   && code[4] == (fi->datatype_idx == DATATYPE_FLOAT ? op_freturn : op_ireturn)) {
+            stack_store_i(args, getFieldInt(field));
+        } else return 0;
+    } else {
+        if (target->para_slots != 2 || target->return_slots) return 0;
+        if (fi->isrefer && code[1] == op_aload_1) {
+            setFieldRefer(field, args[1].rvalue);
+        } else if (!fi->isrefer && fi->datatype_bytes == 4
+                   && code[1] == (fi->datatype_idx == DATATYPE_FLOAT ? op_fload_1 : op_iload_1)) {
+            setFieldInt(field, args[1].ivalue);
+        } else return 0;
+    }
+    return 1;
+}
+#endif
+
 /* Specialize the loop for the two constant JDWP modes.
  * A local copy of jdwp_enable alone still leaves a branch on every opcode.
  * Plain C99 inline is a correctness-preserving fallback on other compilers. */
@@ -640,7 +554,7 @@ s32 execute_method_mode(MethodInfo *method, Runtime *pruntime, s32 jdwp_enabled)
     LocalVarItem *localvar;
     JClass *clazz;
     u8 *pc;
-    register StackEntry *sp;
+    StackEntry *sp = stack->sp;
 
     CodeAttribute *ca;
     MiniJVM *const vm = pruntime->jvm;
@@ -657,6 +571,7 @@ label_method_entry:
     clazz = method->_this_class;
     if (!class_is_initialized(clazz)) {
         ret = class_clinit(clazz, pruntime);
+        sp = stack->sp;
         if (ret == RUNTIME_STATUS_EXCEPTION) {
             Instance *error = pop_ref(pruntime->stack);
             pruntime->stack->sp -= method->para_slots;
@@ -723,7 +638,6 @@ label_method_entry:
                 const s32 args = method->para_slots;
                 s32 extra = (s32) ca->max_locals - args;
                 if (extra < 0) extra = 0;
-                sp = stack->sp;
                 if (stack->store_end - sp < extra + ca->max_stack
 #if INTERP_CHAIN_CALLS
                     || call_depth >= stack->max_size
@@ -777,6 +691,8 @@ label_method_entry:
 
                 pc = r->pc;
                 u8 opcode;
+                // In a chained call r is the current frame. Use r->method for
+                // metadata inside the loop, including after a direct return.
                 MethodInfo *callee;
                 ConstantMethodRef *method_ref;
                 Instance *receiver;
@@ -784,7 +700,7 @@ label_method_entry:
                 // Predict a common first instruction without a second opcode fetch.
                 if (!jdwp_enabled) {
                     opcode = ATOMIC_LOAD_ACQUIRE8(pc);
-                    if (opcode == op_aload_0) goto label_first_aload;
+                    if (opcode == op_aload_0) goto label_aload_0;
                     goto dispatch_opcode;
                 }
 #endif
@@ -796,7 +712,7 @@ label_method_entry:
                         stack->sp = sp;
 
                         if (!r->thrd_info->no_pause) {
-                            if (ATOMIC_LOAD_ACQUIRE_PTR(&method->breakpoint) ||
+                            if (ATOMIC_LOAD_ACQUIRE_PTR(&r->method->breakpoint) ||
                                 ATOMIC_LOAD_ACQUIRE32(&r->thrd_info->jdwp_step->active)) {
                                 jdwp_check_location_events(r, 0);
                             }
@@ -822,8 +738,12 @@ label_method_entry:
                     s64 inst_pc = pc - ca->code;
 #endif
                     opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+#if INTERP_FUSE
+                    if (!jdwp_enabled && opcode == op_aload_0) goto label_aload_0;
+#endif
                 dispatch_opcode:
-                    // Callees and exception handlers observe the current instruction.
+                    // Handlers that bypass this dispatch must also publish the PC
+                    // before throwing, calling out or reaching a safepoint.
                     r->pc = pc;
                     switch (opcode) {
                         case op_nop: {
@@ -862,6 +782,16 @@ label_method_entry:
 
 
                         case op_iconst_1: {
+#if INTERP_FUSE
+                            if (!jdwp_enabled) {
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc + 1);
+                                if (opcode == op_iadd || opcode == op_isub) {
+                                    sp[-1].uivalue += (opcode == op_iadd ? 1u : (u32) -1);
+                                    pc += 2;
+                                    break;
+                                }
+                            }
+#endif
                             stack_store_i(sp++, 1);
                             pc++;
                             break;
@@ -949,7 +879,35 @@ label_method_entry:
                         }
 
 
-                        case op_bipush: {
+                        case op_bipush:
+                        label_bipush: {
+#if INTERP_FUSE
+                            if (!jdwp_enabled) {
+                                const u8 next = ATOMIC_LOAD_ACQUIRE8(pc + 2);
+                                if (next == op_imul) {
+                                    sp[-1].uivalue *= (u32) (s8) pc[1];
+                                    pc += 3;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                    if ((u32) (opcode - op_iload_0) <= 3 && ATOMIC_LOAD_ACQUIRE8(pc + 1) == op_iadd) {
+                                        sp[-1].uivalue += localvar[opcode - op_iload_0].uivalue;
+                                        pc += 2;
+                                    }
+                                    break;
+                                }
+                                if (next == op_iushr || next == op_ishl) {
+                                    u32 distance = pc[1] & 31u;
+                                    u32 value = sp[-1].uivalue;
+                                    sp[-1].uivalue = next == op_ishl ? value << distance : value >> distance;
+                                    pc += 3;
+                                    if (ATOMIC_LOAD_ACQUIRE8(pc) == op_ixor) {
+                                        --sp;
+                                        sp[-1].uivalue ^= sp->uivalue;
+                                        ++pc;
+                                    }
+                                    break;
+                                }
+                            }
+#endif
                             stack_store_i(sp++, (s8) pc[1]);
 #if _JVM_DEBUG_LOG_LEVEL > 5
                             invoke_deepth(r);
@@ -1041,13 +999,40 @@ label_method_entry:
 
 
                         case op_iload:
-                        case op_fload: {
-                            stack_store_i(sp++, localvar[(u8) pc[1]].ivalue);
+                        case op_fload:
+                        label_iload: {
+                            stack_store_i(sp++, localvar[pc[1]].ivalue);
                             pc += 2;
+#if INTERP_FUSE
+                        label_after_iload:
+                            if (!jdwp_enabled) {
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                if ((u32) (opcode - op_iload_0) <= 3) {
+                                    stack_store_i(sp++, localvar[opcode - op_iload_0].ivalue);
+                                    ++pc;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                } else if (opcode == op_iload) {
+                                    stack_store_i(sp++, localvar[pc[1]].ivalue);
+                                    pc += 2;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                }
+                                if (opcode == op_if_icmpge) goto label_icmpge;
+                                if (opcode == op_if_icmplt) goto label_icmplt;
+                                if (opcode == op_if_icmpne) goto label_icmpne;
+                                if (opcode == op_iflt) goto label_iflt;
+                                if (opcode == op_bipush) goto label_bipush;
+                                if (opcode == op_castore) {
+                                    r->pc = pc;
+                                    goto label_castore;
+                                }
+                                goto dispatch_opcode;
+                            }
+#endif
                             break;
                         }
 
-                        case op_aload: {
+                        case op_aload:
+                        label_aload: {
                             (sp++)->rvalue = localvar[pc[1]].rvalue;
                             pc += 2;
                         label_after_aload:
@@ -1067,6 +1052,7 @@ label_method_entry:
                                     opcode = ATOMIC_LOAD_ACQUIRE8(pc);
                                 }
 
+                                if (opcode == op_aload) goto label_aload;
                                 if (opcode == op_caload) {
                                     r->pc = pc;
                                     goto label_caload;
@@ -1147,7 +1133,7 @@ label_method_entry:
                         }
 
                         case op_aload_0:
-                        label_first_aload: {
+                        label_aload_0: {
                             receiver = localvar[0].rvalue;
                             pc++;
 #if INTERP_FUSE
@@ -1173,7 +1159,28 @@ label_method_entry:
                                     pc += 3;
                                     break;
                                 }
+                                // An empty no-argument instance call still checks its receiver.
+                                if (opcode == op_invokespecial_fast) {
+                                    if (!receiver) {
+                                        r->pc = pc;
+                                        goto label_null_throw;
+                                    }
+                                    pc += 3;
+                                    break;
+                                }
                                 (sp++)->rvalue = receiver;
+                                if ((u32) (opcode - op_aload_0) <= 3
+                                        && ATOMIC_LOAD_ACQUIRE8(pc + 1) == op_putfield_ref) {
+                                    (sp++)->rvalue = localvar[opcode - op_aload_0].rvalue;
+                                    r->pc = ++pc;
+                                    goto label_putfield_ref;
+                                }
+                                if ((u32) (opcode - op_iload_0) <= 3
+                                        && ATOMIC_LOAD_ACQUIRE8(pc + 1) == op_putfield_int) {
+                                    stack_store_i(sp++, localvar[opcode - op_iload_0].ivalue);
+                                    r->pc = ++pc;
+                                    goto label_putfield_int;
+                                }
                                 // Constructors commonly start with aload_0; invokespecial.
                                 if (opcode == op_invokespecial) {
                                     r->pc = pc;
@@ -1318,6 +1325,28 @@ label_method_entry:
 
                                 pc++;
                             }
+#if INTERP_FUSE
+                            if (!jdwp_enabled) {
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                if (opcode == op_castore) {
+                                    r->pc = pc;
+                                    goto label_castore;
+                                }
+                                if (opcode == op_istore) {
+                                    stack_store_i(localvar + pc[1], (--sp)->ivalue);
+                                    pc += 2;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                } else if ((u32) (opcode - op_iload_0) <= 3) {
+                                    stack_store_i(sp++, localvar[opcode - op_iload_0].ivalue);
+                                    ++pc;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                }
+                                if (opcode == op_aload) goto label_aload;
+                                if (opcode == op_if_icmpeq) goto label_icmpeq;
+                                if (opcode == op_if_icmpne) goto label_icmpne;
+                                goto dispatch_opcode;
+                            }
+#endif
                             break;
                         }
 
@@ -1354,6 +1383,13 @@ label_method_entry:
                         case op_astore: {
                             localvar[(u8) pc[1]].rvalue = (--sp)->rvalue;
                             pc += 2;
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_aload) {
+                                (sp++)->rvalue = localvar[pc[1]].rvalue;
+                                pc += 2;
+                                goto label_after_aload;
+                            }
+#endif
                             break;
                         }
 
@@ -1369,30 +1405,38 @@ label_method_entry:
                         }
 
                         case op_fstore_0:
-                        case op_istore_0: {
-                            stack_store_i(&localvar[0], (--sp)->ivalue);
-                            pc++;
-                            break;
-                        }
-
                         case op_fstore_1:
-                        case op_istore_1: {
-                            stack_store_i(&localvar[1], (--sp)->ivalue);
-                            pc++;
-                            break;
-                        }
-
                         case op_fstore_2:
-                        case op_istore_2: {
-                            stack_store_i(&localvar[2], (--sp)->ivalue);
-                            pc++;
-                            break;
-                        }
-
                         case op_fstore_3:
+                        case op_istore_0:
+                        case op_istore_1:
+                        case op_istore_2:
                         case op_istore_3: {
-                            stack_store_i(&localvar[3], (--sp)->ivalue);
-                            pc++;
+                            // Both opcode groups contain four consecutive local indices.
+                            const u8 n = (opcode - op_istore_0) & 3;
+                            stack_store_i(localvar + n, sp[-1].ivalue);
+                            ++pc;
+#if INTERP_FUSE
+                            if (!jdwp_enabled) {
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                if (opcode == op_iload_0 + n) {
+                                    ++pc;
+                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                    if (opcode == op_iload_0 + n) {
+                                        // Keep a second copy of the value still on the stack.
+                                        const s32 value = sp[-1].ivalue;
+                                        stack_store_i(sp++, value);
+                                        ++pc;
+                                        break;
+                                    }
+                                } else {
+                                    --sp;
+                                    if (opcode == op_iinc) goto label_iinc;
+                                }
+                                goto dispatch_opcode;
+                            }
+#endif
+                            --sp;
                             break;
                         }
 
@@ -1428,33 +1472,22 @@ label_method_entry:
                             break;
                         }
 
-                        case op_astore_0: {
-                            localvar[0].rvalue = (--sp)->rvalue;
-                            pc++;
-                            break;
-                        }
-
-
-                        case op_astore_1: {
-                            localvar[1].rvalue = (--sp)->rvalue;
-                            pc++;
-                            break;
-                        }
-
-
-                        case op_astore_2: {
-                            localvar[2].rvalue = (--sp)->rvalue;
-                            pc++;
-                            break;
-                        }
-
-
+                        case op_astore_0:
+                        case op_astore_1:
+                        case op_astore_2:
                         case op_astore_3: {
-                            localvar[3].rvalue = (--sp)->rvalue;
-                            pc++;
+                            const u8 n = opcode - op_astore_0;
+                            localvar[n].rvalue = sp[-1].rvalue;
+                            ++pc;
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_aload_0 + n) {
+                                ++pc;
+                                break;
+                            }
+#endif
+                            --sp;
                             break;
                         }
-
 
                         case op_fastore:
                         case op_iastore: {
@@ -1549,7 +1582,8 @@ label_method_entry:
                         }
 
 
-                        case op_castore: {
+                        case op_castore:
+                        label_castore: {
                             s32 value = (--sp)->ivalue;
                             s32 idx = (--sp)->ivalue;
                             Instance *arr = (--sp)->rvalue;
@@ -1567,6 +1601,9 @@ label_method_entry:
 
                                 pc++;
                             }
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_iinc) goto label_iinc;
+#endif
                             break;
                         }
 
@@ -1620,6 +1657,28 @@ label_method_entry:
 
 
                         case op_dup: {
+#if INTERP_FUSE
+                            // A resolved int field increment leaves the previous value on the stack.
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc + 1) == op_getfield_int
+                                    && ATOMIC_LOAD_ACQUIRE8(pc + 4) == op_dup_x1
+                                    && ATOMIC_LOAD_ACQUIRE8(pc + 5) == op_iconst_1) {
+                                const u8 op = ATOMIC_LOAD_ACQUIRE8(pc + 6);
+                                if ((op == op_iadd || op == op_isub)
+                                        && ATOMIC_LOAD_ACQUIRE8(pc + 7) == op_putfield_int) {
+                                    Instance *obj = sp[-1].rvalue;
+                                    if (!obj) {
+                                        r->pc = ++pc;
+                                        goto label_null_throw;
+                                    }
+                                    const s32 value = getFieldInt(getInstanceFieldPtrByOffset(obj, bc_read_u16(pc + 2)));
+                                    c8 *dst = getInstanceFieldPtrByOffset(obj, bc_read_u16(pc + 8));
+                                    setFieldInt(dst, (s32) ((u32) value + (op == op_iadd ? 1u : (u32) -1)));
+                                    stack_store_i(sp - 1, value);
+                                    pc += 10;
+                                    break;
+                                }
+                            }
+#endif
                             *(sp - 0) = *(sp - 1);
                             sp++;
 
@@ -2267,7 +2326,8 @@ label_method_entry:
                         }
 
 
-                        case op_iinc: {
+                        case op_iinc:
+                        label_iinc: {
                             u8 index = pc[1];
                             s8 delta = (s8) pc[2];
                             localvar[index].uivalue += (u32) delta;
@@ -2285,19 +2345,7 @@ label_method_entry:
                             }
 #if INTERP_FUSE
                             if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_iload) {
-                                // Typical loop test: iinc; iload; [iload_n]; if*.
-                                stack_store_i(sp++, localvar[pc[1]].ivalue);
-                                pc += 2;
-                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
-                                if ((u32)(opcode - op_iload_0) <= 3) {
-                                    stack_store_i(sp++, localvar[opcode - op_iload_0].ivalue);
-                                    pc++;
-                                    opcode = ATOMIC_LOAD_ACQUIRE8(pc);
-                                }
-
-                                if (opcode == op_if_icmpge) goto label_compare_ge;
-                                if (opcode == op_iflt) goto label_compare_lt;
-                                goto dispatch_opcode;
+                                goto label_iload;
                             }
 #endif
 #endif
@@ -2635,7 +2683,7 @@ label_method_entry:
 
 
                         case op_iflt:
-                        label_compare_lt: {
+                        label_iflt: {
                             s32 value = (--sp)->ivalue;
                             if (value < 0) {
                                 s32 offset = bc_read_s16(pc + 1);
@@ -2711,7 +2759,8 @@ label_method_entry:
                         }
 
 
-                        case op_if_icmpeq: {
+                        case op_if_icmpeq:
+                        label_icmpeq: {
                             s32 rhs = (--sp)->ivalue;
                             s32 lhs = (--sp)->ivalue;
                             if (lhs == rhs) {
@@ -2730,7 +2779,8 @@ label_method_entry:
                         }
 
 
-                        case op_if_icmpne: {
+                        case op_if_icmpne:
+                        label_icmpne: {
                             s32 rhs = (--sp)->ivalue;
                             s32 lhs = (--sp)->ivalue;
                             if (lhs != rhs) {
@@ -2749,7 +2799,8 @@ label_method_entry:
                         }
 
 
-                        case op_if_icmplt: {
+                        case op_if_icmplt:
+                        label_icmplt: {
                             s32 rhs = (--sp)->ivalue;
                             s32 lhs = (--sp)->ivalue;
                             if (lhs < rhs) {
@@ -2769,7 +2820,7 @@ label_method_entry:
 
 
                         case op_if_icmpge:
-                        label_compare_ge: {
+                        label_icmpge: {
                             s32 rhs = (--sp)->ivalue;
                             s32 lhs = (--sp)->ivalue;
                             if (lhs >= rhs) {
@@ -2784,6 +2835,9 @@ label_method_entry:
                             jvm_printf("if_icmpge: %d >= %d \n", lhs, rhs);
 #endif
 
+#if INTERP_FUSE
+                            if (!jdwp_enabled) goto label_loop_target;
+#endif
                             break;
                         }
 
@@ -2874,6 +2928,21 @@ label_method_entry:
                             invoke_deepth(r);
                             jvm_printf("goto: %d\n", offset);
 #endif
+#if INTERP_FUSE
+                            if (!jdwp_enabled) {
+                                // Common loop tests and loop bodies start by loading a local.
+                            label_loop_target:
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                if (opcode == op_aload) goto label_aload;
+                                if (opcode == op_iload) goto label_iload;
+                                if ((u32) (opcode - op_iload_0) <= 3) {
+                                    stack_store_i(sp++, localvar[opcode - op_iload_0].ivalue);
+                                    ++pc;
+                                    goto label_after_iload;
+                                }
+                                goto dispatch_opcode;
+                            }
+#endif
                             break;
                         }
 
@@ -2904,7 +2973,7 @@ label_method_entry:
 
                         case op_tableswitch: {
                             // Switch padding is relative to the start of the method.
-                            const u8 *table = pc + (4 - ((pc - ca->code) & 3));
+                            const u8 *table = pc + (4 - ((pc - r->method->converted_code->code) & 3));
                             s32 low = bc_read_s32(table + 4);
                             s32 high = bc_read_s32(table + 8);
                             s32 key = (--sp)->ivalue;
@@ -2921,7 +2990,7 @@ label_method_entry:
                         }
 
                         case op_lookupswitch: {
-                            const u8 *table = pc + (4 - ((pc - ca->code) & 3));
+                            const u8 *table = pc + (4 - ((pc - r->method->converted_code->code) & 3));
                             const u8 *pairs = table + 8;
                             s32 count = bc_read_s32(table + 4);
                             s32 key = (--sp)->ivalue;
@@ -2969,8 +3038,8 @@ label_method_entry:
                             invoke_deepth(r);
                             jvm_printf("ld_return=%lld/[%llx]\n", localvar->lvalue, localvar->lvalue);
 #endif
-                            stack->sp = localvar + 2;
-                            goto label_exit_while;
+                            sp = localvar + 2;
+                            goto label_return_result;
                         }
 
 
@@ -2981,8 +3050,8 @@ label_method_entry:
                             invoke_deepth(r);
                             jvm_printf("if_return=%d/%f\n", localvar->ivalue, localvar->fvalue);
 #endif
-                            stack->sp = localvar + 1;
-                            goto label_exit_while;
+                            sp = localvar + 1;
+                            goto label_return_result;
                         }
                         case op_areturn:
                         label_areturn: {
@@ -2992,8 +3061,8 @@ label_method_entry:
                             invoke_deepth(r);
                             jvm_printf("a_return=[%llx]\n", (s64) (intptr_t) localvar->rvalue);
 #endif
-                            stack->sp = localvar + 1;
-                            goto label_exit_while;
+                            sp = localvar + 1;
+                            goto label_return_result;
                         }
 
 
@@ -3002,10 +3071,32 @@ label_method_entry:
                             invoke_deepth(r);
                             jvm_printf("return: \n");
 #endif
-                            stack->sp = localvar;
-                            goto label_exit_while;
+                            sp = localvar;
+                            goto label_return_result;
                         }
 
+
+                        label_return_result:
+#if INTERP_CHAIN_CALLS
+                            // No safepoint intervenes on an ordinary return, so SP stays local.
+                            // The linked frame owns the caller metadata. Restore method and
+                            // pruntime on slow exits, when synchronized cleanup needs them.
+                            if (call_depth && !r->method->is_sync) {
+                                --call_depth;
+                                runtime_recycle_child_inl(r);
+                                r = r->parent;
+                                r->son = NULL;
+                                clazz = r->clazz;
+                                localvar = r->localvar;
+                                pc = r->pc + 3;
+                                opcode = ATOMIC_LOAD_ACQUIRE8(pc);
+                                if (opcode == op_aload_0) goto label_aload_0;
+                                if (opcode == op_areturn) goto label_areturn;
+                                goto dispatch_opcode;
+                            }
+#endif
+                            stack->sp = sp;
+                            goto label_exit_while;
 
                         case op_getstatic: {
                             stack->sp = sp;
@@ -3126,7 +3217,8 @@ label_method_entry:
                         case op_putfield: {
                             // Another thread may already have replaced the live operand
                             // with an offset. Resolve from the immutable bytecode instead.
-                            u16 index = bc_read_u16(ca->bytecode_for_jit + (pc - ca->code) + 1);
+                            CodeAttribute *code = r->method->converted_code;
+                            u16 index = bc_read_u16(code->bytecode_for_jit + (pc - code->code) + 1);
                             r->cfr = class_get_constant_fieldref(clazz, index);
                             r->fi = field_ref_load(r->cfr);
                             if (!r->fi) {
@@ -3170,95 +3262,72 @@ label_method_entry:
                             break;
                         }
 
+                        case op_invokeinterface:
                         case op_invokevirtual: {
-                            method_ref = class_get_constant_method_ref(clazz, bc_read_u16(pc + 1));
+                            // Resolve from the immutable copy. Another thread may already
+                            // be replacing the two live operands with the argument and slot indices.
+                            CodeAttribute *body = r->method->converted_code;
+                            u16 index = bc_read_u16(body->bytecode_for_jit + (pc - body->code) + 1);
+                            method_ref = class_get_constant_method_ref(clazz, index);
+                            receiver = (sp - 1 - method_ref->para_slots)->ins;
+                            if (!receiver) goto label_null_throw;
 
-                            receiver = (sp - 1 - method_ref->para_slots)->rvalue;
-                            if (!receiver) {
-                                goto label_null_throw;
-                            } else {
-                                MethodInfo *m = NULL;
-                                /* inline vtable dispatch: no inline cache, the
-                                 * vtable slot fetch is 3 loads + 2 compares.
-                                 * DISP_ITABLE (class ref resolved to a default
-                                 * method) falls through to select_dispatch_target */
-                                {
-                                    s32 kind = dispatch_kind_load(method_ref);
-                                    if (kind == DISP_UNRESOLVED) {
-                                        /* Class loading can pause for GC with the receiver and arguments live. */
-                                        stack->sp = sp;
-                                        s32 derr = resolve_dispatch_plan(r, method_ref, op_invokevirtual);
-                                        sp = stack->sp;
-                                        if (derr) {
-                                            push_ref(stack, exception_create_dispatch(derr, r));
-                                            goto label_exception_handle;
-                                        }
-                                        receiver = (sp - 1 - method_ref->para_slots)->rvalue;
-                                        kind = dispatch_kind_load(method_ref);
-                                    }
-                                    if (kind == DISP_VTABLE) {
-                                        JClass *rc = receiver->mb.clazz;
-                                        if (!rc->vtable || method_ref->disp_slot >= rc->vtable_length) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE, r));
-                                            goto label_exception_handle;
-                                        }
-                                        m = rc->vtable[method_ref->disp_slot];
-                                        if (!m || (!m->converted_code && !m->is_native)) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_ABSTRACTMETHOD, r));
-                                            goto label_exception_handle;
-                                        }
-                                    } else {
-                                        /* ITABLE or LINK_ERROR: delegate */
-                                        s32 derr = select_dispatch_target_resolved(
-                                            method_ref, receiver, op_invokevirtual, kind, &m);
-                                        if (derr) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(derr, r));
-                                            goto label_exception_handle;
-                                        }
-                                    }
+                            stack->sp = sp;
+                            s32 kind = dispatch_kind_load(method_ref);
+                            if (kind == DISP_UNRESOLVED) {
+                                s32 err = resolve_dispatch_plan(r, method_ref, opcode);
+                                sp = stack->sp;
+                                if (err) {
+                                    push_ref(stack, exception_create_dispatch(err, r));
+                                    goto label_exception_handle;
                                 }
-                                callee = m;
-                                {
-                                    if (callee->is_getter) {
-                                        //optimize getter eg:  int getSize(){return size;}
-                                        //do getter here
-                                        r->idx = bc_read_u16(callee->converted_code->bytecode_for_jit + 2); //field desc index
-                                        r->other = callee->_this_class;
-                                        stack->sp = sp;
-                                        ret = _optimize_inline_getter(r->other, r->idx, r);
-                                        sp = stack->sp;
-                                        if (ret) {
-                                            goto label_exception_handle;
-                                        }
-                                        //jvm_printf("methodcall getter %s.%s  %d  in    %s.%s\n", utf8_cstr(callee->_this_class->name), utf8_cstr(callee->name), callee->_this_class->status, utf8_cstr(clazz->name), utf8_cstr(method->name));
-                                        pc += 3;
-                                    } else if (callee->is_setter) {
-                                        //optimize setter eg: void setSize(int size){this.size=size;}
-                                        //do setter here
-                                        r->idx = bc_read_u16(callee->converted_code->bytecode_for_jit + 3); //field desc index
-                                        r->other = callee->_this_class;
-                                        stack->sp = sp;
-                                        ret = _optimize_inline_setter(r->other, r->idx, r);
-                                        sp = stack->sp;
-                                        if (ret) {
-                                            goto label_exception_handle;
-                                        }
-                                        //jvm_printf("methodcall setter %s.%s  %d  in    %s.%s\n", utf8_cstr(callee->_this_class->name), utf8_cstr(callee->name), callee->_this_class->status, utf8_cstr(clazz->name), utf8_cstr(method->name));
-                                        pc += 3;
-                                    } else {
-                                        ATOMIC_STORE_RELEASE8(pc, op_invokevirtual_fast);
-                                        goto label_invoke_3;
-                                    }
-                                }
+                                // Resolution may have paused for a moving collection.
+                                receiver = (sp - 1 - method_ref->para_slots)->ins;
+                                kind = dispatch_kind_load(method_ref);
                             }
+                            MethodInfo *selected;
+                            s32 err = select_dispatch_target_resolved(method_ref, receiver, opcode, kind, &selected);
+                            if (err) {
+                                push_ref(stack, exception_create_dispatch(err, r));
+                                goto label_exception_handle;
+                            }
+                            callee = selected;
+                            if (opcode == op_invokeinterface) {
+                                // Use the reserved byte only as a hint. The receiver may change.
+                                if (kind == DISP_ITABLE) {
+                                    JClass *rc = receiver->mb.clazz;
+                                    for (s32 i = 0; i < rc->itable_length && i < 256; ++i) {
+                                        if (rc->itable->rows[i].interface_class == method_ref->disp_owner) {
+                                            ATOMIC_STORE_RELEASE8(pc + 4, (u8) i);
+                                            break;
+                                        }
+                                    }
+                                }
+                                ATOMIC_STORE_RELEASE8(pc, op_invokeinterface_fast);
+                                goto label_invoke_5;
+                            }
+                            if (kind == DISP_VTABLE && (u32) method_ref->disp_slot <= 255
+                                && (u32) method_ref->para_slots <= 255) {
+                                // Publish once, just like getfield. A slot preserves dynamic
+                                // dispatch on overriding methods. Wider operands stay unmodified.
+                                spin_lock(&vm->lock_cloader);
+                                if (ATOMIC_LOAD_ACQUIRE8(pc) == op_invokevirtual) {
+                                    pc[1] = (u8) method_ref->para_slots;
+                                    pc[2] = (u8) method_ref->disp_slot;
+                                    ATOMIC_STORE_RELEASE8(pc, op_invokevirtual_fast);
+                                }
+                                spin_unlock(&vm->lock_cloader);
+                            }
+                            goto label_invoke_3;
+                        }
 
+                        // Only initialized, empty instance methods with one receiver slot.
+                        case op_invokespecial_fast: {
+                            if (!(--sp)->rvalue) goto label_null_throw;
+                            pc += 3;
                             break;
                         }
                         case op_invokespecial:
-                        case op_invokespecial_fast:
                         case op_invokestatic:
                         case op_invokestatic_fast:
                         label_direct_call: {
@@ -3268,7 +3337,7 @@ label_method_entry:
                                 r->err_msg = utf8_cstr(method_ref->name);
                                 goto label_nosuchmethod_throw;
                             }
-                            // Never rewrite shared invoke operands. The callee's slot
+                            // Direct calls keep their original pool index. The callee's slot
                             // count includes the receiver and both slots of long/double.
                             // A private method can run without ever reading this.
                             if (!callee->is_static && !(sp - callee->para_slots)->rvalue) {
@@ -3277,12 +3346,27 @@ label_method_entry:
                             }
                             if (callee->is_empty_return && class_is_initialized(callee->_this_class)
                                 && (!jdwp_enabled || !ATOMIC_LOAD_ACQUIRE32(&vm->jdwp_clients))) {
+#if INTERP_FUSE
+                                if (!jdwp_enabled && opcode == op_invokespecial
+                                    && !callee->is_static && callee->para_slots == 1) {
+                                    ATOMIC_STORE_RELEASE8(pc, op_invokespecial_fast);
+                                }
+#endif
                                 sp -= callee->para_slots;
                                 pc += 3;
                                 break;
                             }
                             /* Run the selected target once, keeping the invoking PC until success. */
                         label_invoke_3:
+#if INTERP_INLINE_ACCESSORS
+                            if (!jdwp_enabled && (callee->is_getter || callee->is_setter)
+                                && !r->thrd_info->is_stop
+                                && try_inline_accessor(callee, sp - callee->para_slots)) {
+                                sp += callee->return_slots - callee->para_slots;
+                                pc += 3;
+                                break;
+                            }
+#endif
 #if _JVM_DEBUG_BYTECODE_PROFILE
                             spent = nanoTime() - start_at;
 #endif
@@ -3307,28 +3391,6 @@ label_method_entry:
                             }
                             pc += 3;
                             break;
-                        }
-
-
-                        case op_invokeinterface: {
-                            method_ref = class_get_constant_method_ref(clazz, bc_read_u16(pc + 1));
-                            receiver = (sp - 1 - method_ref->para_slots)->rvalue;
-                            if (!receiver) {
-                                goto label_null_throw;
-                            }
-                        label_resolve_interface: {
-                                MethodInfo *m = NULL;
-                                stack->sp = sp;
-                                s32 derr = select_dispatch_target(r, method_ref, receiver, op_invokeinterface, &m);
-                                sp = stack->sp;
-                                if (derr) {
-                                    push_ref(stack, exception_create_dispatch(derr, r));
-                                    goto label_exception_handle;
-                                }
-                                callee = m;
-                                ATOMIC_STORE_RELEASE8(pc, op_invokeinterface_fast);
-                                goto label_invoke_5;
-                            }
                         }
 
 
@@ -3375,7 +3437,7 @@ label_method_entry:
                                 ConstantClassRef *ccf_ = class_get_constant_classref(clazz, r->idx);
                                 Utf8String *cname_ = ccf_ ? class_get_utf8_string(clazz, ccf_->stringIndex) : NULL;
                                 jvm_printf("[WARN] op_new failed in %s.%s : want=%s resolved=%s\n",
-                                           utf8_cstr(r->clazz->name), utf8_cstr(method->name),
+                                           utf8_cstr(r->clazz->name), utf8_cstr(r->method->name),
                                            cname_ ? utf8_cstr(cname_) : "?",
                                            r->other ? utf8_cstr(r->other->name) : "NULL");
                                 goto label_outofmemory_throw;
@@ -3388,6 +3450,13 @@ label_method_entry:
                             jvm_printf("new %s [%llx]\n", utf8_cstr(r->other->name), (s64) (intptr_t) r->ins);
 #endif
                             pc += 3;
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_dup) {
+                                sp->rvalue = sp[-1].rvalue;
+                                ++sp;
+                                ++pc;
+                            }
+#endif
                             break;
                         }
 
@@ -4009,7 +4078,8 @@ label_method_entry:
                         }
 
 
-                        case op_putfield_ref: {
+                        case op_putfield_ref:
+                        label_putfield_ref: {
                             u16 offset = bc_read_u16(pc + 1);
                             __refer value = (--sp)->rvalue;
                             Instance *ins = (--sp)->rvalue;
@@ -4025,6 +4095,9 @@ label_method_entry:
                                 jvm_printf("%s: ref %s\n", "putfield", utf8_cstr(clazz->name));
 #endif
                             }
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_aload_0) goto label_aload_0;
+#endif
                             break;
                         }
 
@@ -4049,7 +4122,8 @@ label_method_entry:
                         }
 
 
-                        case op_putfield_int: {
+                        case op_putfield_int:
+                        label_putfield_int: {
                             u16 offset = bc_read_u16(pc + 1);
                             s32 value = (--sp)->ivalue;
                             Instance *ins = (--sp)->rvalue;
@@ -4064,6 +4138,9 @@ label_method_entry:
                                 jvm_printf("%s: int %s.= %d\n", "putfield", utf8_cstr(clazz->name), value);
 #endif
                             }
+#if INTERP_FUSE
+                            if (!jdwp_enabled && ATOMIC_LOAD_ACQUIRE8(pc) == op_aload_0) goto label_aload_0;
+#endif
                             break;
                         }
 
@@ -4106,48 +4183,27 @@ label_method_entry:
                         }
 
 
+                        // Operands are the number of slots above the receiver, then its vtable slot.
                         case op_invokevirtual_fast: {
-                            method_ref = class_get_constant_method_ref(clazz, bc_read_u16(pc + 1));
-                            receiver = (sp - 1 - method_ref->para_slots)->rvalue;
-                            if (!receiver) {
-                                goto label_null_throw;
-                            } else {
-                                MethodInfo *m = NULL;
-                                /* inline vtable dispatch (same as cold path,
-                                 * plan is expected published by now) */
-                                {
-                                    s32 kind = dispatch_kind_load(method_ref);
-                                    if (kind == DISP_VTABLE) {
-                                        JClass *rc = receiver->mb.clazz;
-                                        if (!rc->vtable || method_ref->disp_slot >= rc->vtable_length) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE, r));
-                                            goto label_exception_handle;
-                                        }
-                                        m = rc->vtable[method_ref->disp_slot];
-                                        if (!m || (!m->converted_code && !m->is_native)) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_ABSTRACTMETHOD, r));
-                                            goto label_exception_handle;
-                                        }
-                                    } else {
-                                        /* ITABLE / UNRESOLVED / LINK_ERROR */
-                                        s32 derr = select_dispatch_target_resolved(method_ref, receiver, op_invokevirtual, kind, &m);
-                                        if (derr) {
-                                            stack->sp = sp;
-                                            push_ref(stack, exception_create_dispatch(derr, r));
-                                            goto label_exception_handle;
-                                        }
-                                    }
-                                }
-                                callee = m;
-                                goto label_invoke_3;
+                            receiver = (sp - 1 - pc[1])->ins;
+                            if (!receiver) goto label_null_throw;
+                            JClass *rc = receiver->mb.clazz;
+                            u8 slot = pc[2];
+                            if (!rc->vtable || slot >= rc->vtable_length) {
+                                stack->sp = sp;
+                                push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_INCOMPATIBLECLASSCHANGE, r));
+                                goto label_exception_handle;
                             }
+                            callee = rc->vtable[slot];
+                            if (!callee || (!callee->converted_code && !callee->is_native)) {
+                                stack->sp = sp;
+                                push_ref(stack, exception_create_dispatch(JVM_EXCEPTION_ABSTRACTMETHOD, r));
+                                goto label_exception_handle;
+                            }
+                            goto label_invoke_3;
                         }
 
-
                         case op_invokeinterface_fast: {
-                            //此cmr所描述的方法，对于不同的实例，有不同的method
                             method_ref = class_get_constant_method_ref(clazz, bc_read_u16(pc + 1));
 
                             receiver = (sp - 1 - method_ref->para_slots)->rvalue;
@@ -4156,7 +4212,27 @@ label_method_entry:
                             } else {
                                 MethodInfo *m = NULL;
                                 s32 kind = dispatch_kind_load(method_ref);
-                                if (kind == DISP_UNRESOLVED) goto label_resolve_interface;
+                                if (kind == DISP_UNRESOLVED) {
+                                    opcode = op_invokeinterface;
+                                    goto dispatch_opcode;
+                                }
+                                /* This site has already passed symbolic interface validation.
+                                 * A different receiver or a racing resolver can change the row
+                                 * index. Check identity and status on the current class only. */
+                                if (kind == DISP_ITABLE) {
+                                    JClass *rc = receiver->mb.clazz;
+                                    u8 i = ATOMIC_LOAD_ACQUIRE8(pc + 4);
+                                    if (i < rc->itable_length) {
+                                        ItableRow *row = &rc->itable->rows[i];
+                                        s32 slot = method_ref->disp_slot;
+                                        if (row->interface_class == method_ref->disp_owner
+                                            && (u32) slot < (u32) row->entry.slot_count
+                                            && row->entry.status[slot] == ISLOT_OK) {
+                                            callee = row->entry.methods[slot];
+                                            if (callee) goto label_invoke_5;
+                                        }
+                                    }
+                                }
                                 s32 derr = select_dispatch_target_resolved(method_ref, receiver, op_invokeinterface, kind, &m);
                                 if (derr) {
                                     stack->sp = sp;
@@ -4174,6 +4250,15 @@ label_method_entry:
                             callee = ATOMIC_LOAD_ACQUIRE_PTR(&r->cid->make);
 
                         label_invoke_5:
+#if INTERP_INLINE_ACCESSORS
+                            if (!jdwp_enabled && (callee->is_getter || callee->is_setter)
+                                && !r->thrd_info->is_stop
+                                && try_inline_accessor(callee, sp - callee->para_slots)) {
+                                sp += callee->return_slots - callee->para_slots;
+                                pc += 5;
+                                break;
+                            }
+#endif
 #if _JVM_DEBUG_BYTECODE_PROFILE
                             spent = nanoTime() - start_at;
 #endif
@@ -4279,8 +4364,8 @@ label_method_entry:
 
                         runtime_clear_stacktrack(r);
                     } else {
-                        arraylist_push_back(r->thrd_info->stacktrack, method);
-                        arraylist_push_back(r->thrd_info->lineNo, (__refer) (intptr_t) getLineNumByIndex(ca, (s32) (pc - ca->code)));
+                        arraylist_push_back(r->thrd_info->stacktrack, r->method);
+                        arraylist_push_back(r->thrd_info->lineNo, (__refer) (intptr_t) getLineNumByIndex(r->method->converted_code, (s32) (pc - r->method->converted_code->code)));
                         break;
                     }
                     sp = stack->sp;
@@ -4310,6 +4395,11 @@ label_method_entry:
                 } while (1); //end while
             }
 
+#if INTERP_CHAIN_CALLS
+            // Chained callers keep their frame metadata in the linked Runtime.
+            method = r->method;
+            pruntime = r->parent;
+#endif
             //sync end
             if (method->is_sync)_synchronized_unlock_method(method, r);
         } else {
@@ -4414,10 +4504,7 @@ label_call_done:
     if (call_depth) {
         --call_depth;
         r = pruntime;
-        pruntime = r->parent;
-        method = r->method;
         clazz = r->clazz;
-        ca = method->converted_code;
         localvar = r->localvar;
         goto label_resume_invoke_3;
     }
