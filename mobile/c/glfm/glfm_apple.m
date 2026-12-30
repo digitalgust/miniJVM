@@ -849,6 +849,8 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 @property(nonatomic, assign) BOOL multipleTouchEnabled;
 @property(nonatomic, assign) BOOL keyboardRequested;
 @property(nonatomic, assign) BOOL keyboardVisible;
+@property(nonatomic, assign) BOOL keyboardUpdatePending;
+@property(nonatomic, assign) double keyboardShowStarted;
 
 #if GLFM_INCLUDE_METAL
 @property(nonatomic, strong) id<MTLDevice> metalDevice;
@@ -1337,6 +1339,38 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
 
 #pragma mark - UIKeyInput
 
+- (void)requestKeyboardVisible:(BOOL)visible {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self requestKeyboardVisible:visible];
+        });
+        return;
+    }
+    // Keep glfmIsKeyboardVisible synchronous for the render thread. A focus
+    // transfer may enqueue hide and show together in one Java command batch.
+    self.keyboardRequested = visible;
+    if (self.keyboardUpdatePending) return;
+    self.keyboardUpdatePending = YES;
+    double queued = glfmGetTime();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.keyboardUpdatePending = NO;
+        BOOL show = self.keyboardRequested;
+        if (show == self.isFirstResponder) return;
+        double start = glfmGetTime();
+        self.keyboardShowStarted = show ? start : 0;
+        BOOL ok = show ? [self becomeFirstResponder] : [self resignFirstResponder];
+        if (!ok) {
+            self.keyboardShowStarted = 0;
+            self.keyboardRequested = self.isFirstResponder;
+        }
+        double end = glfmGetTime();
+        if (!ok || end - queued > 0.050) {
+            NSLog(@"[GLFM keyboard] %@ queued=%.1fms responder=%.1fms ok=%d",
+                  show ? @"show" : @"hide", (start - queued) * 1000, (end - start) * 1000, ok);
+        }
+    });
+}
+
 #if TARGET_OS_IOS
 
 - (void)keyboardFrameChanged:(NSNotification *)notification {
@@ -1346,7 +1380,12 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
         CGRect keyboardFrame = [nsValue CGRectValue];
 
         self.keyboardVisible = CGRectIntersectsRect(self.view.window.frame, keyboardFrame);
-        if (!self.keyboardVisible) {
+        if (self.keyboardVisible && self.keyboardShowStarted > 0) {
+            double delay = glfmGetTime() - self.keyboardShowStarted;
+            self.keyboardShowStarted = 0;
+            if (delay > 0.050) NSLog(@"[GLFM keyboard] show to frame notification=%.1fms", delay * 1000);
+        }
+        if (!self.keyboardVisible && !self.keyboardUpdatePending) {
             // User hid keyboard (iPad)
             self.keyboardRequested = NO;
         }
@@ -1365,11 +1404,16 @@ static void glfm__preferredDrawableSize(CGRect bounds, CGFloat contentScaleFacto
             keyboardFrame.size.width *= self.view.contentScaleFactor;
             keyboardFrame.size.height *= self.view.contentScaleFactor;
 
+            double start = glfmGetTime();
             _glfmDisplay->keyboardVisibilityChangedFunc(_glfmDisplay, self.keyboardVisible,
                                                         keyboardFrame.origin.x,
                                                         keyboardFrame.origin.y,
                                                         keyboardFrame.size.width,
                                                         keyboardFrame.size.height);
+            double elapsed = glfmGetTime() - start;
+            if (elapsed > 0.050) {
+                NSLog(@"[GLFM keyboard] visibility callback=%.1fms", elapsed * 1000);
+            }
 
         }
     }
@@ -2930,12 +2974,7 @@ bool glfmGetMultitouchEnabled(GLFMDisplay *display) {
 void glfmSetKeyboardVisible(GLFMDisplay *display, bool visible) {
     if (display) {
         GLFMViewController *vc = (__bridge GLFMViewController *)display->platformData;
-        vc.keyboardRequested = visible;
-        if (visible) {
-            [vc becomeFirstResponder];
-        } else {
-            [vc resignFirstResponder];
-        }
+        [vc requestKeyboardVisible:visible];
     }
 }
 
